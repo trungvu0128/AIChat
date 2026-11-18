@@ -1,0 +1,15 @@
+[
+  {
+    "title": "Coastal walk",
+    "text": "An easy trail with views of the sea, blue water, and rocky beaches."
+  },
+  {
+    "title": "Forest hike",
+    "text": "A steep woodland trail through tall trees to a mountain ridge."
+  },
+  {
+    "title": "Tower photograph",
+    "text": "A street scene with a clock tower and historic buildings under a blue sky, with a red double-decker bus on the road.",
+    "imageUrl": "https://ark-doc.tos-ap-southeast-1.bytepluses.com/doc_image/tower.png"
+  }
+]
