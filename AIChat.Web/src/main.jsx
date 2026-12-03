@@ -83,23 +83,107 @@ function relativeDay(date) {
     : day === yesterday.toDateString() ? "Hôm qua" : messageDate.format(date);
 }
 
-function HistoryRow({ chat, selected, pending, onOpen, onDelete }) {
-  const name = chat.name.trim() || "Chat chưa đặt tên";
-  const lastMessage = chat.messages.findLast(message => message?.role === "user" && parseMessageDate(message.sentAt));
-  const lastSent = parseMessageDate(lastMessage?.sentAt);
+function chatTimestamp(chat) {
+  const updated = parseMessageDate(chat.updatedAt);
+  if (updated) return updated;
+  const lastTimed = chat.messages.findLast(message => parseMessageDate(message?.sentAt));
+  return parseMessageDate(lastTimed?.sentAt);
+}
 
-  return <div className="history-row">
+function historyGroupLabel(chat) {
+  if (chat.pinned) return "Đã ghim";
+  const date = chatTimestamp(chat);
+  if (!date) return "Hôm nay";
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfChatDay = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const diffDays = Math.round((startOfToday - startOfChatDay) / 86_400_000);
+  if (diffDays <= 0) return "Hôm nay";
+  if (diffDays === 1) return "Hôm qua";
+  if (diffDays <= 7) return "7 ngày trước";
+  return "Cũ hơn";
+}
+
+function HistoryRow({ chat, selected, pending, onOpen, onRename, onTogglePin, onDelete }) {
+  const name = chat.name.trim() || "Chat chưa đặt tên";
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(name);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (editing) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [editing]);
+
+  function startEdit() {
+    setDraftName(name);
+    setEditing(true);
+  }
+
+  function commitEdit() {
+    const trimmed = draftName.trim();
+    setEditing(false);
+    if (trimmed && trimmed !== name) onRename(trimmed);
+  }
+
+  if (editing) {
+    return <div className={`history-row editing${selected ? " selected" : ""}`}>
+      <form className="history-rename-form" onSubmit={event => { event.preventDefault(); commitEdit(); }}>
+        <input ref={inputRef} className="history-rename-input" value={draftName} maxLength={80}
+          aria-label="Đổi tên cuộc trò chuyện"
+          onChange={event => setDraftName(event.target.value)}
+          onBlur={commitEdit}
+          onKeyDown={event => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              setEditing(false);
+            }
+          }} />
+      </form>
+    </div>;
+  }
+
+  return <div className={`history-row${selected ? " selected" : ""}${chat.pinned ? " pinned" : ""}`}>
     <button type="button" className="history-item" aria-current={selected ? "true" : undefined}
-      onClick={onOpen} title={name}>
-      <span className="history-icon" aria-hidden="true"><span className="bubble-icon" /></span>
-      <span className="history-copy">
-        <span className="history-name">{name}</span>
-        {lastSent && <time className="history-date" dateTime={lastSent.toISOString()}>{relativeDay(lastSent)}</time>}
+      onClick={onOpen} onDoubleClick={startEdit} title={name}>
+      <span className="history-glyph" aria-hidden="true">
+        {pending ? <span className="history-dot-live" role="status" aria-label="Đang trả lời" />
+          : chat.pinned ? (
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <path d="M9.8 2.2 13.8 6.2l-1.3 1.3-1-.4-2.8 2.8.5 2.4-1.1 1.1-2.4-2.4-3 3-.8-.8 3-3L2.5 7.8l1.1-1.1 2.4.5 2.8-2.8-.4-1L9.8 2.2Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+            </svg>
+          ) : (
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M3 4.2A2.2 2.2 0 0 1 5.2 2h5.6A2.2 2.2 0 0 1 13 4.2v4.6a2.2 2.2 0 0 1-2.2 2.2H6.5L3.6 13.4c-.3.2-.6 0-.6-.4V4.2Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+            </svg>
+          )}
       </span>
+      <span className="history-name">{name}</span>
     </button>
-    {pending && <span className="history-progress" role="status" aria-label="Đang trả lời" />}
-    <button type="button" className="history-delete" onClick={onDelete}
-      aria-label={`Xóa ${name}`} title="Xóa cuộc trò chuyện">×</button>
+    <div className="history-actions">
+      <button type="button" className={`history-action${chat.pinned ? " active" : ""}`} onClick={onTogglePin}
+        aria-pressed={Boolean(chat.pinned)}
+        aria-label={chat.pinned ? `Bỏ ghim ${name}` : `Ghim ${name}`}
+        title={chat.pinned ? "Bỏ ghim" : "Ghim lên đầu"}>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M9.8 2.2 13.8 6.2l-1.3 1.3-1-.4-2.8 2.8.5 2.4-1.1 1.1-2.4-2.4-3 3-.8-.8 3-3L2.5 7.8l1.1-1.1 2.4.5 2.8-2.8-.4-1L9.8 2.2Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <button type="button" className="history-action" onClick={startEdit}
+        aria-label={`Đổi tên ${name}`} title="Đổi tên">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.2l-7.6 7.6-3 .8.8-3 7.6-7.6Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <button type="button" className="history-action danger" onClick={onDelete}
+        aria-label={`Xóa ${name}`} title="Xóa cuộc trò chuyện">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      </button>
+    </div>
   </div>;
 }
 
@@ -120,6 +204,8 @@ function App() {
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [historySearchOpen, setHistorySearchOpen] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState("");
   const requests = useRef(new Map());
   const recorderRef = useRef(null);
   const toolsMenuRef = useRef(null);
@@ -230,6 +316,14 @@ function App() {
     }
   }
 
+  function renameChat(id, name) {
+    setChats(items => items.map(chat => chat.id === id ? { ...chat, name } : chat));
+  }
+
+  function togglePinChat(id) {
+    setChats(items => items.map(chat => chat.id === id ? { ...chat, pinned: !chat.pinned } : chat));
+  }
+
   function clearMemory() {
     if (!active) return;
     setChats(items => items.map(chat => chat.id === activeId ? { ...chat, memory: null } : chat));
@@ -263,6 +357,7 @@ function App() {
       name: draft.name.trim() || user.text.slice(0, 48),
       context: draft.context,
       settings: normalizeSettings(draft.settings),
+      updatedAt: user.sentAt,
       messages: []
     };
 
@@ -303,7 +398,7 @@ function App() {
       if (!isCurrentRequest()) return;
       if (!visibleAssistantText(reply).trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
       setChats(items => items.map(item => item.id === chat.id
-        ? { ...item, memory, messages: [...item.messages, user, { role: "assistant", text: visibleAssistantText(reply), images, products, sources, elapsedMs }] } : item));
+        ? { ...item, updatedAt: user.sentAt, memory, messages: [...item.messages, user, { role: "assistant", text: visibleAssistantText(reply), images, products, sources, elapsedMs }] } : item));
       updateSession(chat.id, { status: "Đã nhận phản hồi." });
     } catch (error) {
       if (isCurrentRequest()) {
@@ -419,6 +514,26 @@ function App() {
   if (currentSettings.useWebSearch) topbarBadges.push("Web Search");
   if (!currentSettings.visionEnabled) topbarBadges.push("Vision tắt");
   if (enabledAddOnsCount > 0) topbarBadges.push(`+${enabledAddOnsCount} add-on`);
+
+  const normalizedQuery = historyQuery.trim().toLowerCase();
+  const filteredChats = normalizedQuery
+    ? chats.filter(chat => chat.name.toLowerCase().includes(normalizedQuery)
+      || chat.messages.some(message => (message.text ?? "").toLowerCase().includes(normalizedQuery)))
+    : chats;
+  const sortedChats = [...filteredChats].sort((a, b) => {
+    const timeA = chatTimestamp(a)?.getTime() ?? 0;
+    const timeB = chatTimestamp(b)?.getTime() ?? 0;
+    return timeB - timeA;
+  });
+  const groupOrder = ["Đã ghim", "Hôm nay", "Hôm qua", "7 ngày trước", "Cũ hơn"];
+  const groupedChats = new Map(groupOrder.map(label => [label, []]));
+  for (const chat of sortedChats) {
+    groupedChats.get(historyGroupLabel(chat)).push(chat);
+  }
+  const historyGroups = groupOrder
+    .map(label => ({ label, items: groupedChats.get(label) }))
+    .filter(group => group.items.length > 0);
+
   return <div className="app">
     <aside className={`sidebar${navOpen ? " open" : ""}`} id="chat-history" aria-labelledby="history-heading">
       <div className="brand">
@@ -431,12 +546,62 @@ function App() {
       <button className="new-button" type="button" onClick={() => changeChat(null)}>
         <span aria-hidden="true">＋</span> Chat mới
       </button>
-      <h2 id="history-heading">Lịch sử chat</h2>
-      {chats.length === 0 ? <p className="empty-history">Chưa có cuộc trò chuyện.</p> :
-        <nav className="history-list" aria-label="Cuộc trò chuyện đã lưu">
-          {chats.map(chat => <HistoryRow key={chat.id} chat={chat} selected={chat.id === activeId}
-            pending={Boolean(sessions[chat.id]?.pending)} onOpen={() => changeChat(chat.id)}
-            onDelete={() => setChatToDelete(chat)} />)}
+      <div className="history-head">
+        <div className="history-head-title">
+          <h2 id="history-heading">Lịch sử chat</h2>
+          {chats.length > 0 && <span className="history-count">{chats.length}</span>}
+        </div>
+        {chats.length > 0 && (
+          <button type="button" className={`history-search-toggle${historySearchOpen ? " active" : ""}`}
+            aria-label={historySearchOpen ? "Đóng tìm kiếm lịch sử" : "Tìm kiếm lịch sử"}
+            aria-expanded={historySearchOpen}
+            title="Tìm cuộc trò chuyện"
+            onClick={() => {
+              setHistorySearchOpen(open => {
+                if (open) setHistoryQuery("");
+                return !open;
+              });
+            }}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+              <path d="m10.7 10.7 3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+          </button>
+        )}
+      </div>
+      {historySearchOpen && chats.length > 0 && (
+        <div className="history-search-box">
+          <input type="search" value={historyQuery} autoFocus maxLength={80}
+            placeholder="Tìm theo tên hoặc nội dung…"
+            aria-label="Tìm kiếm cuộc trò chuyện"
+            onChange={event => setHistoryQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Escape") {
+                setHistoryQuery("");
+                setHistorySearchOpen(false);
+              }
+            }} />
+          {historyQuery && (
+            <button type="button" className="history-search-clear" aria-label="Xóa từ khóa" onClick={() => setHistoryQuery("")}>×</button>
+          )}
+        </div>
+      )}
+      {chats.length === 0 ? <p className="empty-history">Chưa có cuộc trò chuyện.</p>
+        : historyGroups.length === 0 ? <p className="empty-history">Không tìm thấy cuộc trò chuyện nào.</p>
+        : <nav className="history-list" aria-label="Cuộc trò chuyện đã lưu">
+          {historyGroups.map(group => (
+            <section className="history-group" key={group.label} aria-label={group.label}>
+              <div className="history-group-label">{group.label}</div>
+              {group.items.map(chat => (
+                <HistoryRow key={chat.id} chat={chat} selected={chat.id === activeId}
+                  pending={Boolean(sessions[chat.id]?.pending)}
+                  onOpen={() => changeChat(chat.id)}
+                  onRename={name => renameChat(chat.id, name)}
+                  onTogglePin={() => togglePinChat(chat.id)}
+                  onDelete={() => setChatToDelete(chat)} />
+              ))}
+            </section>
+          ))}
         </nav>}
       <div className="sidebar-footer">
         <p className="local-note"><span aria-hidden="true" />{storageError ? "Không thể lưu trên trình duyệt" : "Lưu trên trình duyệt này"}</p>
