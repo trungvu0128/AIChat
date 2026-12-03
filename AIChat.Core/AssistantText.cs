@@ -17,24 +17,36 @@ public static partial class AssistantText
 
         await foreach (var update in client.GetStreamingResponseAsync(messages, options, token))
         {
-            if (update.Role == ChatRole.Tool || string.IsNullOrEmpty(update.Text)) continue;
-            string text = update.Text;
-            if (prefix is not null)
+            bool hasToolContent = update.Role == ChatRole.Tool
+                || update.Contents.Any(content => content is FunctionCallContent or FunctionResultContent);
+
+            if (update.Role != ChatRole.Tool && !string.IsNullOrEmpty(update.Text))
             {
-                prefix += text;
-                var start = prefix.TrimStart();
-                while (start.StartsWith(status, StringComparison.OrdinalIgnoreCase))
+                string text = update.Text;
+                if (prefix is not null)
                 {
-                    prefix = start[status.Length..].TrimStart();
-                    start = prefix;
+                    prefix += text;
+                    var start = prefix.TrimStart();
+                    while (start.StartsWith(status, StringComparison.OrdinalIgnoreCase))
+                    {
+                        prefix = start[status.Length..].TrimStart();
+                        start = prefix;
+                    }
+                    if (status.StartsWith(start, StringComparison.OrdinalIgnoreCase) && prefix.Length < 256)
+                    {
+                        if (hasToolContent) filter.NotifyToolBoundary();
+                        continue;
+                    }
+                    text = prefix;
+                    prefix = null;
                 }
-                if (status.StartsWith(start, StringComparison.OrdinalIgnoreCase) && prefix.Length < 256) continue;
-                text = prefix;
-                prefix = null;
+
+                string clean = filter.Process(text);
+                if (clean.Length > 0) yield return clean;
             }
 
-            string clean = filter.Process(text);
-            if (clean.Length > 0) yield return clean;
+            if (hasToolContent)
+                filter.NotifyToolBoundary();
         }
 
         string tail = (prefix is not null && !string.IsNullOrWhiteSpace(prefix) ? filter.Process(prefix) : "") + filter.Flush();
@@ -58,6 +70,14 @@ public static partial class AssistantText
     {
         private readonly StringBuilder candidate = new();
         private bool inMarkup;
+        private bool hasEmittedText;
+        private bool needParagraphBreak;
+        private int trailingNewlines;
+
+        public void NotifyToolBoundary()
+        {
+            if (hasEmittedText) needParagraphBreak = true;
+        }
 
         public string Process(string chunk)
         {
@@ -88,7 +108,7 @@ public static partial class AssistantText
                 {
                     if (ch == '<')
                     {
-                        output.Append(candidate);
+                        AppendText(output, candidate.ToString());
                         candidate.Clear();
                         candidate.Append('<');
                         continue;
@@ -103,7 +123,7 @@ public static partial class AssistantText
                     }
                     else if (!IsPotentialStartTag(current))
                     {
-                        output.Append(current);
+                        AppendText(output, current);
                         candidate.Clear();
                     }
                     continue;
@@ -115,7 +135,7 @@ public static partial class AssistantText
                 }
                 else
                 {
-                    output.Append(ch);
+                    AppendChar(output, ch);
                 }
             }
             return output.ToString();
@@ -130,7 +150,48 @@ public static partial class AssistantText
             }
             string remaining = candidate.ToString();
             candidate.Clear();
-            return remaining;
+            var output = new StringBuilder(remaining.Length);
+            AppendText(output, remaining);
+            return output.ToString();
+        }
+
+        private void AppendText(StringBuilder output, string text)
+        {
+            foreach (char ch in text) AppendChar(output, ch);
+        }
+
+        private void AppendChar(StringBuilder output, char ch)
+        {
+            if (needParagraphBreak)
+            {
+                if (ch is ' ' or '\t' or '\r') return;
+                if (ch == '\n')
+                {
+                    if (trailingNewlines < 2)
+                    {
+                        output.Append('\n');
+                        trailingNewlines++;
+                    }
+                    return;
+                }
+                while (trailingNewlines < 2)
+                {
+                    output.Append('\n');
+                    trailingNewlines++;
+                }
+                needParagraphBreak = false;
+            }
+
+            output.Append(ch);
+            if (ch == '\n')
+            {
+                trailingNewlines = Math.Min(2, trailingNewlines + 1);
+            }
+            else if (ch is not ('\r' or ' ' or '\t'))
+            {
+                trailingNewlines = 0;
+                hasEmittedText = true;
+            }
         }
 
         private static bool IsPotentialStartTag(string value)

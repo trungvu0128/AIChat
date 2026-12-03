@@ -127,6 +127,22 @@ Check(AssistantText.StripLeakedToolMarkup("Chào bạn <｜DSML｜calls><｜DSML
     "Unclosed fullwidth DSML markup must be stripped while preserving prior text.");
 Check(AssistantText.StripLeakedToolMarkup("Giá < 200k và <b>đậm</b>") == "Giá < 200k và <b>đậm</b>",
     "Normal angle brackets and HTML-like text must not be stripped.");
+Check(AssistantText.StripLeakedToolMarkup("Kết quả:<function_calls><invoke name=\"Web-SearchWeb\"></function_calls> Xong.")
+    == "Kết quả: Xong.",
+    "Inline leaked tool markup stripping must preserve surrounding spacing.");
+
+var streamedUpdates = new ChatResponseUpdate[]
+{
+    new(ChatRole.Assistant, "Để em tra các mẫu Xiaomi flagship mới nhất cùng tầm giá nhé."),
+    new() { Role = ChatRole.Assistant, Contents = [new FunctionCallContent("call_1", "Web-SearchWeb")] },
+    new() { Role = ChatRole.Tool, Contents = [new FunctionResultContent("call_1", "{}")] },
+    new(ChatRole.Assistant, "Có anh — và thú vị là Xiaomi năm nay cũng có bản màu đỏ.")
+};
+var streamedReply = new System.Text.StringBuilder();
+await foreach (var delta in AssistantText.StreamAsync(new FakeStreamingChatClient(streamedUpdates), [], new ChatOptions(), default))
+    streamedReply.Append(delta);
+Check(streamedReply.ToString() == "Để em tra các mẫu Xiaomi flagship mới nhất cùng tầm giá nhé.\n\nCó anh — và thú vị là Xiaomi năm nay cũng có bản màu đỏ.",
+    "Streaming updates across a tool boundary must separate preamble text from the follow-up answer.");
 Console.WriteLine("Tool markup filtering passed.");
 
 var uiImagePlugin = new CatalogPlugin([opal], null, null, NullLogger.Instance);
@@ -302,4 +318,23 @@ sealed class FakeSttHandler : HttpMessageHandler
             Content = new StringContent("""{"text":"  Xin chào trợ lý  ","language":"vi"}""", System.Text.Encoding.UTF8, "application/json")
         };
     }
+}
+
+sealed class FakeStreamingChatClient(ChatResponseUpdate[] updates) : IChatClient
+{
+    public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
+
+    public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        foreach (var update in updates)
+        {
+            await Task.Yield();
+            yield return update;
+        }
+    }
+
+    public object? GetService(Type serviceType, object? serviceKey = null) => null;
+    public void Dispose() { }
 }
