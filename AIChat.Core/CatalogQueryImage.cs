@@ -1,6 +1,6 @@
 namespace AIChat;
 
-internal static class CatalogQueryImage
+public static class CatalogQueryImage
 {
     private const int MaxBytes = 4 * 1024 * 1024;
 

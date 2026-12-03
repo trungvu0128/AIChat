@@ -3,14 +3,19 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { streamReply } from "../AIChat.Web/src/chat-api.js";
+import { streamReply, visibleAssistantText } from "../AIChat.Web/src/chat-api.js";
+import { quoteDraftFromMessage } from "../AIChat.Web/src/quote-draft.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const mock = http.createServer();
 const calls = [];
-let url, app, logs = "";
+let url, app, mockPort, logs = "";
+let temporaryRoot, buildDirectory;
 const user = text => ({ role: "user", text });
 const assistant = text => ({ role: "assistant", text });
 const tower = "Tower photograph";
@@ -35,18 +40,80 @@ function invoke(res, payload, operation, args) {
   stream(res, { tool_calls: [{ index: 0, id: "call1", type: "function",
     function: { name, arguments: JSON.stringify(args) } }] }, "tool_calls");
 }
+async function startApp(catalogPath) {
+  const probe = http.createServer();
+  const appPort = await listen(probe);
+  await new Promise(resolve => probe.close(resolve));
+  const address = "http://127.0.0.1:" + appPort;
+  const env = {
+    ...process.env, Kestrel__Endpoints__Test__Url: address, AICHAT_ENDPOINT: "http://127.0.0.1:" + mockPort + "/v1",
+    AICHAT_MODEL: "mock", AICHAT_API_KEY: "test", AICHAT_SHOWROOM_DEMO: "false",
+    ARK_API_KEY: "", AICHAT_VISION_ENABLED: "true", AICHAT_NETWORK_TIMEOUT_SECONDS: "2",
+    AICHAT_WEB_SEARCH_ENRICH_IMAGES: "false"
+  };
+  if (catalogPath) env.AICHAT_CATALOG_PATH = catalogPath;
+  else delete env.AICHAT_CATALOG_PATH;
+  const child = spawn("dotnet", [join(buildDirectory, "AIChat.dll")], { cwd: root, windowsHide: true, env });
+  child.stdout.on("data", chunk => { logs += chunk; });
+  child.stderr.on("data", chunk => { logs += chunk; });
+  for (let i = 0; i < 100; i++) {
+    if (child.exitCode !== null) throw Error(logs);
+    try { if ((await fetch(address)).status === 404) return { child, address }; } catch { }
+    await delay(100);
+  }
+  await stopApp(child);
+  throw Error(logs);
+}
+async function stopApp(child) {
+  if (child && child.exitCode === null) { const exited = once(child, "exit"); child.kill(); await exited; }
+}
 before(async () => {
-  execFileSync("dotnet", ["build", "AIChat/AIChat.csproj", "--no-restore", "-o", "AIChat/bin/ChatReview"], { cwd: root });
-  const port = await listen(mock);
+  temporaryRoot = await realpath(tmpdir());
+  buildDirectory = await mkdtemp(join(temporaryRoot, "aichat-webchat-"));
+  execFileSync("dotnet", ["build", "AIChat/AIChat.csproj", "--no-restore", "-o", buildDirectory], { cwd: root });
+  await writeFile(join(buildDirectory, "catalog.showroom.json"), JSON.stringify([
+    { sku: "DEN-MAY-42", title: "Đèn thả Mây Đan", text: "Đèn chao mây.", priceVnd: 1690000, imageUrl: "/showroom-assets/rattan.jpg" },
+    { sku: "DEN-OPAL-25", title: "Đèn thả Opal", text: "Đèn cầu kính.", priceVnd: 2290000, imageUrl: "/showroom-assets/glass.jpg" },
+    { sku: "DEN-MOSAIC-38", title: "Đèn thả Mosaic", text: "Đèn kính ghép.", priceVnd: 3690000, imageUrl: "/showroom-assets/mosaic.jpg" }
+  ]));
+  mockPort = await listen(mock);
   mock.on("request", async (req, res) => {
-    let body = "";
-    for await (const chunk of req) body += chunk;
-    const payload = JSON.parse(body);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks);
+    if (req.url === "/v1/audio/transcriptions") {
+      const formText = rawBody.toString("utf8");
+      if (!/name="?file"?/i.test(formText) || !formText.includes("groq/whisper-large-v3-turbo")) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ error: { message: "Missing STT fields" } }));
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ text: "Xin chào robot AI", language: "vi" }));
+    }
+    const payload = JSON.parse(rawBody.toString("utf8"));
+    if (req.url === "/v1/search") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        provider: payload.model ?? "tavily",
+        query: payload.query,
+        results: [
+          {
+            title: "AI News Today",
+            url: "https://example.com/ai-news",
+            snippet: "Latest AI updates from mock search.",
+            metadata: { image_url: "https://example.com/ai-hero.jpg" }
+          }
+        ],
+        answer: null,
+        errors: []
+      }));
+    }
     calls.push(payload);
     if (!payload.stream) {
       res.writeHead(200, { "Content-Type": "application/json" });
+      const summary = payload.messages.at(-1).content.includes("summary unavailable") ? "" : "Notes from earlier turns.";
       return res.end(JSON.stringify({ id: "summary", object: "chat.completion", created: 1, model: "mock",
-        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "Notes from earlier turns." } }] }));
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: summary } }] }));
     }
     const last = payload.messages.at(-1);
     const question = payload.messages.findLast(m => m.role === "user")?.content;
@@ -61,39 +128,44 @@ before(async () => {
     }
     if (last.role === "tool") {
       if (question === "timeout after lookup") return;
+      if (question === "what else is there?") return stream(res, { content: "Kết quả:< | | DSML | | calls>< | | DSML | | invoke name=\"Catalog-ReadCatalog\"></ | | DSML | | calls> Xong." });
       return stream(res, { content: "Đã nhận kết quả công cụ." });
     }
     if (question === "inspect it again") return invoke(res, payload, "ViewPreviousImage", {});
     if (question === "is that image in the catalog?") return invoke(res, payload, "FindRelatedImages", {});
+    if (question === "có mẫu đèn thả ko") return invoke(res, payload, "ReadCatalog", { showImages: true });
+    if (question === "Cho xem mục Tower photograph") return invoke(res, payload, "ReadCatalog", { titles: [tower], showImages: true });
+    if (question === "Gợi ý đèn thả cho bàn ăn nhỏ") return invoke(res, payload, "ReadCatalog", { titles: ["Đèn thả Opal"] });
+    if (question === "lọc áo size II") return invoke(res, payload, "SearchCatalog", {
+      query: "ao so mi", kind: "product", category: "fashion", maxPrice: 700000, currency: "VND",
+      availability: "in_stock", attributes: [{ name: "SIZE", value: "II" }]
+    });
+    if (question === "lọc áo bằng USD") return invoke(res, payload, "SearchCatalog", { kind: "product", maxPrice: 700000, currency: "USD" });
+    if (question === "tìm chính sách đổi trả") return invoke(res, payload, "SearchCatalog", { query: "doi tra", kind: "knowledge" });
+    if (question === "tra gói studio") return invoke(res, payload, "GetRecord", { identifier: "service:photo-studio" });
     if (question === "what else is there?" || question === "timeout after lookup")
       return invoke(res, payload, "ReadCatalog", { excludeTitles: ["Coastal walk", "Forest hike"], showImages: true });
+    if (question === "tin tức AI mới nhất")
+      return invoke(res, payload, "Web-SearchWeb", { query: "AI news", maxResults: 3, searchType: "news" });
     stream(res, { content: "Một câu trả lời bình thường." });
   });
-  const probe = http.createServer();
-  const appPort = await listen(probe);
-  await new Promise(resolve => probe.close(resolve));
-  url = "http://127.0.0.1:" + appPort;
-  app = spawn("dotnet", ["AIChat/bin/ChatReview/AIChat.dll"], { cwd: root, windowsHide: true, env: {
-    ...process.env, Kestrel__Endpoints__Test__Url: url, AICHAT_ENDPOINT: "http://127.0.0.1:" + port + "/v1",
-    AICHAT_MODEL: "mock", AICHAT_API_KEY: "test", AICHAT_CATALOG_PATH: root + "AIChat/catalog.example.json",
-    ARK_API_KEY: "", AICHAT_VISION_ENABLED: "true", AICHAT_NETWORK_TIMEOUT_SECONDS: "2"
-  } });
-  app.stdout.on("data", chunk => { logs += chunk; });
-  app.stderr.on("data", chunk => { logs += chunk; });
-  for (let i = 0; i < 100; i++) {
-    if (app.exitCode !== null) throw Error(logs);
-    try { if ((await fetch(url)).status === 404) return; } catch { }
-    await delay(100);
-  }
-  throw Error(logs);
+  ({ child: app, address: url } = await startApp(root + "AIChat/catalog.example.json"));
 });
 after(async () => {
-  if (app && app.exitCode === null) { const exited = once(app, "exit"); app.kill(); await exited; }
-  mock.closeAllConnections();
-  mock.close();
+  try {
+    await stopApp(app);
+    mock.closeAllConnections();
+    mock.close();
+  } finally {
+    if (buildDirectory) {
+      const directory = await realpath(buildDirectory);
+      if (directory !== buildDirectory || dirname(directory) !== temporaryRoot) throw Error("Unexpected test build directory");
+      await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
 });
-async function chat(messages, extra = {}) {
-  const res = await fetch(url + "/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
+async function chat(messages, extra = {}, address = url) {
+  const res = await fetch(address + "/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ messages, ...extra }) });
   assert.equal(res.status, 200);
   return (await res.text()).trim().split("\n").map(line => JSON.parse(line));
@@ -105,6 +177,41 @@ test("exact title works in a fresh chat without model or image", async () => {
   assert.deepEqual(reply.at(-1).images, []);
   assert.equal(calls.length, count);
 });
+test("showroom falls back to its demo products when the chat catalog has no SKUs", async () => {
+  const response = await fetch(url + "/api/showroom/catalog");
+  assert.equal(response.status, 200);
+  const showroom = await response.json();
+  assert.equal(showroom.demo, true);
+  assert.equal(showroom.imageSearchAvailable, false);
+  assert.deepEqual(showroom.products.map(product => product.sku), ["DEN-MAY-42", "DEN-OPAL-25", "DEN-MOSAIC-38"]);
+});
+test("default chat finds showroom lamps by name, SKU, and catalog tool without replacing legacy entries", async () => {
+  const { child, address } = await startApp();
+  try {
+    const count = calls.length;
+    const title = await chat([user("Đèn thả Opal")], {}, address);
+    const sku = await chat([user("den-opal-25")], {}, address);
+    assert.match(title[0].delta, /giá minh họa/);
+    assert.equal(title.at(-1).products[0].priceVnd, 2290000);
+    assert.deepEqual(sku.at(-1).products, title.at(-1).products);
+    const trail = await chat([user("Forest hike")], {}, address);
+    assert.match(trail[0].delta, /woodland/);
+    assert.equal(calls.length, count);
+
+    const recommendation = await chat([user("Gợi ý đèn thả cho bàn ăn nhỏ")], {}, address);
+    assert.deepEqual(recommendation.at(-1).products, title.at(-1).products);
+
+    const listing = await chat([user("có mẫu đèn thả ko")], {}, address);
+    assert.deepEqual(listing.at(-1).products.map(product => product.sku), ["DEN-MAY-42", "DEN-OPAL-25", "DEN-MOSAIC-38"]);
+    assert.deepEqual(listing.at(-1).images.map(image => image.url), listing.at(-1).products.map(product => product.imageUrl));
+    assert.doesNotMatch(JSON.stringify(calls.at(-1).messages), /Tower photograph/);
+
+    const selectedPhoto = await chat([user("Cho xem mục Tower photograph")], {}, address);
+    assert.deepEqual(selectedPhoto.at(-1).images.map(image => image.title), [tower]);
+  } finally {
+    await stopApp(child);
+  }
+});
 test("gateway HTTP errors and connection failures are distinguishable without exposing the upstream body", async () => {
   const auth = await chat([user("gateway auth failure")]);
   assert.match(auth.at(-1).error, /HTTP 401/);
@@ -114,7 +221,29 @@ test("gateway HTTP errors and connection failures are distinguishable without ex
   assert.match(logs, /HTTP=401/);
   assert.doesNotMatch(logs, /secret from upstream/);
 });
-test("the SK tool computes a set difference without an embedding key", async () => {
+test("versioned catalog returns grounded products, services and knowledge through tool calling", async () => {
+  const { child, address } = await startApp(join(root, "docs", "catalog-v1.example.json"));
+  try {
+    const product = (await chat([user("lọc áo size II")], {}, address)).at(-1);
+    assert.deepEqual(product.products.map(item => [item.sku, item.priceVnd, item.availability]), [["LINEN-II", 690000, "in_stock"]]);
+    assert.deepEqual(product.sources.map(source => source.kind), ["product"]);
+    const wrongCurrency = (await chat([user("lọc áo bằng USD")], {}, address)).at(-1);
+    assert.deepEqual(wrongCurrency.products, []);
+    assert.deepEqual(wrongCurrency.sources, []);
+    const knowledge = (await chat([user("tìm chính sách đổi trả")], {}, address)).at(-1);
+    assert.deepEqual(knowledge.products, []);
+    assert.deepEqual(knowledge.sources.map(source => [source.id, source.url]),
+      [["policy:returns:window", "https://example.com/policies/returns"]]);
+    const service = (await chat([user("tra gói studio")], {}, address)).at(-1);
+    assert.deepEqual(service.products, []);
+    assert.deepEqual(service.sources.map(source => source.kind), ["service"]);
+    const result = JSON.parse(calls.at(-1).messages.at(-1).content);
+    assert.deepEqual(result.entries[0].price, { amount: 85, currency: "USD" });
+  } finally {
+    await stopApp(child);
+  }
+});
+test("the catalog tool computes a set difference without an embedding key", async () => {
   const reply = await chat([user("Coastal walk and Forest hike"), assistant("Two entries."), user("what else is there?")]);
   const tool = calls.at(-1).messages.find(m => m.role === "tool");
   assert.match(tool.content, /Tower photograph/);
@@ -154,6 +283,28 @@ test("a long history rolls into a summary without attaching older pixels to the 
   assert.equal(history.at(-1).content, "hello again");
   assert.ok(!JSON.stringify(history).includes(jpeg));
 });
+test("an empty summary keeps earlier memory and lets the current chat turn finish", async () => {
+  const messages = [user("summary unavailable " + "old ".repeat(2600)), assistant("reply ".repeat(900)),
+    user("recent question"), assistant("recent answer"), user("current question")];
+  const reply = await chat(messages, { summary: "previous good notes", imageReference: { thumbnail: jpeg, messageIndex: 0 } });
+  assert.ok(reply.at(-1).done);
+  assert.equal(reply.at(-1).summarizedMessages, 0);
+  assert.equal(reply.at(-1).summary, "previous good notes");
+  const history = JSON.stringify(calls.at(-1).messages);
+  assert.match(history, /previous good notes.*recent question.*recent answer.*current question/);
+  assert.doesNotMatch(history, /summary unavailable/);
+  assert.ok(!history.includes(jpeg));
+});
+test("a quote request for a shown product becomes a form draft with one contact", () => {
+  const product = { sku: "DEN-MAY-42", title: "Đèn thả Mây Đan" };
+  const history = [{ role: "assistant", products: [product] }];
+  const request = "Tôi cần báo giá 2 cái Đèn thả Mây Đan, SKU DEN-MAY-42. Ngân sách dự kiến 5.000.000đ. Liên hệ: demo@example.test / 0900000012.";
+  assert.deepEqual(quoteDraftFromMessage(request, history), {
+    products: [product], initialContact: "demo@example.test", budget: 5000000, initialNotes: "Số lượng cần báo giá: 2."
+  });
+  assert.equal(quoteDraftFromMessage("Đèn thả Mây Đan giá bao nhiêu?", history), null);
+  assert.equal(quoteDraftFromMessage(request, []), null);
+});
 test("missing embedder gives the tool an explicit error", async () => {
   await chat([user("my photo"), assistant("OK"), user("is that image in the catalog?")],
     { imageReference: { thumbnail: jpeg, messageIndex: 0 } });
@@ -184,4 +335,159 @@ test("React keeps summary offsets and the pasted image after displaying related 
     assert.equal(body.imageReference.messageIndex, -2);
     assert.deepEqual(reply.memory, memory);
   } finally { globalThis.fetch = original; }
+});
+test("tool calling emits live status updates and strips leaked DSML markup", async () => {
+  const events = await chat([user("what else is there?")]);
+  assert.ok(events.some(event => typeof event.status === "string" && event.status.includes("danh mục")),
+    "Expected tool-calling status event in NDJSON stream.");
+  const text = events.filter(event => event.delta).map(event => event.delta).join("");
+  assert.equal(text, "Kết quả: Xong.");
+  assert.equal(visibleAssistantText("OK < | | DSML | | calls>< | | DSML | | invoke>"), "OK ");
+  let seenStatus = "";
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{"status":"Đang tìm kiếm…"}\n{"delta":"Xong"}\n{"done":true}\n');
+  try {
+    await streamReply({ memory: null, messages: [] }, user("hi"), () => {}, new AbortController().signal, undefined, s => { seenStatus = s; });
+    assert.equal(seenStatus, "Đang tìm kiếm…");
+  } finally { globalThis.fetch = original; }
+});
+test("capabilities, prompt preview, playground, and chat query parameter overrides work end-to-end", async () => {
+  const { child, address } = await startApp(join(root, "docs", "catalog-v1.example.json"));
+  try {
+    const capRes = await fetch(address + "/api/chat/capabilities");
+    assert.equal(capRes.status, 200);
+    const caps = await capRes.json();
+    assert.equal(caps.model, "mock");
+    assert.equal(caps.visionEnabled, true);
+    assert.equal(caps.catalog.available, true);
+    assert.equal(caps.catalog.products, 1);
+    assert.equal(caps.catalog.services, 1);
+    assert.equal(caps.catalog.knowledge, 1);
+
+    const previewRes = await fetch(address + "/api/chat/prompt-preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        context: "Chỉ trả lời ngắn.",
+        channel: "robot",
+        domain: "Robot để bàn",
+        useCatalog: false,
+        addOns: [{ name: "Giọng điệu!", content: "Thân thiện.", priority: 30 }]
+      })
+    });
+    assert.equal(previewRes.status, 200);
+    const preview = await previewRes.json();
+    assert.match(preview.prompt, /Text-to-Speech/);
+    assert.match(preview.prompt, /<active_domain>/);
+    assert.match(preview.prompt, /<giong_dieu>/);
+    assert.doesNotMatch(preview.prompt, /<domain_catalog>/);
+
+    const pgRes = await fetch(address + "/api/chat/playground/catalog", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "doi tra", catalogKinds: ["knowledge"] })
+    });
+    assert.equal(pgRes.status, 200);
+    const pg = await pgRes.json();
+    assert.equal(pg.available, true);
+    assert.equal(pg.result.total, 1);
+    assert.equal(pg.result.entries[0].kind, "knowledge");
+
+    const robotRes = await fetch(address + "/api/chat?channel=robot&useCatalog=false&domain=Desktop+Robot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: [user("xin chào")], channel: "web", useCatalog: true })
+    });
+    assert.equal(robotRes.status, 200);
+    await robotRes.text();
+    const robotCall = calls.at(-1);
+    assert.match(robotCall.messages[0].content, /Text-to-Speech/);
+    assert.match(robotCall.messages[0].content, /Desktop Robot/);
+    assert.deepEqual(robotCall.tools ?? [], []);
+
+    const scopedRes = await fetch(address + "/api/chat?catalogKinds=knowledge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: [user("tìm chính sách đổi trả")] })
+    });
+    assert.equal(scopedRes.status, 200);
+    await scopedRes.text();
+    assert.match(calls.at(-1).messages[0].content, /record kinds: knowledge/);
+
+    const badAddOns = await fetch(address + "/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messages: [user("hi")],
+        addOns: Array.from({ length: 11 }, (_, i) => ({ name: `a${i}`, content: "x", priority: 1 }))
+      })
+    });
+    assert.equal(badAddOns.status, 400);
+
+    const badQuery = await fetch(address + "/api/chat?catalogKinds=invalid_kind", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: [user("hi")] })
+    });
+    assert.equal(badQuery.status, 400);
+  } finally {
+    await stopApp(child);
+  }
+});
+test("web search playground, capabilities, and Web-SearchWeb tool calling work end-to-end", async () => {
+  const capRes = await fetch(url + "/api/chat/capabilities");
+  assert.equal(capRes.status, 200);
+  const caps = await capRes.json();
+  assert.equal(caps.webSearchAvailable, true);
+  assert.equal(caps.webSearchModel, "tavily");
+
+  const pgRes = await fetch(url + "/api/chat/playground/web-search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query: "AI breakthroughs", maxResults: 3, searchType: "news" })
+  });
+  assert.equal(pgRes.status, 200);
+  const pg = await pgRes.json();
+  assert.equal(pg.available, true);
+  assert.equal(pg.result.status, "ok");
+  assert.equal(pg.result.results[0].url, "https://example.com/ai-news");
+  assert.deepEqual(pg.images, [{ title: "AI News Today", url: "https://example.com/ai-hero.jpg", sourceUrl: "https://example.com/ai-news" }]);
+
+  const chatRes = await fetch(url + "/api/chat?useWebSearch=true", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("tin tức AI mới nhất")] })
+  });
+  assert.equal(chatRes.status, 200);
+  const events = (await chatRes.text()).trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(events.some(event => typeof event.status === "string" && event.status.includes("trên web")),
+    "Expected live web search status update.");
+  const done = events.at(-1);
+  assert.equal(done.done, true);
+  assert.equal(typeof done.elapsedMs, "number");
+  assert.ok(done.elapsedMs >= 0);
+  assert.deepEqual(done.images, [{ title: "AI News Today", url: "https://example.com/ai-hero.jpg", sourceUrl: "https://example.com/ai-news" }]);
+  assert.deepEqual(done.sources.map(source => [source.kind, source.url]),
+    [["web", "https://example.com/ai-news"]]);
+});
+test("STT capabilities and /api/chat/stt audio transcription work end-to-end", async () => {
+  const capRes = await fetch(url + "/api/chat/capabilities");
+  assert.equal(capRes.status, 200);
+  const caps = await capRes.json();
+  assert.equal(caps.sttAvailable, true);
+  assert.equal(caps.sttModel, "groq/whisper-large-v3-turbo");
+  assert.equal(caps.sttLanguage, "vi");
+
+  const validForm = new FormData();
+  validForm.append("file", new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/mpeg" }), "sample.mp3");
+  validForm.append("language", "vi");
+  const sttRes = await fetch(url + "/api/chat/stt", { method: "POST", body: validForm });
+  assert.equal(sttRes.status, 200);
+  const stt = await sttRes.json();
+  assert.deepEqual(stt, { text: "Xin chào robot AI", model: "groq/whisper-large-v3-turbo", language: "vi" });
+
+  const badForm = new FormData();
+  badForm.append("file", new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }), "photo.png");
+  const badRes = await fetch(url + "/api/chat/stt", { method: "POST", body: badForm });
+  assert.equal(badRes.status, 400);
 });

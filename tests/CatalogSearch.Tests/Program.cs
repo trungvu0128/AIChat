@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AIChat;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
 
 var generator = new CountingGenerator();
 var index = new CatalogSearch(generator);
@@ -11,8 +12,9 @@ var query = new EmbeddingInput("question", null);
 
 var requests = Enumerable.Range(0, 4).Select(_ => index.FindAsync(records, query, 2, false, default));
 await Task.WhenAll(requests);
-Check(generator.Calls[new("Forest hike\nWoodland", null)] == 1 && generator.Calls[new("Tower", tower.ImageUrl)] == 1,
-    "Concurrent lookups must share catalog embeddings.");
+Check(generator.Calls[new("Forest hike\nWoodland", null)] == 1 && generator.Calls[new("Tower", null)] == 1
+    && !generator.Calls.ContainsKey(new("Tower", tower.ImageUrl)),
+    "Concurrent text lookups must share catalog embeddings without sending images.");
 Check(generator.Calls[query] == 4, "User queries must be embedded per request.");
 var images = await index.FindAsync(records, new(null, "pasted image"), 2, true, default);
 Check(images.Count == 1 && images[0].Record.Title == "Tower", "Image lookup must exclude text-only items.");
@@ -30,6 +32,218 @@ Check(generator.Calls[update] == 2 && retry.Count == 1 && retry[0].Record.Text =
     "A failed edit must be retried and removed items must disappear.");
 Console.WriteLine("Catalog cache, image filtering, invalidation and retry passed.");
 
+var legacyInput = new EmbeddingInput("Tower", tower.ImageUrl);
+var mixedGenerator = new CountingGenerator
+{
+    FailOnce = legacyInput,
+    Direction = input => input.Text == "Opal" ? (0.8f, 0.6f) : (1f, 0f)
+};
+var mixedIndex = new CatalogSearch(mixedGenerator);
+var opal = new CatalogItem { Sku = "OPAL", Title = "Opal", ImageUrl = "https://example.com/opal.jpg" };
+var rattan = new CatalogItem { Sku = "RATTAN", Title = "Rattan", ImageUrl = "https://example.com/rattan.jpg" };
+CatalogItem[] mixedCatalog = [tower, opal, rattan];
+var productLookup = new CatalogPlugin(mixedCatalog, mixedIndex, "lamp image", NullLogger.Instance);
+await productLookup.FindRelatedImages(default);
+Check(productLookup.Products.Select(product => product.Sku).SequenceEqual(["RATTAN", "OPAL"]),
+    "Product photo search must return products in similarity order even when the catalog includes other photos.");
+Check(!mixedGenerator.Calls.ContainsKey(legacyInput), "Product photo search must not send unrelated photos to the embedder.");
+
+var textLookup = new CatalogPlugin(mixedCatalog, mixedIndex, null, NullLogger.Instance);
+await textLookup.SearchCatalog("woven lamp", default);
+Check(textLookup.Products.Count == 2 && !mixedGenerator.Calls.ContainsKey(legacyInput),
+    "Product text search must skip unrelated entries in a mixed catalog.");
+
+var allImagesLookup = new CatalogPlugin(mixedCatalog, mixedIndex, "lamp image", NullLogger.Instance);
+await allImagesLookup.FindRelatedImages(default, includeNonProductImages: true);
+Check(mixedGenerator.Calls[legacyInput] == 1, "An explicit lookup of non-product photos must still search those records.");
+Console.WriteLine("Mixed catalog image lookup passed.");
+
+var file = Path.GetTempFileName();
+try
+{
+    await File.WriteAllTextAsync(file, """
+        {"schemaVersion":1,"records":[
+          {"id":"service-1","kind":"service","title":"Consultation","text":"Intro call", "price":{"amount":0,"currency":"usd"}},
+          {"id":" SERVICE-1 ","kind":"knowledge","title":"FAQ","text":"Public answers"}
+        ]}
+        """);
+    try
+    {
+        await CatalogData.ReadAsync(file, default);
+        throw new Exception("Expected duplicate record IDs to be rejected.");
+    }
+    catch (InvalidDataException ex)
+    {
+        Check(ex.Message.Contains("record 2"), "Import errors must report the invalid record.");
+    }
+    using var catalog = new CatalogStore();
+    await File.WriteAllTextAsync(file, """[{"title":"First record","text":"Legacy content"}]""");
+    var first = await catalog.ReadAsync(file, default);
+    Check(ReferenceEquals(first, await catalog.ReadAsync(file, default)), "An unchanged catalog must reuse its snapshot.");
+    await File.WriteAllTextAsync(file, """[{"title":"Updated record","text":"Updated legacy catalog entry"}]""");
+    var updated = await catalog.ReadAsync(file, default);
+    Check(updated.Records.Single().Title == "Updated record", "A file update must invalidate the catalog snapshot.");
+}
+finally { File.Delete(file); }
+
+var composer = PromptComposer.CreateDefault();
+var webPrompt = composer.Compose(new PromptContext
+{
+    Channel = PromptChannel.Web,
+    HasCatalog = true,
+    HasDemoProducts = true,
+    UserContext = "Tone: friendly"
+});
+Check(webPrompt.Contains("<core_rules>") && webPrompt.Contains("<domain_catalog>") && webPrompt.Contains("<showroom_demo>")
+    && webPrompt.Contains("<session_context>") && webPrompt.IndexOf("<core_rules>", StringComparison.Ordinal) < webPrompt.IndexOf("<session_context>", StringComparison.Ordinal),
+    "Composed prompt must include ordered sections with core rules before session context.");
+
+var robotPrompt = composer.Compose(new PromptContext
+{
+    Channel = PromptComposer.ParseChannel("robot"),
+    HasCatalog = false
+}, [new PromptSection("domain_robot", "Acknowledge wake-word briefly.", Priority: 25)]);
+Check(robotPrompt.Contains("Text-to-Speech") && robotPrompt.Contains("Catalog is unavailable.") && robotPrompt.Contains("<domain_robot>"),
+    "Robot prompt must apply voice channel style, unavailable catalog notice, and custom add-ons.");
+Console.WriteLine("Prompt composition passed.");
+
+CatalogProduct[] browsed =
+[
+    new("TROUSER-1", "THE TRIPLE-PLEAT TROUSER", "Quần dài xếp ly", null, 1050000, null, null),
+    new("JEAN-1", "THE BACK-BITE JEAN", "Quần jeans", null, 950000, null, null),
+    new("SHIRT-1", "THE LINEN SHIRT", "Áo sơ mi", null, 550000, null, null)
+];
+var filtered = ChatReplyService.FilterMentionedProducts(browsed,
+    "Các mẫu quần dài hiện có: THE TRIPLE-PLEAT TROUSER và THE BACK-BITE JEAN.");
+Check(filtered.Select(p => p.Sku).SequenceEqual(["TROUSER-1", "JEAN-1"]),
+    "Product cards must be filtered to only products mentioned in the assistant reply.");
+var unfiltered = ChatReplyService.FilterMentionedProducts(browsed, "Đây là các mẫu phù hợp.");
+Check(unfiltered.Count == 3, "Generic replies without explicit product names must preserve looked-up products.");
+Console.WriteLine("Product card filtering passed.");
+
+Check(AssistantText.StripLeakedToolMarkup("< | | DSML | | calls>< | | DSML | | invoke name=\"Catalog-ReadCatalog\"></ | | DSML | | calls>") == "",
+    "Spaced DSML tool markup must be stripped.");
+Check(AssistantText.StripLeakedToolMarkup("Chào bạn <｜DSML｜calls><｜DSML｜invoke name=\"x\">") == "Chào bạn ",
+    "Unclosed fullwidth DSML markup must be stripped while preserving prior text.");
+Check(AssistantText.StripLeakedToolMarkup("Giá < 200k và <b>đậm</b>") == "Giá < 200k và <b>đậm</b>",
+    "Normal angle brackets and HTML-like text must not be stripped.");
+Console.WriteLine("Tool markup filtering passed.");
+
+var uiImagePlugin = new CatalogPlugin([opal], null, null, NullLogger.Instance);
+var pageJson = uiImagePlugin.ReadCatalog(showImages: true).GetRawText();
+Check(!pageJson.Contains("imageUrl", StringComparison.OrdinalIgnoreCase) && pageJson.Contains("\"hasImage\":true"),
+    "Tool JSON must expose hasImage without leaking raw imageUrl to the model.");
+Check(uiImagePlugin.Products[0].ImageUrl == opal.ImageUrl && uiImagePlugin.Images[0].Url == opal.ImageUrl,
+    "UI product cards and gallery images must still retain imageUrl.");
+Console.WriteLine("Tool image URL hiding passed.");
+
+var customPrompt = composer.Compose(new PromptContext
+{
+    Channel = PromptChannel.VoiceRobot,
+    Domain = "Trợ lý bán hàng",
+    CatalogEnabled = false,
+    HasCatalog = true
+}, [new PromptSection("Giọng điệu / bán hàng!", "Luôn thân thiện.", Priority: 25)]);
+Check(!customPrompt.Contains("<domain_catalog>") && customPrompt.Contains("<active_domain>")
+    && customPrompt.Contains("Trợ lý bán hàng") && customPrompt.Contains("<giong_dieu_ban_hang>"),
+    "PromptComposer must omit catalog when disabled, include active_domain, and sanitize add-on XML tags.");
+
+var scopedPrompt = composer.Compose(new PromptContext
+{
+    CatalogEnabled = true,
+    HasCatalog = true,
+    CatalogKinds = ["product", "service"]
+});
+Check(scopedPrompt.Contains("Active catalog scope is restricted to record kinds: product, service."),
+    "Catalog prompt must include active catalog kind scope when restricted.");
+
+Check(ChatReplyService.TryValidateCatalogKinds([" PRODUCT ", "Service", "product"], out var normalizedKinds)
+    && normalizedKinds is ["product", "service"],
+    "Catalog kind validation must normalize valid kinds and deduplicate.");
+Check(!ChatReplyService.TryValidateCatalogKinds(["unknown"], out _),
+    "Catalog kind validation must reject unsupported kinds.");
+Console.WriteLine("Prompt customization and kind validation passed.");
+
+string? seenSearchStatus = null;
+var fakeSearch = new FakeWebSearchClient
+{
+    Results = [new WebSearchResult("AI Breakthroughs", "https://example.com/ai", "Latest news snippet", ImageUrl: "https://example.com/ai-hero.jpg")]
+};
+var webPlugin = new WebSearchPlugin(fakeSearch, NullLogger.Instance, status =>
+{
+    seenSearchStatus = status;
+    return Task.CompletedTask;
+});
+var webJson = (await webPlugin.SearchWeb("latest AI news", 3, "news", default)).GetRawText();
+Check(seenSearchStatus is not null && seenSearchStatus.Contains("latest AI news"),
+    "WebSearchPlugin must emit status message during search.");
+Check(webJson.Contains("AI Breakthroughs") && webJson.Contains("\"hasImage\":true")
+    && !webJson.Contains("ai-hero.jpg", StringComparison.OrdinalIgnoreCase)
+    && webPlugin.Sources.Single().Kind == "web"
+    && webPlugin.Sources.Single().Url == "https://example.com/ai"
+    && webPlugin.Images.Single().Url == "https://example.com/ai-hero.jpg"
+    && webPlugin.Images.Single().SourceUrl == "https://example.com/ai",
+    "WebSearchPlugin must return results, hide raw imageUrl from LLM JSON, and record web sources + images.");
+
+var failingPlugin = new WebSearchPlugin(new FakeWebSearchClient { ThrowError = true }, NullLogger.Instance);
+var unavailableJson = (await failingPlugin.SearchWeb("latest AI news", 5, "web", default)).GetRawText();
+Check(unavailableJson.Contains("\"status\":\"unavailable\""),
+    "WebSearchPlugin must handle upstream failures gracefully.");
+
+var webSearchPrompt = composer.Compose(new PromptContext
+{
+    WebSearchEnabled = true,
+    HasWebSearch = true
+});
+Check(webSearchPrompt.Contains("<domain_web_search>") && webSearchPrompt.Contains("Web-SearchWeb"),
+    "PromptComposer must include <domain_web_search> when WebSearchEnabled is true.");
+Check(!composer.Compose(new PromptContext { WebSearchEnabled = false }).Contains("<domain_web_search>"),
+    "PromptComposer must omit <domain_web_search> when WebSearchEnabled is false.");
+Console.WriteLine("Web search plugin and prompt passed.");
+
+var ogHtml = """
+    <html><head>
+      <meta content="/assets/hero.jpg?w=800&amp;q=80" property="og:image" />
+      <meta name="twitter:image" content="https://cdn.example.com/fallback.png" />
+    </head></html>
+    """;
+Check(WebPageImageExtractor.ExtractImageUrlFromHtml(ogHtml, new Uri("https://example.com/news/post")) == "https://example.com/assets/hero.jpg?w=800&q=80",
+    "OpenGraph extractor must decode entities and resolve relative og:image URLs.");
+var svgHtml = """<html><head><meta property="og:image" content="https://example.com/logo.svg" /></head></html>""";
+Check(WebPageImageExtractor.ExtractImageUrlFromHtml(svgHtml, new Uri("https://example.com")) is null,
+    "OpenGraph extractor must skip SVG logos.");
+Check(!WebPageImageExtractor.IsPublicIpAddress(System.Net.IPAddress.Loopback)
+    && !WebPageImageExtractor.IsPublicIpAddress(System.Net.IPAddress.Parse("192.168.1.10"))
+    && !WebPageImageExtractor.IsPublicIpAddress(System.Net.IPAddress.Parse("169.254.169.254"))
+    && WebPageImageExtractor.IsPublicIpAddress(System.Net.IPAddress.Parse("93.184.216.34")),
+    "WebPageImageExtractor must block private/loopback/metadata IPs and allow public IPs.");
+Console.WriteLine("Web page image extractor passed.");
+
+Check(SpeechAudioValidation.IsSupported("voice.webm", "audio/webm;codecs=opus", 1024)
+    && SpeechAudioValidation.IsSupported("clip.mp3", null, 1024)
+    && SpeechAudioValidation.IsSupported("clip.wav", "application/octet-stream", 1024),
+    "SpeechAudioValidation must accept supported audio extensions and MIME types.");
+Check(!SpeechAudioValidation.IsSupported("photo.png", "image/png", 1024)
+    && !SpeechAudioValidation.IsSupported("empty.mp3", "audio/mpeg", 0)
+    && !SpeechAudioValidation.IsSupported("huge.mp3", "audio/mpeg", SpeechAudioValidation.MaxBytes + 1),
+    "SpeechAudioValidation must reject non-audio, empty, or oversized files.");
+
+var sttHandler = new FakeSttHandler();
+using var sttHttp = new HttpClient(sttHandler);
+var sttClient = new GatewaySpeechToTextClient(sttHttp, new Uri("http://localhost/v1/audio/transcriptions"), "secret", "groq/whisper-large-v3-turbo", "vi");
+await using var audioStream = new MemoryStream([1, 2, 3, 4]);
+var sttRes = await sttClient.TranscribeAsync(new SpeechTranscriptionRequest(audioStream, "sample.mp3", "audio/mpeg"), default);
+Check(sttRes.Text == "Xin chào trợ lý"
+    && sttHandler.LastBody.Contains("groq/whisper-large-v3-turbo")
+    && (sttHandler.LastBody.Contains("name=\"language\"") || sttHandler.LastBody.Contains("name=language"))
+    && sttHandler.LastBody.Contains("\r\n\r\nvi\r\n"),
+    "GatewaySpeechToTextClient must send multipart form fields and return trimmed text.");
+await using var audioStream2 = new MemoryStream([1, 2, 3, 4]);
+await sttClient.TranscribeAsync(new SpeechTranscriptionRequest(audioStream2, "auto.mp3", "audio/mpeg", Language: "auto"), default);
+Check(!sttHandler.LastBody.Contains("name=\"language\"") && !sttHandler.LastBody.Contains("name=language"),
+    "Language 'auto' must omit explicit language parameter so Whisper auto-detects.");
+Console.WriteLine("Speech-to-text client passed.");
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
@@ -39,6 +253,7 @@ sealed class CountingGenerator : IEmbeddingGenerator<EmbeddingInput, Embedding<f
 {
     public ConcurrentDictionary<EmbeddingInput, int> Calls { get; } = new();
     public EmbeddingInput? FailOnce { get; set; }
+    public Func<EmbeddingInput, (float X, float Y)>? Direction { get; init; }
     public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(IEnumerable<EmbeddingInput> values,
         EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -53,7 +268,7 @@ sealed class CountingGenerator : IEmbeddingGenerator<EmbeddingInput, Embedding<f
                 throw new HttpRequestException();
             }
             var vector = new float[ArkEmbeddingClient.Dimensions];
-            vector[0] = 1;
+            (vector[0], vector[1]) = Direction?.Invoke(input) ?? (1f, 0f);
             result.Add(new Embedding<float>(vector));
         }
         return result;
@@ -61,4 +276,30 @@ sealed class CountingGenerator : IEmbeddingGenerator<EmbeddingInput, Embedding<f
 
     public object? GetService(Type type, object? key = null) => null;
     public void Dispose() { }
+}
+
+sealed class FakeWebSearchClient : IWebSearchClient
+{
+    public WebSearchResult[] Results { get; init; } = [];
+    public bool ThrowError { get; init; }
+
+    public Task<WebSearchResponse> SearchAsync(string query, int maxResults, string searchType, CancellationToken cancellationToken)
+    {
+        if (ThrowError) throw new HttpRequestException("Search unavailable");
+        return Task.FromResult(new WebSearchResponse("tavily", query, Results));
+    }
+}
+
+sealed class FakeSttHandler : HttpMessageHandler
+{
+    public string LastBody { get; private set; } = "";
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        LastBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"text":"  Xin chào trợ lý  ","language":"vi"}""", System.Text.Encoding.UTF8, "application/json")
+        };
+    }
 }

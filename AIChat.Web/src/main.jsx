@@ -1,26 +1,56 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { streamReply, visibleAssistantText } from "./chat-api";
+import {
+  activeAddOns,
+  defaultChatSettings,
+  fetchCapabilities,
+  normalizeSettings,
+  streamReply,
+  transcribeAudio,
+  visibleAssistantText
+} from "./chat-api";
+import BrandMark, { AI_NAME } from "./BrandMark";
 import ChatMarkdown from "./ChatMarkdown";
+import SettingsPanel from "./SettingsPanel";
+import { ProductCards, QuoteDialog } from "./ProductCards";
+import { isSupportedImage, readImage } from "./image-file";
+import { quoteDraftFromMessage } from "./quote-draft";
 import "./studio.css";
 
 const storageKey = "aichat.studio.chats.v1";
+const defaultsKey = "aichat.studio.defaults.v1";
+const activeChatKey = "aichat.studio.activeChat.v1";
 const newChatKey = "new-chat";
 const messageClock = new Intl.DateTimeFormat("vi-VN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const messageDate = new Intl.DateTimeFormat("vi-VN", { year: "numeric", month: "2-digit", day: "2-digit" });
-const imageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
-const presets = {
-  "Viết nội dung": "Hãy giúp tôi viết và chỉnh sửa nội dung. Hỏi đối tượng đọc và mục tiêu trước khi góp ý. Giữ giọng văn của tôi.",
-  "Review mã": "Hãy review mã nguồn, ưu tiên tính đúng, trường hợp biên và độ dễ đọc. Giải thích vấn đề và đề xuất cách sửa cụ thể.",
-  "Lên kế hoạch": "Hãy giúp tôi xây dựng kế hoạch thực tế. Hỏi mục tiêu, thời hạn và nguồn lực, sau đó đề xuất các bước theo thứ tự ưu tiên."
-};
+
+function loadDefaults() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(defaultsKey) ?? "null");
+    if (saved && typeof saved === "object") {
+      return {
+        name: "",
+        context: typeof saved.context === "string" ? saved.context : "",
+        settings: normalizeSettings(saved.settings)
+      };
+    }
+  } catch {
+    // Default workspace settings apply when storage is unavailable.
+  }
+  return { name: "", context: "", settings: normalizeSettings(defaultChatSettings) };
+}
 
 function loadChats() {
   try {
     const chats = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
     if (Array.isArray(chats)) {
       return chats.filter(chat => typeof chat?.name === "string" && Array.isArray(chat.messages))
-        .map(chat => ({ ...chat, context: typeof chat.context === "string" ? chat.context : "", id: chat.id ?? crypto.randomUUID() }));
+        .map(chat => ({
+          ...chat,
+          context: typeof chat.context === "string" ? chat.context : "",
+          settings: normalizeSettings(chat.settings),
+          id: chat.id ?? crypto.randomUUID()
+        }));
     }
   } catch {
     // The workspace still works when browser storage is unavailable.
@@ -28,25 +58,49 @@ function loadChats() {
   return [];
 }
 
-function ContextPanel({ name, context, onName, onContext, onClose, disabled }) {
-  return <aside className="context-panel" id="context-panel" aria-labelledby="context-heading">
-    <header className="context-head">
-      <div className="context-mark" aria-hidden="true">✦</div>
-      <div><h2 id="context-heading">Ngữ cảnh</h2><p>Hướng dẫn AI trong cuộc trò chuyện này.</p></div>
-      <button type="button" className="icon-button" onClick={onClose} aria-label="Đóng ngữ cảnh">×</button>
-    </header>
-    <fieldset disabled={disabled}>
-      <label htmlFor="chat-name">Tên cuộc trò chuyện</label>
-      <input id="chat-name" value={name} maxLength={80} onChange={event => onName(event.target.value)} placeholder="Ví dụ: Kế hoạch sản phẩm" />
-      <label htmlFor="chat-context">Hướng dẫn cho AI</label>
-      <textarea id="chat-context" value={context} maxLength={8000} rows={6} onChange={event => onContext(event.target.value)} placeholder="Mô tả vai trò, mục tiêu hoặc cách AI nên trả lời…" aria-describedby="context-count" />
-      <div className="count" id="context-count">{context.length.toLocaleString("vi-VN")} / 8.000</div>
-      <div className="presets" aria-label="Mẫu ngữ cảnh">
-        {Object.entries(presets).map(([label, value]) =>
-          <button className="chip" key={label} type="button" onClick={() => onContext(value)} aria-pressed={context === value}>{label}</button>)}
-      </div>
-    </fieldset>
-  </aside>;
+function loadActiveChatId(chats) {
+  try {
+    const savedId = localStorage.getItem(activeChatKey);
+    if (savedId && chats.some(chat => chat.id === savedId)) return savedId;
+  } catch {
+    // Ignore storage errors when restoring the active chat.
+  }
+  return null;
+}
+
+function parseMessageDate(sentAt) {
+  if (!sentAt) return null;
+  const date = new Date(sentAt);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function relativeDay(date) {
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const day = date.toDateString();
+  return day === today.toDateString() ? "Hôm nay"
+    : day === yesterday.toDateString() ? "Hôm qua" : messageDate.format(date);
+}
+
+function HistoryRow({ chat, selected, pending, onOpen, onDelete }) {
+  const name = chat.name.trim() || "Chat chưa đặt tên";
+  const lastMessage = chat.messages.findLast(message => message?.role === "user" && parseMessageDate(message.sentAt));
+  const lastSent = parseMessageDate(lastMessage?.sentAt);
+
+  return <div className="history-row">
+    <button type="button" className="history-item" aria-current={selected ? "true" : undefined}
+      onClick={onOpen} title={name}>
+      <span className="history-icon" aria-hidden="true"><span className="bubble-icon" /></span>
+      <span className="history-copy">
+        <span className="history-name">{name}</span>
+        {lastSent && <time className="history-date" dateTime={lastSent.toISOString()}>{relativeDay(lastSent)}</time>}
+      </span>
+    </button>
+    {pending && <span className="history-progress" role="status" aria-label="Đang trả lời" />}
+    <button type="button" className="history-delete" onClick={onDelete}
+      aria-label={`Xóa ${name}`} title="Xóa cuộc trò chuyện">×</button>
+  </div>;
 }
 
 function App() {
@@ -54,22 +108,64 @@ function App() {
   const [dark, setDark] = useState(() => {
     try { return localStorage.getItem("aichat.studio.theme") === "dark"; } catch { return false; }
   });
-  const [activeId, setActiveId] = useState(null);
-  const [draft, setDraft] = useState({ name: "", context: "" });
+  const [activeId, setActiveId] = useState(() => loadActiveChatId(chats));
+  const [draft, setDraft] = useState(loadDefaults);
+  const [capabilities, setCapabilities] = useState(null);
   const [sessions, setSessions] = useState({});
   const [contextOpen, setContextOpen] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
   const [chatToDelete, setChatToDelete] = useState(null);
+  const [quote, setQuote] = useState(null);
   const [storageError, setStorageError] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const requests = useRef(new Map());
+  const recorderRef = useRef(null);
+  const toolsMenuRef = useRef(null);
+  const imageInputRef = useRef(null);
   const composer = useRef(null);
   const scrollArea = useRef(null);
   const contextButton = useRef(null);
   const active = chats.find(chat => chat.id === activeId);
   const current = active ?? draft;
+  const currentSettings = normalizeSettings(current.settings);
   const sessionKey = active?.id ?? newChatKey;
   const { input = "", attachment = null, pending = null, interrupted = null, status = "" } = sessions[sessionKey] ?? {};
   const visibleTurn = pending ?? interrupted;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchCapabilities(controller.signal).then(setCapabilities).catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      try {
+        if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+        recorderRef.current?.stream?.getTracks().forEach(track => track.stop());
+      } catch { /* Ignore cleanup errors on unmount. */ }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!toolsOpen) return;
+    function onPointerDown(event) {
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(event.target)) {
+        setToolsOpen(false);
+      }
+    }
+    function onKeyDown(event) {
+      if (event.key === "Escape") setToolsOpen(false);
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [toolsOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -85,6 +181,18 @@ function App() {
       setStorageError(true);
     }
   }, [chats]);
+
+  useEffect(() => {
+    try {
+      if (activeId) localStorage.setItem(activeChatKey, activeId);
+      else localStorage.removeItem(activeChatKey);
+    } catch { /* Ignore storage errors. */ }
+    document.querySelector('.history-item[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [activeId]);
+
+  useEffect(() => {
+    composer.current?.focus();
+  }, []);
 
   useEffect(() => {
     scrollArea.current.scrollTop = scrollArea.current.scrollHeight;
@@ -122,32 +230,57 @@ function App() {
     }
   }
 
+  function clearMemory() {
+    if (!active) return;
+    setChats(items => items.map(chat => chat.id === activeId ? { ...chat, memory: null } : chat));
+  }
+
+  function saveDefaults() {
+    try {
+      localStorage.setItem(defaultsKey, JSON.stringify({ context: current.context, settings: currentSettings }));
+    } catch { /* Ignore storage quota failures. */ }
+  }
+
+  function resetDefaults() {
+    try { localStorage.removeItem(defaultsKey); } catch { /* Ignore storage errors. */ }
+    updateField("settings", normalizeSettings(defaultChatSettings));
+  }
+
   async function send(event) {
     event.preventDefault();
     const text = input.trim();
     if ((!text && !attachment) || requests.current.has(sessionKey)) return;
+    const quoteDraft = active && quoteDraftFromMessage(text, active.messages);
+    if (quoteDraft) {
+      const photo = attachment ?? active.messages.findLast(message => message.role === "user" && message.thumbnail)?.thumbnail;
+      setQuote({ ...quoteDraft, photo, trigger: composer.current, sessionKey });
+      updateSession(sessionKey, { status: "", interrupted: null });
+      return;
+    }
     let user = { role: "user", text: text || "Ảnh đã dán", sentAt: new Date().toISOString() };
     const chat = active ?? {
       id: crypto.randomUUID(),
       name: draft.name.trim() || user.text.slice(0, 48),
       context: draft.context,
+      settings: normalizeSettings(draft.settings),
       messages: []
     };
 
     if (!active) {
       setChats(items => [chat, ...items]);
       setActiveId(chat.id);
-      setDraft({ name: "", context: "" });
+      setDraft(loadDefaults());
     }
     const controller = new AbortController();
     requests.current.set(chat.id, controller);
     const isCurrentRequest = () => requests.current.get(chat.id) === controller;
     setSessions(previous => {
-      const next = { ...previous, [chat.id]: { input: "", attachment: null, pending: { user, reply: "" }, status: "Đang chờ phản hồi…" } };
+      const next = { ...previous, [chat.id]: { input: "", attachment: null, pending: { user, reply: "", activity: "Đang xử lý yêu cầu…" }, status: "Đang xử lý yêu cầu…" } };
       if (!active) delete next[newChatKey];
       return next;
     });
     let reply = "";
+    let activity = "Đang xử lý yêu cầu…";
     try {
       const imageData = attachment ? await readImage(attachment) : undefined;
       if (attachment) {
@@ -155,24 +288,29 @@ function App() {
         controller.signal.throwIfAborted();
         if (thumbnail) {
           user = { ...user, thumbnail, imageOnly: !text };
-          if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply } });
+          if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity } });
         }
       }
-      const { memory, images } = await streamReply(chat, { role: "user", text }, delta => {
+      const { memory, images, products, sources, elapsedMs } = await streamReply(chat, { role: "user", text }, delta => {
         reply += delta;
-        if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply } });
-      }, controller.signal, imageData);
+        if (visibleAssistantText(reply).trim()) activity = "";
+        if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
+      }, controller.signal, imageData, statusText => {
+        activity = statusText;
+        if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: statusText });
+      });
       controller.signal.throwIfAborted();
       if (!isCurrentRequest()) return;
-      if (!reply.trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
+      if (!visibleAssistantText(reply).trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
       setChats(items => items.map(item => item.id === chat.id
-        ? { ...item, memory, messages: [...item.messages, user, { role: "assistant", text: reply, images }] } : item));
+        ? { ...item, memory, messages: [...item.messages, user, { role: "assistant", text: visibleAssistantText(reply), images, products, sources, elapsedMs }] } : item));
       updateSession(chat.id, { status: "Đã nhận phản hồi." });
     } catch (error) {
       if (isCurrentRequest()) {
         const status = controller.signal.aborted ? "Đã dừng phản hồi." :
           error.name === "TimeoutError" ? "Phản hồi quá thời gian. Hãy thử lại." : error.message;
-        updateSession(chat.id, { input, attachment, status, interrupted: reply.trim() ? { user, reply } : null });
+        const cleanReply = visibleAssistantText(reply);
+        updateSession(chat.id, { input, attachment, status, interrupted: cleanReply.trim() ? { user, reply: cleanReply } : null });
       }
     } finally {
       if (isCurrentRequest()) {
@@ -182,65 +320,161 @@ function App() {
     }
   }
 
+  function attachImageFile(file) {
+    if (!file || requests.current.has(sessionKey)) return;
+    if (!isSupportedImage(file)) {
+      updateSession(sessionKey, { status: "Hãy chọn ảnh PNG, JPEG hoặc WebP có dung lượng tối đa 4 MB." });
+      return;
+    }
+    updateSession(sessionKey, { attachment: file, status: "" });
+  }
+
   function pasteImage(event) {
     if (requests.current.has(sessionKey)) return;
     const image = Array.from(event.clipboardData.files).find(file => file.type.startsWith("image/"));
     if (!image) return;
     event.preventDefault();
-    if (!imageTypes.has(image.type) || image.size === 0 || image.size > 4 * 1024 * 1024) {
-      updateSession(sessionKey, { status: "Hãy dán ảnh PNG, JPEG hoặc WebP có dung lượng tối đa 4 MB." });
+    attachImageFile(image);
+  }
+
+  async function toggleRecording() {
+    if (requests.current.has(sessionKey) || transcribing) return;
+    if (recording) {
+      recorderRef.current?.stop();
       return;
     }
-    updateSession(sessionKey, { attachment: image, status: "" });
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      updateSession(sessionKey, { status: "Trình duyệt chưa hỗ trợ ghi âm micro." });
+      return;
+    }
+
+    const targetSession = sessionKey;
+    const targetLanguage = currentSettings.sttLanguage;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+        .find(type => MediaRecorder.isTypeSupported(type));
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const chunks = [];
+      recorderRef.current = recorder;
+
+      recorder.ondataavailable = event => {
+        if (event.data && event.data.size > 0) chunks.push(event.data);
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach(track => track.stop());
+        recorderRef.current = null;
+        setRecording(false);
+        const type = recorder.mimeType || "audio/webm";
+        const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(chunks, { type });
+        if (blob.size === 0) {
+          updateSession(targetSession, { status: "Chưa thu được âm thanh." });
+          return;
+        }
+        setTranscribing(true);
+        updateSession(targetSession, { status: "Đang chuyển giọng nói thành văn bản…" });
+        try {
+          const file = new File([blob], `voice-${Date.now()}.${ext}`, { type });
+          const result = await transcribeAudio(file, { language: targetLanguage });
+          const spoken = (result.text ?? "").trim();
+          if (!spoken) {
+            updateSession(targetSession, { status: "Không nghe rõ nội dung. Hãy thử nói lại." });
+            return;
+          }
+          setSessions(previous => {
+            const prevInput = previous[targetSession]?.input ?? "";
+            const nextInput = prevInput.trim() ? `${prevInput.trimEnd()} ${spoken}` : spoken;
+            return { ...previous, [targetSession]: { ...previous[targetSession], input: nextInput, status: "Đã chép giọng nói vào ô nhập." } };
+          });
+          composer.current?.focus();
+        } catch (error) {
+          updateSession(targetSession, { status: error.message });
+        } finally {
+          setTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setRecording(true);
+      updateSession(targetSession, { status: "Đang ghi âm… Nhấn lại nút Nói để dừng." });
+    } catch (error) {
+      setRecording(false);
+      updateSession(targetSession, { status: error?.name === "NotAllowedError" ? "Bạn chưa cấp quyền dùng micro." : "Không mở được micro." });
+    }
   }
 
   const messages = active?.messages ?? [];
+  const enabledAddOnsCount = activeAddOns(currentSettings.addOns).length;
+  const topbarBadges = [];
+  if (currentSettings.channel === "robot") topbarBadges.push("Robot");
+  else if (currentSettings.channel === "api") topbarBadges.push("API");
+  if (currentSettings.domain.trim()) topbarBadges.push(currentSettings.domain.trim());
+  if (!currentSettings.useCatalog) topbarBadges.push("Catalog tắt");
+  else if (currentSettings.catalogKinds.length < 3) {
+    const labels = { product: "SP", service: "DV", knowledge: "KT" };
+    topbarBadges.push(currentSettings.catalogKinds.map(kind => labels[kind] ?? kind).join(" · "));
+  }
+  if (currentSettings.useWebSearch) topbarBadges.push("Web Search");
+  if (!currentSettings.visionEnabled) topbarBadges.push("Vision tắt");
+  if (enabledAddOnsCount > 0) topbarBadges.push(`+${enabledAddOnsCount} add-on`);
   return <div className="app">
-    <aside className={`sidebar${navOpen ? " open" : ""}`} aria-label="Lịch sử chat">
-      <div className="brand"><span className="brand-icon" aria-hidden="true">✦</span><div>AIChat <span>Studio</span></div></div>
+    <aside className={`sidebar${navOpen ? " open" : ""}`} id="chat-history" aria-labelledby="history-heading">
+      <div className="brand">
+        <BrandMark size={34} />
+        <div className="brand-copy">
+          <div className="brand-name"><strong>{AI_NAME}</strong><span className="brand-tag">AI</span></div>
+          <span className="brand-sub">Trợ lý thông minh</span>
+        </div>
+      </div>
       <button className="new-button" type="button" onClick={() => changeChat(null)}>
         <span aria-hidden="true">＋</span> Chat mới
       </button>
-      <h2>Lịch sử chat</h2>
-      {chats.length === 0 && <p className="empty-history">Chưa có cuộc trò chuyện.</p>}
-      <nav className="history-list" aria-label="Cuộc trò chuyện đã lưu">
-        {chats.map(chat => <div className="history-row" key={chat.id}>
-          <button type="button" className="history-item" aria-current={chat.id === activeId ? "true" : undefined}
-            onClick={() => changeChat(chat.id)} title={chat.name}>
-            <span className="bubble-icon" aria-hidden="true" /><span>{chat.name || "Chat chưa đặt tên"}</span>
-          </button>
-          {sessions[chat.id]?.pending && <span className="history-progress" role="status" aria-label="Đang trả lời" />}
-          <button type="button" className="history-delete" onClick={() => setChatToDelete(chat)}
-            aria-label={`Xóa ${chat.name || "chat chưa đặt tên"}`} title="Xóa cuộc trò chuyện">×</button>
-        </div>)}
-      </nav>
-      <p className="local-note"><span aria-hidden="true" />{storageError ? "Không thể lưu trên trình duyệt" : "Lưu trên trình duyệt này"}</p>
+      <h2 id="history-heading">Lịch sử chat</h2>
+      {chats.length === 0 ? <p className="empty-history">Chưa có cuộc trò chuyện.</p> :
+        <nav className="history-list" aria-label="Cuộc trò chuyện đã lưu">
+          {chats.map(chat => <HistoryRow key={chat.id} chat={chat} selected={chat.id === activeId}
+            pending={Boolean(sessions[chat.id]?.pending)} onOpen={() => changeChat(chat.id)}
+            onDelete={() => setChatToDelete(chat)} />)}
+        </nav>}
+      <div className="sidebar-footer">
+        <p className="local-note"><span aria-hidden="true" />{storageError ? "Không thể lưu trên trình duyệt" : "Lưu trên trình duyệt này"}</p>
+      </div>
     </aside>
     {navOpen && <button className="scrim" type="button" aria-label="Đóng lịch sử" onClick={() => setNavOpen(false)} />}
     <main className={`workspace${contextOpen ? " context-open" : ""}`}>
       <header className="topbar">
-        <button type="button" className="icon-button mobile-menu" aria-label={navOpen ? "Đóng lịch sử" : "Mở lịch sử"} aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button>
+        <button type="button" className="icon-button mobile-menu" aria-label={navOpen ? "Đóng lịch sử" : "Mở lịch sử"}
+          aria-controls="chat-history" aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button>
         <h1>{active?.name || "Chat mới"}</h1>
+        {topbarBadges.length > 0 && <div className="topbar-badges" aria-label="Cấu hình đang áp dụng">
+          {topbarBadges.map(badge => <span className="topbar-badge" key={badge}>{badge}</span>)}
+        </div>}
         <button type="button" className="icon-button theme-toggle" aria-label="Giao diện tối" aria-pressed={dark}
           title={dark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"} onClick={() => setDark(value => !value)}>
           <span aria-hidden="true">{dark ? "☀" : "☾"}</span>
         </button>
         <button type="button" className="context-toggle" ref={contextButton} aria-expanded={contextOpen} aria-controls={contextOpen ? "context-panel" : undefined} onClick={() => setContextOpen(!contextOpen)}>
-          <span aria-hidden="true">✦</span> Ngữ cảnh
+          <span aria-hidden="true">✦</span> Tùy chỉnh
         </button>
       </header>
       <div className="conversation" ref={scrollArea} aria-label="Hội thoại">
         {messages.length === 0 && !visibleTurn && <div className="welcome">
           <div className="welcome-art" aria-hidden="true"><i /><i /><i /></div>
           <div className="welcome-copy">
+            <div className="welcome-kicker"><BrandMark size={18} /><span>{AI_NAME} AI</span></div>
             <h2>Bạn muốn<br /><span>bắt đầu từ đâu?</span></h2>
-            <p>Gửi tin nhắn đầu tiên hoặc thêm ngữ cảnh để AI hiểu mục tiêu của bạn.</p>
-            {!contextOpen && <button className="chip" type="button" onClick={() => setContextOpen(true)}>Thiết lập ngữ cảnh <span aria-hidden="true">↗</span></button>}
+            <p>Gửi tin nhắn đầu tiên hoặc mở bảng tùy chỉnh để chọn kênh, domain, prompt và thử catalog.</p>
+            {!contextOpen && <button className="chip" type="button" onClick={() => setContextOpen(true)}>Mở Tùy chỉnh &amp; Playground <span aria-hidden="true">↗</span></button>}
           </div>
         </div>}
         {(messages.length > 0 || visibleTurn) && <div className="transcript">
-          {messages.map((message, index) => <Turn message={message} key={index} />)}
-          {visibleTurn && <><Turn message={visibleTurn.user} /><Turn message={{ role: "assistant", text: visibleTurn.reply || "Đang suy nghĩ…" }} /></>}
+          {messages.map((message, index) => <Turn message={message} key={index} onQuote={product => {
+            const photo = messages.slice(0, index).findLast(turn => turn.role === "user" && turn.thumbnail)?.thumbnail;
+            setQuote({ products: [product], photo, trigger: document.activeElement });
+          }} />)}
+          {visibleTurn && <><Turn message={visibleTurn.user} /><Turn message={{ role: "assistant", text: visibleTurn.reply }} activity={pending ? (visibleTurn.activity || (visibleAssistantText(visibleTurn.reply).trim() ? "" : "Đang suy nghĩ…")) : ""} /></>}
         </div>}
       </div>
       <footer className="composer-wrap">
@@ -256,19 +490,115 @@ function App() {
               }
             }} />
           <div className="composer-row">
-            <span className="composer-context">{attachment ? "Thêm câu hỏi hoặc yêu cầu tìm ảnh nếu cần" : "Có thể dán ảnh vào tin nhắn"}</span>
-            {pending ? <button type="button" className="send-button" aria-label="Dừng phản hồi" onClick={() => requests.current.get(sessionKey)?.abort()}>■</button>
-              : <button type="submit" className="send-button" aria-label="Gửi tin nhắn" disabled={!input.trim() && !attachment}>↑</button>}
+            <div className="composer-tools">
+              <input ref={imageInputRef} className="sr-only" type="file" accept="image/png,image/jpeg,image/webp"
+                disabled={Boolean(pending)}
+                onChange={event => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  attachImageFile(file);
+                }} />
+              <div className="tools-menu-wrap" ref={toolsMenuRef}>
+                <button type="button" className="plus-button" aria-expanded={toolsOpen} aria-haspopup="menu"
+                  aria-label="Mở tùy chọn" title="Thêm ảnh hoặc bật tìm web" disabled={Boolean(pending)}
+                  onClick={() => setToolsOpen(open => !open)}>
+                  <span aria-hidden="true">+</span>
+                </button>
+                {toolsOpen && <div className="tools-popover" role="menu" aria-label="Tùy chọn tin nhắn">
+                  <button type="button" role="menuitem" className="tools-menu-item"
+                    onClick={() => { setToolsOpen(false); imageInputRef.current?.click(); }}>
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" strokeWidth="1.4" />
+                      <circle cx="5.5" cy="6.5" r="1" fill="currentColor" />
+                      <path d="M3.5 11.5L7 8l2.5 2.5 1.5-1.5 2 2.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    <span>Đính kèm ảnh</span>
+                  </button>
+                  <button type="button" role="menuitemcheckbox" aria-checked={currentSettings.useWebSearch}
+                    className="tools-menu-item"
+                    disabled={capabilities !== null && !capabilities.webSearchAvailable}
+                    onClick={() => {
+                      updateField("settings", { ...currentSettings, useWebSearch: !currentSettings.useWebSearch });
+                      setToolsOpen(false);
+                    }}>
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
+                      <path d="M2 8h12M8 2a8.5 8.5 0 0 1 0 12M8 2a8.5 8.5 0 0 0 0 12" stroke="currentColor" strokeWidth="1.2" />
+                    </svg>
+                    <span>Tìm web</span>
+                    {currentSettings.useWebSearch && <span className="menu-check" aria-hidden="true">✓</span>}
+                  </button>
+                </div>}
+              </div>
+              {attachment && (
+                <button type="button" className="tool-tag" disabled={Boolean(pending)}
+                  title="Bỏ ảnh đính kèm" onClick={() => updateSession(sessionKey, { attachment: null })}>
+                  <span>Ảnh</span>
+                  <span aria-hidden="true">×</span>
+                </button>
+              )}
+              {currentSettings.useWebSearch && (
+                <button type="button" className="tool-tag" disabled={Boolean(pending)}
+                  title="Tắt tìm kiếm web"
+                  onClick={() => updateField("settings", { ...currentSettings, useWebSearch: false })}>
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" />
+                    <path d="M2 8h12M8 2a8.5 8.5 0 0 1 0 12M8 2a8.5 8.5 0 0 0 0 12" stroke="currentColor" strokeWidth="1.2" />
+                  </svg>
+                  <span>Tìm web</span>
+                  <span aria-hidden="true">×</span>
+                </button>
+              )}
+              {!attachment && !currentSettings.useWebSearch && (
+                <span className="composer-context">Hoặc dán ảnh Ctrl+V</span>
+              )}
+            </div>
+            <div className="composer-actions">
+              <button type="button" className="mic-button" aria-pressed={recording}
+                disabled={Boolean(pending) || transcribing || (capabilities !== null && !capabilities.sttAvailable)}
+                aria-label={transcribing ? "Đang chuyển giọng nói" : recording ? "Dừng ghi âm" : "Nói bằng micro"}
+                title={capabilities && !capabilities.sttAvailable ? "Backend chưa bật STT" : recording ? "Nhấn để dừng ghi âm" : "Nói bằng micro"}
+                onClick={toggleRecording}>
+                {transcribing ? <span className="mic-busy" aria-hidden="true">…</span>
+                  : recording ? <span className="mic-dot" aria-hidden="true" />
+                  : <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="5.5" y="1.8" width="5" height="8.2" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+                    <path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6v2M5.8 14.6h4.4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                  </svg>}
+              </button>
+              {pending ? <button type="button" className="send-button" aria-label="Dừng phản hồi" onClick={() => requests.current.get(sessionKey)?.abort()}>■</button>
+                : <button type="submit" className="send-button" aria-label="Gửi tin nhắn" disabled={!input.trim() && !attachment}>↑</button>}
+            </div>
           </div>
         </form>
         <p className="status" role="status">{status}</p>
       </footer>
-      {contextOpen && <ContextPanel name={current.name} context={current.context} disabled={Boolean(pending)}
-        onName={value => updateField("name", value)} onContext={value => updateField("context", value)}
+      {contextOpen && <SettingsPanel
+        name={current.name}
+        context={current.context}
+        settings={currentSettings}
+        memory={active?.memory ?? null}
+        capabilities={capabilities}
+        disabled={Boolean(pending)}
+        onName={value => updateField("name", value)}
+        onContext={value => updateField("context", value)}
+        onSettings={value => updateField("settings", value)}
+        onInsertMessage={textValue => {
+          updateSession(sessionKey, { input: textValue });
+          composer.current?.focus();
+        }}
+        onClearMemory={clearMemory}
+        onSaveDefaults={saveDefaults}
+        onResetDefaults={resetDefaults}
         onClose={() => { setContextOpen(false); contextButton.current.focus(); }} />}
     </main>
     {chatToDelete && <DeleteChatDialog chat={chatToDelete}
       onCancel={() => setChatToDelete(null)} onDelete={() => deleteChat(chatToDelete)} />}
+    {quote && <QuoteDialog products={quote.products} initialPhoto={quote.photo} budget={quote.budget}
+      initialContact={quote.initialContact} initialNotes={quote.initialNotes} trigger={quote.trigger}
+      onSaved={() => {
+        if (quote.sessionKey) updateSession(quote.sessionKey, { input: "", attachment: null, status: "Đã gửi yêu cầu báo giá." });
+      }} onClose={() => setQuote(null)} />}
   </div>;
 }
 
@@ -284,15 +614,6 @@ function DeleteChatDialog({ chat, onCancel, onDelete }) {
       <button type="button" onClick={onDelete}>Xóa chat</button>
     </div>
   </dialog>;
-}
-
-function readImage(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error("Không đọc được ảnh đã dán."));
-    reader.readAsDataURL(file);
-  });
 }
 
 async function createImageThumbnail(file) {
@@ -342,19 +663,106 @@ function PastedImage({ src }) {
 }
 
 function MessageTime({ sentAt }) {
-  if (!sentAt) return null;
-  const sent = new Date(sentAt);
-  if (Number.isNaN(sent.getTime())) return null;
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  const day = sent.toDateString();
-  const label = day === today.toDateString() ? "Hôm nay"
-    : day === yesterday.toDateString() ? "Hôm qua" : messageDate.format(sent);
-  return <time className="message-time" dateTime={sentAt}>{label} {messageClock.format(sent)}</time>;
+  const sent = parseMessageDate(sentAt);
+  if (!sent) return null;
+  return <time className="message-time" dateTime={sentAt}>{relativeDay(sent)} {messageClock.format(sent)}</time>;
 }
 
-function Turn({ message }) {
+function sourceHost(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
+function formatElapsed(ms) {
+  if (!Number.isFinite(ms) || ms < 500) return "";
+  return ms < 1000 ? "1s" : `${Math.round(ms / 1000)}s`;
+}
+
+function ImageBentoGallery({ images }) {
+  const [failed, setFailed] = useState(() => new Set());
+  const [lightboxIndex, setLightboxIndex] = useState(null);
+  const dialog = useRef(null);
+
+  const validImages = images.filter(image => !failed.has(image.url));
+
+  useEffect(() => {
+    if (lightboxIndex === null) return;
+    const node = dialog.current;
+    if (node && !node.open) node.showModal();
+  }, [lightboxIndex]);
+
+  if (validImages.length === 0) return null;
+
+  const preview = validImages.slice(0, 3);
+  const safeIndex = lightboxIndex === null ? 0 : Math.min(lightboxIndex, validImages.length - 1);
+  const current = validImages[safeIndex];
+  const currentSource = current?.sourceUrl || current?.url;
+
+  return <section className="bento-gallery" aria-label="Hình ảnh tham khảo">
+    <div className={`bento-grid count-${preview.length}`}>
+      {preview.map((image, index) => (
+        <button key={image.url} type="button" className="bento-tile"
+          aria-label={`Xem ảnh ${image.title}`} onClick={() => setLightboxIndex(index)}>
+          <img src={image.url} alt={image.title} loading="lazy" referrerPolicy="no-referrer"
+            onError={() => setFailed(prev => {
+              const next = new Set(prev);
+              next.add(image.url);
+              return next;
+            })} />
+          {index === 2 && validImages.length > 3 && (
+            <span className="bento-count-badge" aria-label={`${validImages.length} ảnh`}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" strokeWidth="1.5" />
+                <circle cx="5.5" cy="6.5" r="1" fill="currentColor" />
+                <path d="M3.5 11.5L7 8l2.5 2.5 1.5-1.5 2 2.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              {validImages.length}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+    {lightboxIndex !== null && current && (
+      <dialog ref={dialog} className="gallery-lightbox" aria-label={current.title}
+        onCancel={() => setLightboxIndex(null)}
+        onClick={event => { if (event.target === dialog.current) setLightboxIndex(null); }}>
+        <div className="lightbox-stage">
+          <button type="button" className="icon-button lightbox-close" aria-label="Đóng xem ảnh"
+            onClick={() => setLightboxIndex(null)}>×</button>
+          {validImages.length > 1 && <>
+            <button type="button" className="lightbox-nav prev" aria-label="Ảnh trước"
+              onClick={() => setLightboxIndex((safeIndex - 1 + validImages.length) % validImages.length)}>‹</button>
+            <button type="button" className="lightbox-nav next" aria-label="Ảnh sau"
+              onClick={() => setLightboxIndex((safeIndex + 1) % validImages.length)}>›</button>
+          </>}
+          <img src={current.url} alt={current.title} referrerPolicy="no-referrer" />
+        </div>
+        <div className="lightbox-meta">
+          <strong title={current.title}>{current.title}</strong>
+          {/^https?:\/\//i.test(currentSource ?? "") && (
+            <a href={currentSource} target="_blank" rel="noreferrer">
+              {sourceHost(currentSource) || "Mở nguồn"} ↗
+            </a>
+          )}
+        </div>
+        {validImages.length > 1 && <div className="lightbox-thumbs" aria-label="Danh sách ảnh">
+          {validImages.map((image, index) => (
+            <button key={image.url} type="button" className="lightbox-thumb"
+              aria-current={index === safeIndex ? "true" : undefined}
+              aria-label={`Chọn ảnh ${index + 1}`} onClick={() => setLightboxIndex(index)}>
+              <img src={image.url} alt="" referrerPolicy="no-referrer" />
+            </button>
+          ))}
+        </div>}
+      </dialog>
+    )}
+  </section>;
+}
+
+function Turn({ message, onQuote, activity }) {
   if (message.role === "user") {
     return <>
       <MessageTime sentAt={message.sentAt} />
@@ -364,19 +772,41 @@ function Turn({ message }) {
       </article>
     </>;
   }
-  const hasImages = Boolean(message.images?.length);
-  return <article className="turn assistant" aria-label="AIChat">
-    {!hasImages && <strong className="turn-author">✦ AIChat</strong>}
-    {hasImages && <section className="catalog-gallery" aria-label="Ảnh từ catalog">
-      {message.images.map(image => <figure key={image.url}>
-        <a href={image.url} target="_blank" rel="noreferrer" aria-label={`Mở ảnh ${image.title} trong thẻ mới`}>
-          <img src={image.url} alt={image.title} loading="lazy" referrerPolicy="no-referrer" />
-          <span className="photo-open" aria-hidden="true">Mở ảnh ↗</span>
-        </a>
-        <figcaption>{image.title}</figcaption>
-      </figure>)}
-    </section>}
-    <ChatMarkdown text={visibleAssistantText(message.text)} />
+  const products = message.products ?? [];
+  const sources = (message.sources ?? []).filter(source => source.kind !== "product"
+    || (source.url && !products.some(product => product.productUrl === source.url)));
+  const images = message.images?.filter(image => !products.some(product => product.imageUrl === image.url)) ?? [];
+  const visibleText = visibleAssistantText(message.text);
+  const elapsedLabel = formatElapsed(message.elapsedMs);
+  return <article className="turn assistant" aria-label={AI_NAME}>
+    <div className="turn-head">
+      <div className="turn-author"><BrandMark size={20} /><span>{AI_NAME}</span></div>
+      {elapsedLabel && <span className="turn-elapsed">Đã xử lý trong {elapsedLabel}</span>}
+    </div>
+    {images.length > 0 && <ImageBentoGallery images={images} />}
+    {visibleText.trim() && <ChatMarkdown text={visibleText} />}
+    {activity && <div className="turn-activity" role="status" aria-live="polite">
+      <span className="activity-dot" aria-hidden="true" />
+      <span>{activity}</span>
+    </div>}
+    {products.length > 0 && <ProductCards products={products} onAction={onQuote} />}
+    {sources.length > 0 && <div className="source-pills" aria-label="Nguồn tham khảo">
+      {sources.map(source => {
+        const isHttp = /^https?:\/\//i.test(source.url ?? "");
+        const label = (isHttp && sourceHost(source.url)) || source.title;
+        return isHttp ? (
+          <a key={source.id} className="source-pill" href={source.url} target="_blank" rel="noreferrer" title={source.title}>
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M2 8h12M8 2a8.5 8.5 0 0 1 0 12M8 2a8.5 8.5 0 0 0 0 12" stroke="currentColor" strokeWidth="1.2" />
+            </svg>
+            <span>{label}</span>
+          </a>
+        ) : (
+          <span key={source.id} className="source-pill" title={source.title}><span>{label}</span></span>
+        );
+      })}
+    </div>}
   </article>;
 }
 

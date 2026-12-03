@@ -1,0 +1,147 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json.Serialization;
+
+namespace AIChat;
+
+public sealed record SpeechTranscriptionRequest(
+    Stream AudioStream,
+    string FileName,
+    string? ContentType = null,
+    string? Language = null,
+    string? Prompt = null);
+
+public sealed record SpeechTranscriptionResult(string Text, string? Model = null, string? Language = null);
+
+public interface ISpeechToTextClient
+{
+    Task<SpeechTranscriptionResult> TranscribeAsync(SpeechTranscriptionRequest request, CancellationToken cancellationToken);
+}
+
+public static class SpeechAudioValidation
+{
+    public const long MaxBytes = 25 * 1024 * 1024;
+
+    private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm", ".ogg", ".flac", ".opus"
+    };
+
+    public static bool IsSupported(string? fileName, string? contentType, long length)
+    {
+        if (length is <= 0 or > MaxBytes) return false;
+
+        string ext = Path.GetExtension(fileName?.Trim() ?? "");
+        bool validExtension = SupportedExtensions.Contains(ext);
+        if (string.IsNullOrWhiteSpace(contentType))
+            return validExtension;
+
+        string mime = contentType.Split(';', 2)[0].Trim();
+        if (mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+            || mime.Equals("video/webm", StringComparison.OrdinalIgnoreCase)
+            || mime.Equals("video/mp4", StringComparison.OrdinalIgnoreCase)
+            || mime.Equals("application/ogg", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return mime.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase) && validExtension;
+    }
+}
+
+public sealed class GatewaySpeechToTextClient(
+    HttpClient httpClient,
+    Uri endpoint,
+    string apiKey,
+    string model = "groq/whisper-large-v3-turbo",
+    string? defaultLanguage = "vi",
+    TimeSpan? timeout = null) : ISpeechToTextClient
+{
+    private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(45);
+
+    public string Model => model;
+    public Uri Endpoint => endpoint;
+    public string? DefaultLanguage => defaultLanguage;
+
+    public async Task<SpeechTranscriptionResult> TranscribeAsync(
+        SpeechTranscriptionRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.AudioStream);
+
+        string fileName = string.IsNullOrWhiteSpace(request.FileName) ? "audio.webm" : Path.GetFileName(request.FileName.Trim());
+        string? language = CatalogData.Clean(request.Language) ?? defaultLanguage;
+        if (string.Equals(language, "auto", StringComparison.OrdinalIgnoreCase))
+            language = null;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(requestTimeout);
+
+        using var form = new MultipartFormDataContent();
+        var fileContent = new StreamContent(request.AudioStream);
+        if (!string.IsNullOrWhiteSpace(request.ContentType))
+        {
+            string mime = request.ContentType.Split(';', 2)[0].Trim();
+            if (MediaTypeHeaderValue.TryParse(mime, out var parsedType))
+                fileContent.Headers.ContentType = parsedType;
+        }
+        form.Add(fileContent, "file", fileName);
+        form.Add(new StringContent(model), "model");
+        form.Add(new StringContent("json"), "response_format");
+
+        if (!string.IsNullOrWhiteSpace(language))
+            form.Add(new StringContent(language), "language");
+
+        if (CatalogData.Clean(request.Prompt) is { } prompt)
+            form.Add(new StringContent(prompt), "prompt");
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = form };
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+        using var response = await httpClient.SendAsync(httpRequest, linked.Token);
+        response.EnsureSuccessStatusCode();
+
+        var payload = await response.Content.ReadFromJsonAsync<TranscriptionPayload>(linked.Token)
+            ?? throw new InvalidDataException("Gateway returned an empty transcription payload.");
+
+        return new SpeechTranscriptionResult(
+            payload.Text?.Trim() ?? "",
+            model,
+            CatalogData.Clean(payload.Language) ?? language);
+    }
+
+    public static GatewaySpeechToTextClient? TryCreate(HttpClient httpClient)
+    {
+        if (string.Equals(AppSettings.Get("Stt:Enabled", "AICHAT_STT_ENABLED"), "false", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        string? configuredEndpoint = AppSettings.Get("Stt:Endpoint", "AICHAT_STT_ENDPOINT");
+        Uri endpoint = !string.IsNullOrWhiteSpace(configuredEndpoint)
+            ? new Uri(configuredEndpoint.Trim())
+            : new Uri(ChatClientFactory.Endpoint.ToString().TrimEnd('/') + "/audio/transcriptions");
+
+        string model = CatalogData.Clean(AppSettings.Get("Stt:Model", "AICHAT_STT_MODEL")) ?? "groq/whisper-large-v3-turbo";
+        string? defaultLanguage = CatalogData.Clean(AppSettings.Get("Stt:Language", "AICHAT_STT_LANGUAGE")) ?? "vi";
+        string apiKey = AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY")
+            ?? AppSettings.Get("WebSearch:ApiKey", "AICHAT_WEB_SEARCH_API_KEY")
+            ?? AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey")
+            ?? "local";
+
+        string timeoutRaw = AppSettings.Get("Stt:TimeoutSeconds", "AICHAT_STT_TIMEOUT_SECONDS") ?? "45";
+        if (!int.TryParse(timeoutRaw, out int timeoutSeconds) || timeoutSeconds is < 1 or > 120)
+            throw new InvalidOperationException("Stt:TimeoutSeconds must be between 1 and 120.");
+
+        return new GatewaySpeechToTextClient(
+            httpClient,
+            endpoint,
+            apiKey.Trim(),
+            model,
+            defaultLanguage,
+            TimeSpan.FromSeconds(timeoutSeconds));
+    }
+
+    private sealed record TranscriptionPayload(
+        [property: JsonPropertyName("text")] string? Text,
+        [property: JsonPropertyName("language")] string? Language = null);
+}

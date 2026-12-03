@@ -3,7 +3,7 @@ using Microsoft.Extensions.AI;
 
 namespace AIChat;
 
-internal sealed class ChatContext
+public sealed class ChatContext
 {
     private const int MessageOverhead = 16;
     private const int SafetyMargin = 256;
@@ -47,6 +47,7 @@ internal sealed class ChatContext
             fixedCost += Cost(catalogPreview);
         }
         int covered = 0;
+        int summarized = 0;
         if (fixedCost + summaryCost + historyCost > budget)
         {
             // Keep roughly half of the spare room for recent pairs so we don't re-summarize every turn.
@@ -67,9 +68,10 @@ internal sealed class ChatContext
                 covered -= 2;
             }
 
-            if (covered > 0)
+            if (covered > 0 && await SummarizeAsync(summary, turns.Take(covered), client, cancellationToken) is { } updatedSummary)
             {
-                summary = await SummarizeAsync(summary, turns.Take(covered), client, cancellationToken);
+                summary = updatedSummary;
+                summarized = covered;
             }
         }
 
@@ -80,12 +82,12 @@ internal sealed class ChatContext
         }
 
         prefix.AddRange(turns.Skip(covered));
-        return new(prefix, summary, covered);
+        return new(prefix, summary, covered, summarized);
     }
 
     public static bool IsValidSummary(string? text) => text is null || Encoding.UTF8.GetByteCount(text) <= SummaryBytes;
 
-    private async Task<string> SummarizeAsync(
+    private async Task<string?> SummarizeAsync(
         string? summary, IEnumerable<ChatMessage> turns, IChatClient client, CancellationToken cancellationToken)
     {
         const string previousLabel = "Previous notes:\n";
@@ -95,7 +97,7 @@ internal sealed class ChatContext
         var batch = new StringBuilder();
         int usedBytes = 0;
 
-        async Task FlushAsync()
+        async Task<bool> FlushAsync()
         {
             ChatResponse response = await client.GetResponseAsync(
                 [
@@ -104,14 +106,12 @@ internal sealed class ChatContext
                 ],
                 new ChatOptions { MaxOutputTokens = SummaryOutputTokens },
                 cancellationToken);
-            if (string.IsNullOrWhiteSpace(response.Text))
-            {
-                throw new InvalidOperationException("Model returned an empty chat summary.");
-            }
+            if (string.IsNullOrWhiteSpace(response.Text)) return false;
 
             summary = FitSummary(response.Text.Trim());
             batch.Clear();
             usedBytes = 0;
+            return true;
         }
 
         foreach (ChatMessage turn in turns)
@@ -119,16 +119,13 @@ internal sealed class ChatContext
             string excerpt = (turn.Role == ChatRole.User ? "\nUser: " : "\nAssistant: ") + turn.Text;
             foreach (Rune rune in excerpt.EnumerateRunes())
             {
-                if (usedBytes + rune.Utf8SequenceLength > batchBytes)
-                {
-                    await FlushAsync();
-                }
+                if (usedBytes + rune.Utf8SequenceLength > batchBytes && !await FlushAsync()) return null;
                 batch.Append(rune.ToString());
                 usedBytes += rune.Utf8SequenceLength;
             }
         }
-        if (usedBytes > 0) await FlushAsync();
-        return summary!;
+        if (usedBytes > 0 && !await FlushAsync()) return null;
+        return summary;
     }
 
     private static string FitSummary(string summary)
@@ -158,6 +155,6 @@ internal sealed class ChatContext
     }
 }
 
-internal sealed record PreparedChat(List<ChatMessage> Messages, string? Summary, int CoveredMessages);
+public sealed record PreparedChat(List<ChatMessage> Messages, string? Summary, int SkippedMessages, int SummarizedMessages);
 
-internal sealed class ChatContextLimitException : Exception;
+public sealed class ChatContextLimitException : Exception;

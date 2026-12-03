@@ -5,7 +5,7 @@ using System.ClientModel.Primitives;
 
 namespace AIChat;
 
-internal static class ChatClientFactory
+public static class ChatClientFactory
 {
     public static string Model => AppSettings.Get("Chat:Model", "AICHAT_MODEL", "ModelName") ?? "oc/big-pickle";
     public static Uri Endpoint => new(AppSettings.Get("Chat:Endpoint", "AICHAT_ENDPOINT", "ChatEndpoint") ?? "http://localhost:20128/v1");

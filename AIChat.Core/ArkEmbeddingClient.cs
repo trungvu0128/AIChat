@@ -5,9 +5,9 @@ using Microsoft.Extensions.AI;
 
 namespace AIChat;
 
-internal sealed record EmbeddingInput(string? Text, string? ImageUrl);
+public sealed record EmbeddingInput(string? Text, string? ImageUrl);
 
-internal sealed class ArkEmbeddingClient(HttpClient httpClient, string apiKey, string model)
+public sealed class ArkEmbeddingClient(HttpClient httpClient, string apiKey, string model)
     : IEmbeddingGenerator<EmbeddingInput, Embedding<float>>
 {
     private const string Endpoint = "https://ark.ap-southeast.bytepluses.com/api/v3/embeddings/multimodal";

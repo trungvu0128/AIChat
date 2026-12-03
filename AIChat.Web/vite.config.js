@@ -1,11 +1,11 @@
 import { defineConfig } from "vite";
 
-const backend = "http://localhost:5074";
+const localBackend = "http://localhost:5074";
 const proxy = {
   "/api": {
-    target: backend,
+    target: process.env.AICHAT_WEB_PROXY_TARGET ?? localBackend,
     changeOrigin: true,
-    headers: { Origin: backend }
+    headers: { Origin: localBackend }
   }
 };
 

@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "records": [
+    {
+      "id": "fashion:linen-ii",
+      "kind": "product",
+      "sku": "LINEN-II",
+      "title": "Áo sơ mi linen",
+      "text": "Áo dài tay dáng rộng, chất linen màu trắng.",
+      "category": "fashion",
+      "price": { "amount": 690000, "currency": "VND" },
+      "availability": "in_stock",
+      "attributes": { "size": "II", "color": "Trắng", "styleId": "LINEN" },
+      "productUrl": "https://example.com/products/linen"
+    },
+    {
+      "id": "service:photo-studio",
+      "kind": "service",
+      "title": "Chụp ảnh studio",
+      "text": "Gói chụp cá nhân trong studio, có 10 ảnh đã chỉnh sửa.",
+      "category": "photography",
+      "price": { "amount": 85, "currency": "USD" },
+      "availability": "on_request",
+      "attributes": { "duration": "60 phút", "location": "Hà Nội" },
+      "sourceUrl": "https://example.com/services/photo-studio"
+    },
+    {
+      "id": "policy:returns:window",
+      "kind": "knowledge",
+      "title": "Thời hạn đổi trả",
+      "text": "Khách có 7 ngày kể từ lúc nhận hàng để yêu cầu đổi trả. Sản phẩm cần còn tem.",
+      "category": "policies",
+      "sourceUrl": "https://example.com/policies/returns"
+    }
+  ]
+}

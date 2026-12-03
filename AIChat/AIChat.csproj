@@ -9,19 +9,16 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="CommunityToolkit.VectorData.InMemory" Version="1.0.1" />
-    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="11.0.0" />
-    <PackageReference Include="Microsoft.Extensions.AI" Version="11.0.0" />
-    <PackageReference Include="Microsoft.SemanticKernel.Core" Version="1.82.0" />
-    <PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.0" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.UserSecrets" Version="11.0.0" />
-    <PackageReference Include="OpenAI" Version="2.15.0" />
+    <ProjectReference Include="..\AIChat.Core\AIChat.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="CatalogSearch.Tests" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <None Update="catalog.example.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="catalog.example.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="catalog.showroom.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="../AIChat.Web/public/showroom-assets/*.jpg" Link="showroom-assets/%(Filename)%(Extension)"
+      CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 

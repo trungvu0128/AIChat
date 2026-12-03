@@ -1,0 +1,630 @@
+import { useEffect, useRef, useState } from "react";
+import BrandMark from "./BrandMark";
+import {
+  buildChatQuery,
+  defaultChatSettings,
+  previewPrompt,
+  queryCatalogPlayground,
+  queryWebSearchPlayground,
+  transcribeAudio
+} from "./chat-api";
+
+const contextPresets = {
+  "Bán hàng tư vấn": "Đóng vai tư vấn viên bán hàng thân thiện, trung thực về giá, size và tồn kho theo dữ liệu cửa hàng.",
+  "Robot để bàn": "Đóng vai trợ lý robot để bàn thân thiện, trả lời ngắn gọn, tự nhiên để đọc thành tiếng và ưu tiên hành động rõ ràng.",
+  "Viết nội dung": "Hãy giúp tôi viết và chỉnh sửa nội dung. Hỏi đối tượng đọc và mục tiêu trước khi góp ý. Giữ giọng văn của tôi.",
+  "Review mã": "Hãy review mã nguồn, ưu tiên tính đúng, trường hợp biên và độ dễ đọc. Giải thích vấn đề và đề xuất cách sửa cụ thể.",
+  "Lên kế hoạch": "Hãy giúp tôi xây dựng kế hoạch thực tế. Hỏi mục tiêu, thời hạn và nguồn lực, sau đó đề xuất các bước theo thứ tự ưu tiên."
+};
+
+const domainOptions = [
+  { label: "Tự do", value: "" },
+  { label: "Bán hàng", value: "Bán hàng & Showroom" },
+  { label: "Trợ lý Robot", value: "Trợ lý Robot để bàn" },
+  { label: "Kỹ thuật", value: "Kỹ thuật & Lập trình" }
+];
+
+const channelOptions = [
+  { value: "web", label: "Web Chat", note: "Trả lời bằng Markdown dễ đọc" },
+  { value: "robot", label: "Robot (Voice)", note: "Văn nói ngắn gọn cho TTS, bỏ Markdown & URL" },
+  { value: "api", label: "API", note: "Trực tiếp, cô đọng, ít lời dẫn" }
+];
+
+const kindOptions = [
+  { value: "product", label: "Sản phẩm" },
+  { value: "service", label: "Dịch vụ" },
+  { value: "knowledge", label: "Kiến thức" }
+];
+
+const addOnTemplates = [
+  { label: "+ Gợi ý hỏi tiếp", name: "follow_up", priority: 40, content: "Cuối câu trả lời, gợi ý 1 câu hỏi tiếp theo ngắn gọn để khách dễ chọn." },
+  { label: "+ Văn nói Robot", name: "robot_tone", priority: 35, content: "Xưng hô gần gũi, mỗi câu tối đa 20 từ để đọc qua loa rõ ràng." },
+  { label: "+ Dạng checklist", name: "checklist", priority: 45, content: "Trình bày các bước hành động ngắn gọn theo từng ý chính." }
+];
+
+function PromptPreviewDialog({ prompt, error, onClose }) {
+  const dialog = useRef(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+
+  async function copyPrompt() {
+    if (!prompt) return;
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch { /* Clipboard may be unavailable in restricted contexts. */ }
+  }
+
+  return <dialog ref={dialog} className="prompt-preview-dialog" aria-labelledby="prompt-preview-title" onCancel={onClose}>
+    <header className="prompt-preview-head">
+      <div>
+        <h2 id="prompt-preview-title">System Prompt sau khi ghép</h2>
+        <p>Đúng nội dung `PromptComposer` sẽ gửi cho model.</p>
+      </div>
+      <button type="button" className="icon-button" onClick={onClose} aria-label="Đóng xem trước">×</button>
+    </header>
+    {error ? <p className="panel-error" role="alert">{error}</p> : <pre className="prompt-preview-code">{prompt}</pre>}
+    <div className="prompt-preview-actions">
+      {!error && <button type="button" className="chip" onClick={copyPrompt}>{copied ? "Đã sao chép" : "Sao chép prompt"}</button>}
+      <button type="button" className="chip primary" onClick={onClose}>Đóng</button>
+    </div>
+  </dialog>;
+}
+
+export default function SettingsPanel({
+  name,
+  context,
+  settings,
+  memory,
+  capabilities,
+  disabled,
+  onName,
+  onContext,
+  onSettings,
+  onInsertMessage,
+  onClearMemory,
+  onSaveDefaults,
+  onResetDefaults,
+  onClose
+}) {
+  const [tab, setTab] = useState("config");
+  const [defaultNote, setDefaultNote] = useState("");
+  const [preview, setPreview] = useState(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [copiedQuery, setCopiedQuery] = useState(false);
+
+  const [pgQuery, setPgQuery] = useState("");
+  const [pgCategory, setPgCategory] = useState("");
+  const [pgMaxPrice, setPgMaxPrice] = useState("");
+  const [pgCurrency, setPgCurrency] = useState("VND");
+  const [pgAvailability, setPgAvailability] = useState("");
+  const [pgBusy, setPgBusy] = useState(false);
+  const [pgError, setPgError] = useState("");
+  const [pgResult, setPgResult] = useState(null);
+
+  const [wsQuery, setWsQuery] = useState("");
+  const [wsType, setWsType] = useState("web");
+  const [wsMax, setWsMax] = useState("5");
+  const [wsBusy, setWsBusy] = useState(false);
+  const [wsError, setWsError] = useState("");
+  const [wsResult, setWsResult] = useState(null);
+
+  const [sttFile, setSttFile] = useState(null);
+  const [sttBusy, setSttBusy] = useState(false);
+  const [sttError, setSttError] = useState("");
+  const [sttResult, setSttResult] = useState(null);
+
+  const activeSettings = settings ?? defaultChatSettings;
+  const serverVision = capabilities?.visionEnabled !== false;
+  const webSearchAvailable = Boolean(capabilities?.webSearchAvailable);
+  const sttAvailable = Boolean(capabilities?.sttAvailable);
+  const catalogInfo = capabilities?.catalog;
+  const queryString = buildChatQuery(activeSettings);
+
+  function updateSetting(changes) {
+    onSettings({ ...activeSettings, ...changes });
+  }
+
+  function toggleKind(kind) {
+    const current = activeSettings.catalogKinds ?? ["product", "service", "knowledge"];
+    if (current.includes(kind)) {
+      if (current.length === 1) return;
+      updateSetting({ catalogKinds: current.filter(item => item !== kind) });
+    } else {
+      updateSetting({ catalogKinds: [...current, kind] });
+    }
+  }
+
+  function addNewAddOn(template) {
+    if ((activeSettings.addOns?.length ?? 0) >= 10) return;
+    const next = {
+      id: crypto.randomUUID(),
+      name: template?.name ?? `addon_${(activeSettings.addOns?.length ?? 0) + 1}`,
+      priority: template?.priority ?? 50,
+      content: template?.content ?? "",
+      enabled: true
+    };
+    updateSetting({ addOns: [...(activeSettings.addOns ?? []), next] });
+  }
+
+  function updateAddOn(id, changes) {
+    updateSetting({
+      addOns: (activeSettings.addOns ?? []).map(item => item.id === id ? { ...item, ...changes } : item)
+    });
+  }
+
+  function removeAddOn(id) {
+    updateSetting({
+      addOns: (activeSettings.addOns ?? []).filter(item => item.id !== id)
+    });
+  }
+
+  async function openPreview() {
+    setPreviewBusy(true);
+    try {
+      const data = await previewPrompt({ context, settings: activeSettings }, AbortSignal.timeout(15000));
+      setPreview({ prompt: data.prompt, error: "" });
+    } catch (error) {
+      setPreview({ prompt: "", error: error.message });
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
+  async function runCatalogPlayground(event) {
+    event?.preventDefault();
+    setPgBusy(true);
+    setPgError("");
+    try {
+      const data = await queryCatalogPlayground({
+        query: pgQuery.trim() || null,
+        catalogKinds: activeSettings.catalogKinds,
+        category: pgCategory || null,
+        maxPrice: pgMaxPrice ? Number(pgMaxPrice) : null,
+        currency: pgMaxPrice ? pgCurrency : null,
+        availability: pgAvailability || null,
+        offset: 0
+      }, AbortSignal.timeout(20000));
+      setPgResult(data);
+    } catch (error) {
+      setPgError(error.message);
+    } finally {
+      setPgBusy(false);
+    }
+  }
+
+  async function runWebPlayground(event) {
+    event?.preventDefault();
+    const query = wsQuery.trim();
+    if (!query) return;
+    setWsBusy(true);
+    setWsError("");
+    try {
+      const data = await queryWebSearchPlayground({
+        query,
+        searchType: wsType,
+        maxResults: Number(wsMax)
+      }, AbortSignal.timeout(20000));
+      setWsResult(data);
+    } catch (error) {
+      setWsError(error.message);
+    } finally {
+      setWsBusy(false);
+    }
+  }
+
+  async function runSttPlayground(event) {
+    event?.preventDefault();
+    if (!sttFile || sttBusy) return;
+    setSttBusy(true);
+    setSttError("");
+    const started = performance.now();
+    try {
+      const data = await transcribeAudio(sttFile, {
+        language: activeSettings.sttLanguage,
+        signal: AbortSignal.timeout(50000)
+      });
+      setSttResult({ ...data, elapsedMs: Math.round(performance.now() - started) });
+    } catch (error) {
+      setSttError(error.message);
+    } finally {
+      setSttBusy(false);
+    }
+  }
+
+  async function copyQueryUrl() {
+    const fullUrl = `${location.origin}/api/chat${queryString}`;
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedQuery(true);
+      setTimeout(() => setCopiedQuery(false), 1800);
+    } catch { /* Ignore clipboard errors in restricted browsers. */ }
+  }
+
+  function handleSaveDefaults() {
+    onSaveDefaults();
+    setDefaultNote("Đã lưu làm mặc định cho chat mới.");
+    setTimeout(() => setDefaultNote(""), 2200);
+  }
+
+  const entries = pgResult?.result?.entries ?? [];
+
+  return <aside className="context-panel" id="context-panel" aria-labelledby="context-heading">
+    <header className="context-head">
+      <BrandMark size={34} />
+      <div><h2 id="context-heading">Tùy chỉnh &amp; Playground</h2><p>Điều chỉnh prompt, kênh, catalog và thử API.</p></div>
+      <button type="button" className="icon-button" onClick={onClose} aria-label="Đóng bảng tùy chỉnh">×</button>
+    </header>
+
+    <div className="settings-tabs" role="tablist" aria-label="Nhóm tùy chỉnh">
+      {[
+        ["config", "Cấu hình"],
+        ["prompt", "Prompt"],
+        ["playground", "Playground"],
+        ["memory", "Bộ nhớ"]
+      ].map(([key, label]) => (
+        <button key={key} type="button" role="tab" aria-selected={tab === key}
+          className={`settings-tab${tab === key ? " active" : ""}`} onClick={() => setTab(key)}>
+          {label}
+        </button>
+      ))}
+    </div>
+
+    {tab === "config" && <div className="settings-section">
+      <section className="cap-card" aria-label="Trạng thái Backend">
+        <div className="cap-title">Trạng thái Backend</div>
+        <div className="cap-model" title={capabilities?.model}>{capabilities?.model ?? "Đang kiểm tra…"}</div>
+        <div className="cap-badges">
+          <span className={`cap-badge${catalogInfo?.available ? " ok" : ""}`}>
+            {catalogInfo?.available
+              ? `Catalog: ${catalogInfo.total} (${catalogInfo.products} SP · ${catalogInfo.services} DV · ${catalogInfo.knowledge} KT)`
+              : "Catalog: Chưa nạp"}
+          </span>
+          {catalogInfo?.demo && <span className="cap-badge">Showroom Demo</span>}
+          <span className={`cap-badge${serverVision ? " ok" : ""}`}>Vision: {serverVision ? "Bật" : "Tắt"}</span>
+          <span className={`cap-badge${capabilities?.imageSearchAvailable ? " ok" : ""}`}>
+            Tìm ảnh: {capabilities?.imageSearchAvailable ? "Sẵn sàng" : "Chưa có key"}
+          </span>
+          <span className={`cap-badge${webSearchAvailable ? " ok" : ""}`}>
+            Web Search: {webSearchAvailable ? `Sẵn sàng (${capabilities?.webSearchModel ?? "tavily"})` : "Chưa bật"}
+          </span>
+          <span className={`cap-badge${sttAvailable ? " ok" : ""}`}>
+            STT: {sttAvailable ? `Sẵn sàng (${capabilities?.sttModel ?? "whisper"})` : "Chưa bật"}
+          </span>
+        </div>
+      </section>
+
+      <fieldset disabled={disabled}>
+        <label htmlFor="chat-name">Tên cuộc trò chuyện</label>
+        <input id="chat-name" value={name} maxLength={80} onChange={event => onName(event.target.value)} placeholder="Ví dụ: Tư vấn đèn showroom" />
+
+        <label>Kênh phản hồi (`channel`)</label>
+        <div className="channel-grid">
+          {channelOptions.map(option => (
+            <button key={option.value} type="button" className="channel-card"
+              aria-pressed={activeSettings.channel === option.value}
+              onClick={() => updateSetting({ channel: option.value })}>
+              <strong>{option.label}</strong>
+              <span>{option.note}</span>
+            </button>
+          ))}
+        </div>
+
+        <label htmlFor="chat-domain">Lĩnh vực (`domain`)</label>
+        <input id="chat-domain" value={activeSettings.domain} maxLength={80}
+          onChange={event => updateSetting({ domain: event.target.value })}
+          placeholder="Ví dụ: Bán hàng thời trang, Robot để bàn…" />
+        <div className="presets" aria-label="Mẫu lĩnh vực">
+          {domainOptions.map(option => (
+            <button key={option.label} type="button" className="chip"
+              aria-pressed={activeSettings.domain === option.value}
+              onClick={() => updateSetting({ domain: option.value })}>
+              {option.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="setting-box">
+          <label className="setting-toggle">
+            <input type="checkbox" checked={activeSettings.useCatalog}
+              onChange={event => updateSetting({ useCatalog: event.target.checked })} />
+            <span>
+              <strong>Dùng công cụ Catalog</strong>
+              <small>Bật tra cứu sản phẩm, dịch vụ, kiến thức và tìm ảnh.</small>
+            </span>
+          </label>
+
+          {activeSettings.useCatalog && <div className="kind-chips" aria-label="Phạm vi loại bản ghi Catalog">
+            {kindOptions.map(option => {
+              const checked = (activeSettings.catalogKinds ?? []).includes(option.value);
+              return <button key={option.value} type="button" className="chip" aria-pressed={checked}
+                onClick={() => toggleKind(option.value)}>
+                {option.label}
+              </button>;
+            })}
+          </div>}
+
+          <label className="setting-toggle">
+            <input type="checkbox" checked={webSearchAvailable && activeSettings.useWebSearch}
+              disabled={!webSearchAvailable}
+              onChange={event => updateSetting({ useWebSearch: event.target.checked })} />
+            <span>
+              <strong>Tìm kiếm Web (`useWebSearch`)</strong>
+              <small>{webSearchAvailable ? "Cho phép model tra tin tức và thông tin mới qua Internet." : "Server đang tắt hoặc chưa cấu hình WebSearch."}</small>
+            </span>
+          </label>
+
+          <label className="setting-toggle">
+            <input type="checkbox" checked={serverVision && activeSettings.visionEnabled}
+              disabled={!serverVision}
+              onChange={event => updateSetting({ visionEnabled: event.target.checked })} />
+            <span>
+              <strong>Phân tích ảnh (Vision)</strong>
+              <small>{serverVision ? "Cho phép model đọc nội dung ảnh đính kèm." : "Server đang tắt Vision trong cấu hình .NET."}</small>
+            </span>
+          </label>
+        </div>
+
+        <label htmlFor="stt-language">Ngôn ngữ nhận diện giọng nói (STT)</label>
+        <select id="stt-language" value={activeSettings.sttLanguage}
+          disabled={!sttAvailable}
+          onChange={event => updateSetting({ sttLanguage: event.target.value })}>
+          <option value="vi">Tiếng Việt (vi)</option>
+          <option value="auto">Tự động phát hiện (auto)</option>
+          <option value="en">Tiếng Anh (en)</option>
+        </select>
+      </fieldset>
+
+      <div className="panel-actions">
+        <button type="button" className="chip" onClick={handleSaveDefaults} disabled={disabled}>Lưu làm mặc định</button>
+        <button type="button" className="chip" onClick={() => { onResetDefaults(); setDefaultNote("Đã khôi phục mặc định."); }} disabled={disabled}>Đặt lại</button>
+      </div>
+      {defaultNote && <p className="panel-note" role="status">{defaultNote}</p>}
+    </div>}
+
+    {tab === "prompt" && <div className="settings-section">
+      <fieldset disabled={disabled}>
+        <label htmlFor="chat-context">Hướng dẫn cho AI (`context`)</label>
+        <textarea id="chat-context" value={context} maxLength={8000} rows={5}
+          onChange={event => onContext(event.target.value)}
+          placeholder="Mô tả vai trò, mục tiêu hoặc cách AI nên trả lời…" aria-describedby="context-count" />
+        <div className="count" id="context-count">{context.length.toLocaleString("vi-VN")} / 8.000</div>
+        <div className="presets" aria-label="Mẫu ngữ cảnh">
+          {Object.entries(contextPresets).map(([label, value]) =>
+            <button className="chip" key={label} type="button" onClick={() => onContext(value)} aria-pressed={context === value}>{label}</button>)}
+        </div>
+
+        <div className="section-head-row">
+          <label>Instruction Add-ons ({activeSettings.addOns.length}/10)</label>
+          <button type="button" className="chip" onClick={() => addNewAddOn()} disabled={activeSettings.addOns.length >= 10}>+ Thêm</button>
+        </div>
+
+        <div className="presets" aria-label="Mẫu add-on">
+          {addOnTemplates.map(template => (
+            <button key={template.name} type="button" className="chip"
+              disabled={activeSettings.addOns.length >= 10}
+              onClick={() => addNewAddOn(template)}>
+              {template.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="addon-list">
+          {activeSettings.addOns.length === 0 && <p className="panel-muted">Chưa có add-on. Thêm add-on để tự động gắn vào System Prompt.</p>}
+          {activeSettings.addOns.map(addOn => (
+            <div className="addon-card" key={addOn.id}>
+              <div className="addon-head">
+                <input type="checkbox" aria-label={`Bật ${addOn.name || "add-on"}`} checked={addOn.enabled !== false}
+                  onChange={event => updateAddOn(addOn.id, { enabled: event.target.checked })} />
+                <input type="text" value={addOn.name} maxLength={64} placeholder="Tên section"
+                  aria-label="Tên add-on"
+                  onChange={event => updateAddOn(addOn.id, { name: event.target.value })} />
+                <input type="number" className="addon-priority" value={addOn.priority} min={-100} max={1000}
+                  title="Độ ưu tiên (-100 đến 1000)" aria-label="Độ ưu tiên"
+                  onChange={event => updateAddOn(addOn.id, { priority: Number(event.target.value) })} />
+                <button type="button" className="icon-button addon-remove" aria-label="Xóa add-on"
+                  onClick={() => removeAddOn(addOn.id)}>×</button>
+              </div>
+              <textarea rows={2} maxLength={4000} value={addOn.content}
+                placeholder="Nội dung instruction bổ sung…"
+                onChange={event => updateAddOn(addOn.id, { content: event.target.value })} />
+            </div>
+          ))}
+        </div>
+      </fieldset>
+
+      <div className="panel-actions">
+        <button type="button" className="chip primary" onClick={openPreview} disabled={previewBusy}>
+          {previewBusy ? "Đang ghép…" : "Xem trước System Prompt"}
+        </button>
+      </div>
+    </div>}
+
+    {tab === "playground" && <div className="settings-section">
+      <section className="playground-box">
+        <div className="cap-title">Query Params cho Widget / API nhúng</div>
+        <p className="panel-muted">Dùng các tham số này khi nhúng chatbot vào website khác hoặc gọi trực tiếp API:</p>
+        <code className="query-preview">/api/chat{queryString}</code>
+        <div className="panel-actions">
+          <button type="button" className="chip" onClick={copyQueryUrl}>{copiedQuery ? "Đã sao chép URL" : "Sao chép URL"}</button>
+        </div>
+      </section>
+
+      <form className="playground-box" onSubmit={runCatalogPlayground}>
+        <div className="cap-title">Test tra cứu Catalog trực tiếp</div>
+        <p className="panel-muted">Kiểm tra tìm kiếm catalog không qua LLM (áp dụng phạm vi loại: {(activeSettings.catalogKinds ?? []).join(", ")}).</p>
+        <label htmlFor="pg-query">Từ khóa / Tên / SKU</label>
+        <input id="pg-query" value={pgQuery} onChange={event => setPgQuery(event.target.value)} placeholder="Để trống để duyệt danh mục…" />
+
+        {catalogInfo?.categories?.length > 0 && <>
+          <label htmlFor="pg-category">Danh mục (`category`)</label>
+          <select id="pg-category" value={pgCategory} onChange={event => setPgCategory(event.target.value)}>
+            <option value="">Tất cả danh mục</option>
+            {catalogInfo.categories.map(category => <option key={category} value={category}>{category}</option>)}
+          </select>
+        </>}
+
+        <div className="pg-row">
+          <div>
+            <label htmlFor="pg-price">Giá tối đa</label>
+            <input id="pg-price" type="number" min="0" value={pgMaxPrice} onChange={event => setPgMaxPrice(event.target.value)} placeholder="VD: 500000" />
+          </div>
+          <div>
+            <label htmlFor="pg-currency">Tiền tệ</label>
+            <select id="pg-currency" value={pgCurrency} onChange={event => setPgCurrency(event.target.value)}>
+              <option value="VND">VND</option>
+              <option value="USD">USD</option>
+            </select>
+          </div>
+        </div>
+
+        <label htmlFor="pg-availability">Trạng thái (`availability`)</label>
+        <select id="pg-availability" value={pgAvailability} onChange={event => setPgAvailability(event.target.value)}>
+          <option value="">Bất kỳ</option>
+          <option value="in_stock">in_stock (Còn hàng)</option>
+          <option value="out_of_stock">out_of_stock (Hết hàng)</option>
+          <option value="available">available (Có sẵn)</option>
+          <option value="on_request">on_request (Liên hệ)</option>
+        </select>
+
+        <div className="panel-actions">
+          <button type="submit" className="chip primary" disabled={pgBusy}>
+            {pgBusy ? "Đang tra cứu…" : "Chạy test Catalog"}
+          </button>
+        </div>
+      </form>
+
+      {pgError && <p className="panel-error" role="alert">{pgError}</p>}
+      {pgResult && <section className="playground-results" aria-label="Kết quả Playground">
+        <div className="cap-title">
+          {pgResult.available
+            ? `Kết quả: ${pgResult.result?.total ?? entries.length} mục (${pgResult.result?.status ?? "ok"})`
+            : "Catalog chưa được nạp trên server"}
+        </div>
+        {entries.length === 0 ? <p className="panel-muted">Không có bản ghi khớp bộ lọc.</p> : (
+          <ul className="pg-entry-list">
+            {entries.map(entry => (
+              <li key={entry.id}>
+                <strong>{entry.title}</strong>
+                <span>
+                  {entry.kind}{entry.sku ? ` · ${entry.sku}` : ""}
+                  {entry.price ? ` · ${entry.price.amount.toLocaleString("vi-VN")} ${entry.price.currency}` : ""}
+                  {entry.availability ? ` · ${entry.availability}` : ""}
+                </span>
+                {entry.description && <p>{entry.description}</p>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>}
+
+      <form className="playground-box" onSubmit={runWebPlayground}>
+        <div className="cap-title">Test Web Search trực tiếp</div>
+        <p className="panel-muted">Kiểm tra gọi gateway `/v1/search` không qua LLM.</p>
+        <label htmlFor="ws-query">Từ khóa tìm kiếm</label>
+        <input id="ws-query" value={wsQuery} maxLength={300}
+          onChange={event => setWsQuery(event.target.value)}
+          placeholder="Ví dụ: What is the latest news about AI?" />
+        <div className="pg-row">
+          <div>
+            <label htmlFor="ws-type">Loại tìm kiếm</label>
+            <select id="ws-type" value={wsType} onChange={event => setWsType(event.target.value)}>
+              <option value="web">web (Trang web)</option>
+              <option value="news">news (Tin tức)</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="ws-max">Số kết quả</label>
+            <select id="ws-max" value={wsMax} onChange={event => setWsMax(event.target.value)}>
+              <option value="3">3</option>
+              <option value="5">5</option>
+              <option value="8">8</option>
+            </select>
+          </div>
+        </div>
+        <div className="panel-actions">
+          <button type="submit" className="chip primary" disabled={!webSearchAvailable || !wsQuery.trim() || wsBusy}>
+            {wsBusy ? "Đang tìm…" : "Chạy test Web Search"}
+          </button>
+        </div>
+      </form>
+
+      {wsError && <p className="panel-error" role="alert">{wsError}</p>}
+      {wsResult && <section className="playground-results" aria-label="Kết quả Web Search">
+        <div className="cap-title">
+          Web Search: {wsResult.result?.total ?? 0} kết quả ({wsResult.result?.status ?? "ok"})
+        </div>
+        {(wsResult.images?.length ?? 0) > 0 && <div className="pg-image-strip" aria-label="Ảnh trích xuất từ kết quả">
+          {wsResult.images.map(image => (
+            <a key={image.url} href={image.sourceUrl || image.url} target="_blank" rel="noreferrer" title={image.title}>
+              <img src={image.url} alt={image.title} loading="lazy" referrerPolicy="no-referrer"
+                onError={event => { event.currentTarget.parentElement.hidden = true; }} />
+            </a>
+          ))}
+        </div>}
+        {(wsResult.result?.results?.length ?? 0) === 0
+          ? <p className="panel-muted">{wsResult.result?.message ?? "Không tìm thấy kết quả phù hợp."}</p>
+          : <ul className="pg-entry-list">
+            {wsResult.result.results.map(item => (
+              <li key={item.url}>
+                <a href={item.url} target="_blank" rel="noreferrer"><strong>{item.title}</strong></a>
+                <span>{item.url}</span>
+                {item.snippet && <p>{item.snippet}</p>}
+              </li>
+            ))}
+          </ul>}
+      </section>}
+
+      <form className="playground-box" onSubmit={runSttPlayground}>
+        <div className="cap-title">Test Speech-to-Text (STT)</div>
+        <p className="panel-muted">Tải lên file âm thanh (MP3, WAV, M4A, WebM, OGG, FLAC) để kiểm tra nhận diện giọng nói.</p>
+        <label htmlFor="stt-file">Tệp âm thanh</label>
+        <input id="stt-file" type="file" accept=".mp3,.wav,.m4a,.webm,.ogg,.flac,.opus,audio/*"
+          disabled={!sttAvailable || sttBusy}
+          onChange={event => {
+            setSttFile(event.target.files?.[0] ?? null);
+            setSttError("");
+          }} />
+        <div className="panel-actions">
+          <button type="submit" className="chip primary" disabled={!sttAvailable || !sttFile || sttBusy}>
+            {sttBusy ? "Đang nhận diện…" : "Chạy test STT"}
+          </button>
+        </div>
+      </form>
+
+      {sttError && <p className="panel-error" role="alert">{sttError}</p>}
+      {sttResult && <section className="playground-results" aria-label="Kết quả STT">
+        <div className="cap-title">
+          STT ({sttResult.elapsedMs} ms · {sttResult.language || activeSettings.sttLanguage})
+        </div>
+        <p className="panel-muted">{sttResult.text || "(Không nhận diện được lời nói)"}</p>
+        {sttResult.text && onInsertMessage && <div className="panel-actions">
+          <button type="button" className="chip" onClick={() => onInsertMessage(sttResult.text)}>
+            Dùng làm tin nhắn
+          </button>
+        </div>}
+      </section>}
+    </div>}
+
+    {tab === "memory" && <div className="settings-section">
+      <section className="cap-card">
+        <div className="cap-title">Bộ nhớ tóm tắt hội thoại</div>
+        <p className="panel-muted">
+          {memory?.summary
+            ? `Đã nén ${memory.covered ?? 0} tin nhắn cũ vào tóm tắt dưới đây.`
+            : "Cuộc trò chuyện này chưa kích hoạt nén bộ nhớ."}
+        </p>
+        {memory?.summary && <pre className="memory-summary-box">{memory.summary}</pre>}
+      </section>
+      {memory?.summary && <div className="panel-actions">
+        <button type="button" className="chip" onClick={onClearMemory} disabled={disabled}>Xóa bộ nhớ tóm tắt</button>
+      </div>}
+    </div>}
+
+    {preview && <PromptPreviewDialog prompt={preview.prompt} error={preview.error} onClose={() => setPreview(null)} />}
+  </aside>;
+}

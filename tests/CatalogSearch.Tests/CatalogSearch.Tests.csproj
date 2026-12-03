@@ -6,6 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../AIChat/AIChat.csproj" />
+    <ProjectReference Include="../../AIChat.Core/AIChat.Core.csproj" />
   </ItemGroup>
 </Project>
