@@ -585,6 +585,7 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
 .manage-scroll-widget { padding-bottom: 108px; }
 .manage-container {
   width: 100%;
+  min-width: 0;
   max-width: 1180px;
   margin: 0 auto;
   display: flex;
@@ -612,6 +613,8 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   text-decoration: none;
 }
 .manage-card {
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--line);
   border-radius: 16px;
   padding: 20px;
@@ -813,6 +816,7 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
 }
 .manage-card .ed-code-tab.active { background: var(--ink); color: var(--paper); border-color: transparent; }
 .manage-card .ed-code {
+  max-width: 100%;
   margin: 0; padding: 13px; border-radius: 12px; background: #0f172a; color: #e2e8f0;
   font: .76rem/1.55 var(--font-mono); overflow-x: auto; white-space: pre;
 }
@@ -834,7 +838,7 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
 @media (max-width: 1040px) {
   .manage-grid-2,
   .manage-split,
-  .manage-card .ed-grid-2 { grid-template-columns: 1fr; }
+  .manage-card .ed-grid-2 { grid-template-columns: minmax(0, 1fr); }
   .manage-list-col,
   .manage-sticky-col { position: static; }
 }
@@ -875,11 +879,14 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   .manage-card input:not([type]),
   .manage-card select,
   .manage-card textarea,
+  .composer textarea,
+  .robot-compose input,
   .context-panel input[type="text"],
   .context-panel input[type="number"],
   .context-panel input:not([type]),
   .context-panel textarea,
   .context-panel select { font-size: 16px; }
+  .manage-scroll .chip { white-space: normal; text-align: center; }
   .composer-wrap, .transcript { width: calc(100% - 20px); }
   .bento-grid.count-3 { grid-template-columns: 1.35fr 1fr; grid-template-rows: repeat(2, 118px); }
 }

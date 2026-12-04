@@ -728,7 +728,7 @@ button {
   font-weight: 600;
 }
 
-@media (max-width: 480px) {
+@media (max-width: 480px), (pointer: coarse) {
   .nw-root {
     padding: 4px;
     gap: 6px;
@@ -749,7 +749,7 @@ button {
   .nw-salutation-row {
     flex-wrap: wrap;
   }
-  .nw-composer-input,
+  .nw-composer textarea,
   .nw-name-input {
     font-size: 16px;
   }
