@@ -387,3 +387,29 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+@media (max-width: 640px) {
+  .ed-topbar {
+    padding: 12px 14px;
+  }
+  .ed-shell {
+    margin-top: 14px;
+    padding: 0 12px;
+    gap: 14px;
+  }
+  .ed-card {
+    padding: 14px;
+    border-radius: 14px;
+  }
+  .ed-template-grid {
+    grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  }
+  .ed-bubble-grid {
+    grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  }
+  .ed-card input[type="text"],
+  .ed-card select,
+  .ed-card textarea {
+    font-size: 16px;
+  }
+}

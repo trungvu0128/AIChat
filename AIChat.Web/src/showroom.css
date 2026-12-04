@@ -96,4 +96,10 @@
 
 @media (max-width: 700px) {
   .product-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 154px), 1fr)); gap: 10px; }
+  .shop-dialog { width: calc(100% - 16px); padding: 14px; }
+  .shop-form :is(input, textarea) { font-size: 16px; }
+}
+@media (max-width: 440px) {
+  .shop-form-actions { justify-content: stretch; }
+  .shop-form-actions .shop-button { flex: 1 1 auto; }
 }
