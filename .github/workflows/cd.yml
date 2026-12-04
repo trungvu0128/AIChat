@@ -126,7 +126,9 @@ jobs:
               chmod 600 .env.tmp
               mv .env.tmp .env
             fi
-            echo "$GHCR_PULL_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
-            docker compose -f docker-compose.prod.yml pull aichat cloudflared
+            AICHAT_DOCKER_CFG=$(mktemp -d)
+            trap 'rm -rf "$AICHAT_DOCKER_CFG"' EXIT
+            echo "$GHCR_PULL_TOKEN" | DOCKER_CONFIG="$AICHAT_DOCKER_CFG" docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+            DOCKER_CONFIG="$AICHAT_DOCKER_CFG" docker compose -f docker-compose.prod.yml pull aichat cloudflared
             docker compose -f docker-compose.prod.yml up -d --remove-orphans
             docker image prune -f
