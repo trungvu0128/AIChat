@@ -260,6 +260,17 @@ Check(!sttHandler.LastBody.Contains("name=\"language\"") && !sttHandler.LastBody
     "Language 'auto' must omit explicit language parameter so Whisper auto-detects.");
 Console.WriteLine("Speech-to-text client passed.");
 
+var ttsHandler = new FakeTtsHandler();
+using var ttsHttp = new HttpClient(ttsHandler);
+var ttsClient = new GatewayTextToSpeechClient(ttsHttp, new Uri("http://localhost/v1/audio/speech"), "secret", "edge-tts/vi-VN-HoaiMyNeural");
+var ttsRes = await ttsClient.SynthesizeAsync(new SpeechSynthesisRequest("Hello voice"), default);
+Check(ttsRes.AudioBytes.SequenceEqual(new byte[] { 73, 68, 51 })
+    && ttsRes.ContentType == "audio/mpeg"
+    && ttsHandler.LastBody.Contains("edge-tts/vi-VN-HoaiMyNeural")
+    && ttsHandler.LastBody.Contains("Hello voice"),
+    "GatewayTextToSpeechClient must post JSON model/input and return audio bytes.");
+Console.WriteLine("Text-to-speech client passed.");
+
 string ddl = PostgresSchema.BuildDdl();
 Check(ddl.Contains("CREATE EXTENSION IF NOT EXISTS vector")
     && ddl.Contains("CREATE EXTENSION IF NOT EXISTS pg_trgm")
@@ -461,6 +472,19 @@ sealed class FakeWebSearchClient : IWebSearchClient
     {
         if (ThrowError) throw new HttpRequestException("Search unavailable");
         return Task.FromResult(new WebSearchResponse("tavily", query, Results));
+    }
+}
+
+sealed class FakeTtsHandler : HttpMessageHandler
+{
+    public string LastBody { get; private set; } = "";
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        LastBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+        var content = new ByteArrayContent([73, 68, 51]);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("audio/mpeg");
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content };
     }
 }
 

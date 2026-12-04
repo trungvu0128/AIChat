@@ -13,6 +13,8 @@ import {
   patchPersistedChat,
   savePersistedChat,
   streamReply,
+  stripMarkdownForSpeech,
+  synthesizeSpeech,
   transcribeAudio,
   visibleAssistantText
 } from "./chat-api";
@@ -239,11 +241,24 @@ function App() {
   const [storageError, setStorageError] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [voiceChatActive, setVoiceChatActive] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [historySearchOpen, setHistorySearchOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const requests = useRef(new Map());
   const recorderRef = useRef(null);
+  const voiceChatRef = useRef(false);
+  const voiceStreamRef = useRef(null);
+  const voiceAudioCtxRef = useRef(null);
+  const voiceVadTimerRef = useRef(null);
+  const voiceRecorderRef = useRef(null);
+  const voiceAudioElRef = useRef(null);
+  const ttsAbortRef = useRef(null);
+  const ttsQueueRef = useRef([]);
+  const ttsDrainingRef = useRef(false);
+  const ttsGenRef = useRef(0);
+  const voiceSessionRef = useRef(null);
+  const sendMessageRef = useRef(null);
   const toolsMenuRef = useRef(null);
   const imageInputRef = useRef(null);
   const composer = useRef(null);
@@ -336,6 +351,7 @@ function App() {
         if (recorderRef.current?.state === "recording") recorderRef.current.stop();
         recorderRef.current?.stream?.getTracks().forEach(track => track.stop());
       } catch { /* Ignore cleanup errors on unmount. */ }
+      stopVoiceChat();
     };
   }, []);
 
@@ -468,11 +484,16 @@ function App() {
 
   async function send(event) {
     event.preventDefault();
-    const text = input.trim();
-    if ((!text && !attachment) || requests.current.has(sessionKey)) return;
-    const quoteDraft = active && quoteDraftFromMessage(text, active.messages);
+    await sendMessage(input);
+  }
+
+  async function sendMessage(rawText, { fromVoice = false } = {}) {
+    const text = String(rawText ?? "").trim();
+    const activeAttachment = fromVoice ? null : attachment;
+    if ((!text && !activeAttachment) || requests.current.has(sessionKey)) return;
+    const quoteDraft = !fromVoice && active && quoteDraftFromMessage(text, active.messages);
     if (quoteDraft) {
-      const photo = attachment ?? active.messages.findLast(message => message.role === "user" && message.thumbnail)?.thumbnail;
+      const photo = activeAttachment ?? active.messages.findLast(message => message.role === "user" && message.thumbnail)?.thumbnail;
       setQuote({ ...quoteDraft, photo, trigger: composer.current, sessionKey });
       updateSession(sessionKey, { status: "", interrupted: null });
       return;
@@ -492,20 +513,31 @@ function App() {
       setActiveId(chat.id);
       setDraft(loadDefaults());
     }
+    voiceSessionRef.current = chat.id;
     const controller = new AbortController();
     requests.current.set(chat.id, controller);
     const isCurrentRequest = () => requests.current.get(chat.id) === controller;
     setSessions(previous => {
-      const next = { ...previous, [chat.id]: { input: "", attachment: null, pending: { user, reply: "", activity: "Đang xử lý yêu cầu…" }, status: "Đang xử lý yêu cầu…" } };
+      const next = {
+        ...previous,
+        [chat.id]: {
+          input: fromVoice ? previous[chat.id]?.input ?? "" : "",
+          attachment: fromVoice ? previous[chat.id]?.attachment ?? null : null,
+          pending: { user, reply: "", activity: "Đang xử lý yêu cầu…" },
+          status: "Đang xử lý yêu cầu…"
+        }
+      };
       if (!active) delete next[newChatKey];
       return next;
     });
     let reply = "";
     let activity = "Đang xử lý yêu cầu…";
+    let spokenOffset = 0;
+    const ttsLanguage = currentSettings.sttLanguage;
     try {
-      const imageData = attachment ? await readImage(attachment) : undefined;
-      if (attachment) {
-        const thumbnail = await createImageThumbnail(attachment);
+      const imageData = activeAttachment ? await readImage(activeAttachment) : undefined;
+      if (activeAttachment) {
+        const thumbnail = await createImageThumbnail(activeAttachment);
         controller.signal.throwIfAborted();
         if (thumbnail) {
           user = { ...user, thumbnail, imageOnly: !text };
@@ -514,16 +546,30 @@ function App() {
       }
       const { memory, images, products, sources, elapsedMs } = await streamReply(chat, { role: "user", text }, delta => {
         reply += delta;
-        if (visibleAssistantText(reply).trim()) activity = "";
+        const visible = visibleAssistantText(reply);
+        if (visible.trim()) activity = "";
         if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
+        if (fromVoice && voiceChatRef.current && isCurrentRequest()) {
+          const slice = visible.slice(spokenOffset);
+          const match = slice.match(/^([\s\S]{18,}?[.!?\n:;]+)\s+/);
+          if (match) {
+            spokenOffset += match[0].length;
+            enqueueTts(match[1], ttsLanguage, chat.id);
+          }
+        }
       }, controller.signal, imageData, statusText => {
         activity = statusText;
         if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: statusText });
       });
       controller.signal.throwIfAborted();
       if (!isCurrentRequest()) return;
-      if (!visibleAssistantText(reply).trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
-      const assistantMessage = { role: "assistant", text: visibleAssistantText(reply), images, products, sources, elapsedMs, sentAt: new Date().toISOString() };
+      const finalVisible = visibleAssistantText(reply);
+      if (!finalVisible.trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
+      if (fromVoice && voiceChatRef.current) {
+        const tail = finalVisible.slice(spokenOffset).trim();
+        if (tail) enqueueTts(tail, ttsLanguage, chat.id);
+      }
+      const assistantMessage = { role: "assistant", text: finalVisible, images, products, sources, elapsedMs, sentAt: new Date().toISOString() };
       const persistedChat = {
         ...chat,
         updatedAt: user.sentAt,
@@ -532,13 +578,19 @@ function App() {
       };
       setChats(items => items.map(item => item.id === chat.id ? persistedChat : item));
       if (postgresConnected) savePersistedChat(persistedChat).catch(() => {});
-      updateSession(chat.id, { status: "Đã nhận phản hồi." });
+      updateSession(chat.id, { status: fromVoice && voiceChatRef.current ? "Đang nói… (nói chen để ngắt)" : "Đã nhận phản hồi." });
     } catch (error) {
       if (isCurrentRequest()) {
-        const status = controller.signal.aborted ? "Đã dừng phản hồi." :
-          error.name === "TimeoutError" ? "Phản hồi quá thời gian. Hãy thử lại." : error.message;
+        const nextStatus = controller.signal.aborted
+          ? (fromVoice && voiceChatRef.current ? "Đã ngắt giọng — đang nghe bạn nói…" : "Đã dừng phản hồi.")
+          : error.name === "TimeoutError" ? "Phản hồi quá thời gian. Hãy thử lại." : error.message;
         const cleanReply = visibleAssistantText(reply);
-        updateSession(chat.id, { input, attachment, status, interrupted: cleanReply.trim() ? { user, reply: cleanReply } : null });
+        updateSession(chat.id, {
+          input: fromVoice ? input : rawText,
+          attachment: activeAttachment,
+          status: nextStatus,
+          interrupted: cleanReply.trim() ? { user, reply: cleanReply } : null
+        });
       }
     } finally {
       if (isCurrentRequest()) {
@@ -547,6 +599,7 @@ function App() {
       }
     }
   }
+  sendMessageRef.current = sendMessage;
 
   function attachImageFile(file) {
     if (!file || requests.current.has(sessionKey)) return;
@@ -630,6 +683,214 @@ function App() {
     } catch (error) {
       setRecording(false);
       updateSession(targetSession, { status: error?.name === "NotAllowedError" ? "Bạn chưa cấp quyền dùng micro." : "Không mở được micro." });
+    }
+  }
+
+  function stopTtsPlayback() {
+    ttsGenRef.current += 1;
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    ttsQueueRef.current = [];
+    if (voiceAudioElRef.current) {
+      try {
+        voiceAudioElRef.current.pause();
+        if (voiceAudioElRef.current.src?.startsWith("blob:")) URL.revokeObjectURL(voiceAudioElRef.current.src);
+        voiceAudioElRef.current.src = "";
+      } catch { /* Ignore audio stop errors. */ }
+      voiceAudioElRef.current = null;
+    }
+    ttsDrainingRef.current = false;
+  }
+
+  function interruptVoiceReply() {
+    stopTtsPlayback();
+    const activeReqKey = voiceSessionRef.current ?? sessionKey;
+    requests.current.get(activeReqKey)?.abort();
+  }
+
+  async function drainTtsQueue(language, targetSession) {
+    if (ttsDrainingRef.current) return;
+    ttsDrainingRef.current = true;
+    const gen = ttsGenRef.current;
+    try {
+      while (voiceChatRef.current && ttsGenRef.current === gen && ttsQueueRef.current.length > 0) {
+        const nextText = ttsQueueRef.current.shift();
+        if (!nextText) continue;
+        const ac = new AbortController();
+        ttsAbortRef.current = ac;
+        updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
+        const blob = await synthesizeSpeech(nextText, { language, signal: ac.signal });
+        if (!voiceChatRef.current || ttsGenRef.current !== gen) break;
+        const url = URL.createObjectURL(blob);
+        await new Promise(resolve => {
+          const audio = new Audio(url);
+          voiceAudioElRef.current = audio;
+          const finish = () => {
+            if (voiceAudioElRef.current === audio) voiceAudioElRef.current = null;
+            URL.revokeObjectURL(url);
+            resolve();
+          };
+          audio.onended = finish;
+          audio.onerror = finish;
+          audio.onpause = () => { if (audio.ended || ttsGenRef.current !== gen) finish(); };
+          audio.play().catch(finish);
+        });
+      }
+    } catch (error) {
+      if (ttsGenRef.current === gen && error?.name !== "AbortError" && voiceChatRef.current) {
+        updateSession(targetSession, { status: error.message });
+      }
+    } finally {
+      if (ttsGenRef.current === gen) {
+        ttsDrainingRef.current = false;
+        ttsAbortRef.current = null;
+        if (voiceChatRef.current && !requests.current.has(targetSession)) {
+          updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+        }
+      }
+    }
+  }
+
+  function enqueueTts(text, language, targetSession) {
+    const clean = stripMarkdownForSpeech(text);
+    if (!clean) return;
+    ttsQueueRef.current.push(clean);
+    drainTtsQueue(language, targetSession);
+  }
+
+  function stopVoiceChat() {
+    voiceChatRef.current = false;
+    setVoiceChatActive(false);
+    if (voiceVadTimerRef.current) {
+      clearInterval(voiceVadTimerRef.current);
+      voiceVadTimerRef.current = null;
+    }
+    try {
+      if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
+    } catch { /* Ignore stop errors. */ }
+    voiceRecorderRef.current = null;
+    if (voiceStreamRef.current) {
+      voiceStreamRef.current.getTracks().forEach(track => track.stop());
+      voiceStreamRef.current = null;
+    }
+    if (voiceAudioCtxRef.current) {
+      voiceAudioCtxRef.current.close().catch(() => {});
+      voiceAudioCtxRef.current = null;
+    }
+    interruptVoiceReply();
+  }
+
+  async function toggleVoiceChat() {
+    if (voiceChatRef.current) {
+      stopVoiceChat();
+      updateSession(sessionKey, { status: "Đã tắt chế độ nói chuyện." });
+      return;
+    }
+    if (recording) recorderRef.current?.stop();
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      updateSession(sessionKey, { status: "Trình duyệt chưa hỗ trợ ghi âm micro." });
+      return;
+    }
+
+    const targetSession = sessionKey;
+    voiceSessionRef.current = targetSession;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      voiceStreamRef.current = stream;
+      voiceChatRef.current = true;
+      setVoiceChatActive(true);
+      updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const audioCtx = new AudioCtx();
+      voiceAudioCtxRef.current = audioCtx;
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      const samples = new Float32Array(analyser.fftSize);
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+        .find(type => MediaRecorder.isTypeSupported(type));
+
+      let speechTicks = 0;
+      let isCapturing = false;
+      let speechStartAt = 0;
+      let lastVoiceAt = 0;
+      let transcribingTurn = false;
+
+      const startTurnCapture = () => {
+        if (isCapturing || !voiceChatRef.current) return;
+        isCapturing = true;
+        speechStartAt = performance.now();
+        lastVoiceAt = speechStartAt;
+        const chunks = [];
+        const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        voiceRecorderRef.current = rec;
+        rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+        rec.onstop = async () => {
+          isCapturing = false;
+          if (!voiceChatRef.current) return;
+          const type = rec.mimeType || "audio/webm";
+          const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+          const blob = new Blob(chunks, { type });
+          if (blob.size < 800) return;
+          transcribingTurn = true;
+          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
+          try {
+            const file = new File([blob], `voice-${Date.now()}.${ext}`, { type });
+            const res = await transcribeAudio(file, { language: currentSettings.sttLanguage });
+            const spoken = (res.text ?? "").trim();
+            if (!voiceChatRef.current) return;
+            if (spoken) {
+              await sendMessageRef.current?.(spoken, { fromVoice: true });
+            } else {
+              updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+            }
+          } catch (err) {
+            if (voiceChatRef.current) updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
+          } finally {
+            transcribingTurn = false;
+          }
+        };
+        rec.start();
+        updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
+      };
+
+      voiceVadTimerRef.current = setInterval(() => {
+        if (!voiceChatRef.current || transcribingTurn) return;
+        analyser.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+        const rms = Math.sqrt(sum / samples.length);
+        const aiBusy = ttsDrainingRef.current || Boolean(voiceAudioElRef.current) || requests.current.has(voiceSessionRef.current ?? targetSession);
+        const threshold = aiBusy ? 0.045 : 0.022;
+
+        if (rms > threshold) {
+          speechTicks += 1;
+          lastVoiceAt = performance.now();
+          if (speechTicks >= 2) {
+            if (aiBusy) interruptVoiceReply();
+            if (!isCapturing) startTurnCapture();
+          }
+        } else {
+          speechTicks = 0;
+          if (isCapturing) {
+            const now = performance.now();
+            if (now - lastVoiceAt >= 950 && now - speechStartAt >= 300) {
+              try {
+                if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
+              } catch { isCapturing = false; }
+            }
+          }
+        }
+      }, 60);
+    } catch (error) {
+      stopVoiceChat();
+      updateSession(targetSession, {
+        status: error?.name === "NotAllowedError" ? "Bạn chưa cấp quyền dùng micro." : "Không mở được micro."
+      });
     }
   }
 
@@ -907,7 +1168,7 @@ function App() {
             </div>
             <div className="composer-actions">
               <button type="button" className="mic-button" aria-pressed={recording}
-                disabled={Boolean(pending) || transcribing || (capabilities !== null && !capabilities.sttAvailable)}
+                disabled={Boolean(pending) || transcribing || voiceChatActive || (capabilities !== null && !capabilities.sttAvailable)}
                 aria-label={transcribing ? "Đang chuyển giọng nói" : recording ? "Dừng ghi âm" : "Nói bằng micro"}
                 title={capabilities && !capabilities.sttAvailable ? "Backend chưa bật STT" : recording ? "Nhấn để dừng ghi âm" : "Nói bằng micro"}
                 onClick={toggleRecording}>
@@ -917,6 +1178,15 @@ function App() {
                     <rect x="5.5" y="1.8" width="5" height="8.2" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
                     <path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6v2M5.8 14.6h4.4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
                   </svg>}
+              </button>
+              <button type="button" className="voice-chat-button" aria-pressed={voiceChatActive}
+                disabled={capabilities !== null && (!capabilities.sttAvailable || !capabilities.ttsAvailable)}
+                aria-label={voiceChatActive ? "Tắt nói chuyện với AI" : "Nói chuyện với AI"}
+                title={capabilities && (!capabilities.sttAvailable || !capabilities.ttsAvailable) ? "Cần bật STT và TTS trên backend" : voiceChatActive ? "Nhấn để kết thúc cuộc hội thoại" : "Nói chuyện với AI (tự nghe & ngắt giọng)"}
+                onClick={toggleVoiceChat}>
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 6.5v3M5.2 4.2v7.6M8 2.5v11M10.8 4.2v7.6M13.5 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
               </button>
               {pending ? <button type="button" className="send-button" aria-label="Dừng phản hồi" onClick={() => requests.current.get(sessionKey)?.abort()}>■</button>
                 : <button type="submit" className="send-button" aria-label="Gửi tin nhắn" disabled={!input.trim() && !attachment}>↑</button>}

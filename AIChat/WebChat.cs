@@ -107,6 +107,11 @@ internal static class WebChat
             builder.Services.TryAddSingleton<HttpClient>();
             builder.Services.AddSingleton<ISpeechToTextClient>(sp => GatewaySpeechToTextClient.TryCreate(sp.GetRequiredService<HttpClient>())!);
         }
+        if (!string.Equals(AppSettings.Get("Tts:Enabled", "AICHAT_TTS_ENABLED"), "false", StringComparison.OrdinalIgnoreCase))
+        {
+            builder.Services.TryAddSingleton<HttpClient>();
+            builder.Services.AddSingleton<ITextToSpeechClient>(sp => GatewayTextToSpeechClient.TryCreate(sp.GetRequiredService<HttpClient>())!);
+        }
         builder.Services.AddSingleton<IChatClient>(_ => new FunctionInvokingChatClient(ChatClientFactory.Create())
         {
             MaximumIterationsPerRequest = 8, AllowConcurrentInvocation = false
@@ -253,6 +258,8 @@ internal static class WebChat
         var sttEndpoint = app.MapPost("/api/chat/stt", TranscribeAsync)
             .WithMetadata(new RequestSizeLimitAttribute(26 * 1024 * 1024))
             .AddEndpointFilter(RequireWidgetOriginAsync);
+        var ttsEndpoint = app.MapPost("/api/chat/tts", SynthesizeSpeechAsync)
+            .AddEndpointFilter(RequireWidgetOriginAsync);
         var chatEndpoint = app.MapPost("/api/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
                 ReplyAsync(request, http, replies, robotProfile: false))
             .AddEndpointFilter(RequireWidgetOriginAsync);
@@ -262,6 +269,7 @@ internal static class WebChat
         if (security.RateLimitEnabled)
         {
             sttEndpoint.RequireRateLimiting("expensive");
+            ttsEndpoint.RequireRateLimiting("expensive");
             chatEndpoint.RequireRateLimiting("chat");
             robotEndpoint.RequireRateLimiting("chat");
         }
@@ -562,6 +570,7 @@ internal static class WebChat
             && records.Any(item => !string.IsNullOrWhiteSpace(item.ImageUrl));
         var webSearchClient = http.RequestServices.GetService<IWebSearchClient>();
         var sttClient = http.RequestServices.GetService<ISpeechToTextClient>();
+        var ttsClient = http.RequestServices.GetService<ITextToSpeechClient>();
         var postgres = http.RequestServices.GetService<PostgresDatabase>();
         bool postgresConnected = postgres is not null && (postgres.SchemaReady || await postgres.TryInitializeAsync(token));
         string[] categories = records.Select(item => item.Category)
@@ -584,6 +593,8 @@ internal static class WebChat
             sttAvailable = sttClient is not null,
             sttModel = (sttClient as GatewaySpeechToTextClient)?.Model,
             sttLanguage = (sttClient as GatewaySpeechToTextClient)?.DefaultLanguage,
+            ttsAvailable = ttsClient is not null,
+            ttsModel = (ttsClient as GatewayTextToSpeechClient)?.Model,
             security = new
             {
                 adminAuthEnabled = session.Enabled,
@@ -1228,6 +1239,42 @@ internal static class WebChat
                 statusCode: StatusCodes.Status502BadGateway);
         }
     }
+
+    private static async Task<IResult> SynthesizeSpeechAsync(TtsRequest request, HttpContext http, ILoggerFactory loggers, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<ITextToSpeechClient>() is not { } tts)
+        {
+            return Results.Json(new { error = "Chưa bật dịch vụ đọc giọng nói (TTS) trên backend." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        string? input = CatalogData.Clean(request.Input);
+        if (string.IsNullOrWhiteSpace(input))
+            return Results.BadRequest(new { error = "Nội dung cần đọc không được để trống." });
+        if (input.Length > 2000)
+            return Results.BadRequest(new { error = "Nội dung cần đọc tối đa 2000 ký tự." });
+
+        try
+        {
+            var result = await tts.SynthesizeAsync(
+                new SpeechSynthesisRequest(input, request.Model, request.Language),
+                token);
+            return Results.File(result.AudioBytes, result.ContentType);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested
+            && ex is HttpRequestException or InvalidDataException or OperationCanceledException)
+        {
+            var cause = ex.GetBaseException();
+            loggers.CreateLogger("AIChat.TTS").LogWarning(
+                "Speech synthesis failed. HTTP={Status} Cause={Cause}",
+                (ex as HttpRequestException)?.StatusCode,
+                cause is SocketException socket ? socket.SocketErrorCode.ToString() : cause.GetType().Name);
+            return Results.Json(new { error = "Dịch vụ đọc giọng nói (TTS) chưa trả kết quả. Hãy thử lại." },
+                statusCode: StatusCodes.Status502BadGateway);
+        }
+    }
+
+    public sealed record TtsRequest(string? Input, string? Model = null, string? Language = null);
 
     private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies, bool robotProfile)
     {

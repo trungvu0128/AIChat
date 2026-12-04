@@ -422,6 +422,36 @@ export async function transcribeAudio(file, { language, prompt, signal } = {}) {
   return data;
 }
 
+export async function synthesizeSpeech(input, { model, language, signal } = {}) {
+  const response = await fetch("/api/chat/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      input,
+      ...(model ? { model } : {}),
+      ...(language && language !== "auto" ? { language } : {})
+    }),
+    signal: signal ?? AbortSignal.timeout(30000)
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(data?.error ?? `Không tạo được giọng nói (HTTP ${response.status}).`);
+  }
+  return await response.blob();
+}
+
+export function stripMarkdownForSpeech(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[*_~>#|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export async function streamReply(chat, userMessage, onDelta, signal, imageData, onStatus) {
   const saved = chat.memory;
   const covered = typeof saved?.summary === "string" && saved.summary.trim()

@@ -463,14 +463,20 @@ h1, h2, p { margin: 0; }
   font-size: .77rem; font-weight: 600;
 }
 .tool-tag:hover:enabled { background: var(--hover); }
-.mic-button {
+.mic-button,
+.voice-chat-button {
   display: grid; place-items: center; width: 36px; height: 36px; padding: 0;
   border: 1px solid var(--line); border-radius: 50%; background: var(--surface);
   color: var(--ink);
 }
-.mic-button:hover:enabled { background: var(--hover); }
+.mic-button:hover:enabled,
+.voice-chat-button:hover:enabled { background: var(--hover); }
 .mic-button[aria-pressed="true"] {
   border-color: #c93b52; background: #fbe9ec; color: #c93b52;
+}
+.voice-chat-button[aria-pressed="true"] {
+  border-color: var(--accent); background: var(--selected); color: var(--accent);
+  animation: activity-pulse 1.4s ease-in-out infinite;
 }
 :root[data-theme="dark"] .mic-button[aria-pressed="true"] {
   border-color: #e86b7f; background: #3f1c24; color: #ff9ead;
