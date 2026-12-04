@@ -9,9 +9,11 @@ using Microsoft.Extensions.Logging;
 namespace AIChat;
 
 public sealed class ChatReplyService(ChatContext context, IChatClient client, ILogger<ChatReplyService> log,
-    CatalogStore catalog, CatalogSearch? search = null, PromptComposer? promptComposer = null, IWebSearchClient? webSearch = null)
+    CatalogStore catalog, CatalogSearch? search = null, PromptComposer? promptComposer = null, IWebSearchClient? webSearch = null,
+    PostgresShopStore? shopStore = null)
 {
     private readonly PromptComposer composer = promptComposer ?? PromptComposer.CreateDefault();
+    private readonly PipelineGuardRegistry guards = PipelineGuardRegistry.CreateDefault();
     public Task<ChatCompletion> ReplyAsync(ChatRequest request, ChatTurn[] messages, Func<string, Task> onDelta,
         string requestId, CancellationToken requestAborted) =>
         ReplyAsync(request, messages, onDelta, onStatus: null, requestId, requestAborted);
@@ -25,15 +27,16 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
 
         var elapsed = Stopwatch.StartNew();
         string stage = "catalog";
-        CatalogPlugin? plugin = null;
-        WebSearchPlugin? webSearchPlugin = null;
+        CatalogPlugin? salesPlugin = null;
+        var plugins = new List<IChatPlugin>(3);
         PreparedChat? prepared = null;
         bool hasDemoProducts = false;
         bool wroteText = false;
         var replyText = new StringBuilder();
         try
         {
-            var snapshot = await LoadCatalogAsync(request.UseCatalog != false, request.CatalogKinds, token);
+            bool catalogEnabled = request.UseCatalog != false;
+            var snapshot = await LoadCatalogAsync(catalogEnabled, request.CatalogKinds, request.SiteKey, token);
             var records = snapshot.Records;
             bool versioned = snapshot.Versioned;
             hasDemoProducts = snapshot.HasDemoProducts;
@@ -43,19 +46,45 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
                 ? new ReferencedImage(new DataContent(pasted), "Image attached to this message.", pasted)
                 : request.ImageReference?.Resolve(records ?? []);
             if (records is not null)
-                plugin = new(records, search, reference?.Source, log, versioned, onStatus);
+            {
+                string? shopSourceKey = snapshot.Shop is { } activeShop ? PostgresShopStore.SourceKeyFor(activeShop.SiteKey) : null;
+                salesPlugin = new(records, search, reference?.Source, log, versioned, onStatus, shopSourceKey);
+                plugins.Add(salesPlugin);
+            }
+
+            bool useRobot = request.UseRobot == true;
+            if (useRobot)
+                plugins.Add(new RobotPlugin(log, onStatus));
 
             bool useWebSearch = request.UseWebSearch == true;
-            if (useWebSearch && webSearch is not null)
-                webSearchPlugin = new(webSearch, log, onStatus);
+            bool hasWebSearch = useWebSearch && webSearch is not null;
+            if (hasWebSearch)
+                plugins.Add(new WebSearchPlugin(webSearch!, log, onStatus));
 
-            if (reference is null && plugin is not null && plugin.Named(turns[^1].Text) is { Length: 1 } named)
+            var pipeline = PipelineResolver.Resolve(useRobot, catalogEnabled, salesPlugin is not null, request.SiteKey);
+            var guardDecision = guards.InspectInput(new(
+                pipeline,
+                turns[^1].Text ?? "",
+                reference is not null,
+                useWebSearch,
+                snapshot.Shop));
+            if (!guardDecision.Allowed)
+            {
+                log.LogWarning("Chat {RequestId} blocked by {Pipeline} guard ({Category}: {Reason}).",
+                    requestId, pipeline, guardDecision.Category, guardDecision.Reason);
+                string reply = guardDecision.ReplyMessage ?? "Xin lỗi, yêu cầu này nằm ngoài phạm vi hỗ trợ.";
+                await onDelta(reply);
+                replyText.Append(reply);
+                return Complete();
+            }
+
+            if (reference is null && salesPlugin is not null && salesPlugin.Named(turns[^1].Text) is { Length: 1 } named)
             {
                 var description = string.Join("\n\n", named.Select(i => $"**{i.Title}**\n\n{i.Text}".TrimEnd()));
                 if (hasDemoProducts && named[0].RecordKind == CatalogData.Product)
                     description += "\n\nMẫu showroom, giá minh họa.";
                 await onDelta(description);
-                plugin.RecordResults(named, includeImages: true);
+                salesPlugin.RecordResults(named, includeImages: true);
                 return Complete();
             }
 
@@ -63,29 +92,31 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
                 "false", StringComparison.OrdinalIgnoreCase);
             bool vision = reference is not null && serverVision && request.VisionEnabled != false;
             if (string.IsNullOrWhiteSpace(turns[^1].Text)) turns[^1] = new(ChatRole.User, "Hãy phản hồi về ảnh mình vừa gửi.");
-            int reserve = (plugin is null ? 0 : CatalogPlugin.ContextReserve)
-                + (webSearchPlugin is null ? 0 : WebSearchPlugin.ContextReserve)
+            int reserve = plugins.Sum(plugin => plugin.ContextReserve)
                 + (reference is null ? 0 : ReferencedImage.ContextReserve);
             var promptContext = BuildPromptContext(
+                pipeline,
                 request.Context,
                 request.Channel,
                 request.Domain,
-                request.UseCatalog != false,
-                plugin is not null,
+                catalogEnabled,
+                salesPlugin is not null,
                 hasDemoProducts,
                 reference is not null,
                 request.CatalogKinds,
                 useWebSearch,
-                webSearchPlugin is not null);
+                hasWebSearch,
+                useRobot,
+                snapshot.Shop);
             var instructions = composer.Compose(promptContext, request.AddOns);
             stage = "context";
-            prepared = await context.PrepareAsync(instructions, request.Summary, turns, client, token, reserve, plugin?.InventoryPreview);
+            prepared = await context.PrepareAsync(instructions, request.Summary, turns, client, token, reserve, salesPlugin?.InventoryPreview);
             if (prepared.SkippedMessages > prepared.SummarizedMessages)
                 log.LogWarning("Chat {RequestId} received an empty summary. Replying with recent turns.", requestId);
             var options = context.ReplyOptions;
             var tools = new List<AITool>();
-            if (plugin is not null) tools.AddRange(plugin.Tools());
-            if (webSearchPlugin is not null) tools.AddRange(webSearchPlugin.Tools());
+            foreach (var activePlugin in plugins)
+                tools.AddRange(activePlugin.Tools());
             options.Tools = tools.Count > 0 ? tools : null;
             options.AllowMultipleToolCalls = false;
 
@@ -116,7 +147,7 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             }
             if (!wroteText)
             {
-                string? fallback = plugin?.Fallback ?? webSearchPlugin?.Fallback;
+                string? fallback = plugins.Select(plugin => plugin.Fallback).FirstOrDefault(text => text is not null);
                 if (fallback is null) throw new InvalidDataException("Empty model reply.");
                 await onDelta(fallback);
                 replyText.Append(fallback);
@@ -147,7 +178,7 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
                     $"Không nhận được phản hồi HTTP từ gateway {gateway}. Kiểm tra kết nối và cấu hình endpoint.",
                 _ => "Không nhận được phản hồi từ model. Kiểm tra máy chủ và tên model trong cấu hình .NET."
             };
-            if ((plugin?.Fallback ?? webSearchPlugin?.Fallback) is { } result)
+            if (plugins.Select(plugin => plugin.Fallback).FirstOrDefault(text => text is not null) is { } result)
             {
                 await onDelta((wroteText ? "\n\n" : "") + result + "\n\n" + error);
                 return Complete();
@@ -157,41 +188,55 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
 
         ChatCompletion Complete()
         {
-            var products = plugin?.Products ?? [];
-            if (wroteText && products.Count > 1)
-                products = FilterMentionedProducts(products, replyText.ToString());
+            var products = new List<CatalogProduct>();
             var images = new List<CatalogImage>();
             var seenImageUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (plugin is not null)
-            {
-                foreach (var image in plugin.Images)
-                {
-                    if (seenImageUrls.Add(image.Url)) images.Add(image);
-                }
-            }
-            if (webSearchPlugin is not null)
-            {
-                foreach (var image in webSearchPlugin.Images)
-                {
-                    if (seenImageUrls.Add(image.Url)) images.Add(image);
-                }
-            }
             var sources = new List<CatalogSource>();
-            if (plugin is not null) sources.AddRange(plugin.Sources);
-            if (webSearchPlugin is not null) sources.AddRange(webSearchPlugin.Sources);
+            var actions = new List<RobotAction>();
+            foreach (var activePlugin in plugins)
+            {
+                products.AddRange(activePlugin.Products);
+                foreach (var image in activePlugin.Images)
+                {
+                    if (seenImageUrls.Add(image.Url)) images.Add(image);
+                }
+                sources.AddRange(activePlugin.Sources);
+                actions.AddRange(activePlugin.Actions);
+            }
+
+            IReadOnlyList<CatalogProduct> filteredProducts = wroteText && products.Count > 1
+                ? FilterMentionedProducts(products, replyText.ToString())
+                : products;
             return new(prepared?.Summary, prepared?.SummarizedMessages ?? 0, images,
-                products, sources, elapsed.ElapsedMilliseconds);
+                filteredProducts, sources, elapsed.ElapsedMilliseconds, actions);
         }
     }
 
-    public async Task<CatalogSnapshot> LoadCatalogAsync(bool useCatalog, string[]? catalogKinds, CancellationToken token)
+    public Task<CatalogSnapshot> LoadCatalogAsync(bool useCatalog, string[]? catalogKinds, CancellationToken token) =>
+        LoadCatalogAsync(useCatalog, catalogKinds, siteKey: null, token);
+
+    public async Task<CatalogSnapshot> LoadCatalogAsync(bool useCatalog, string[]? catalogKinds, string? siteKey, CancellationToken token)
     {
         if (!useCatalog) return new(null, false, false);
 
         CatalogItem[]? records = null;
         bool versioned = false;
         bool demoProducts = false;
-        if (AppSettings.CatalogPath is { } path)
+        ShopDto? shop = null;
+
+        if (!string.IsNullOrWhiteSpace(siteKey))
+        {
+            if (shopStore is null)
+                return new(null, false, false);
+
+            shop = await shopStore.GetBySiteKeyAsync(siteKey, token);
+            if (shop is null)
+                return new(null, false, false);
+
+            records = await shopStore.LoadCatalogAsync(shop.SiteKey, token);
+            versioned = true;
+        }
+        else if (AppSettings.CatalogPath is { } path)
         {
             try
             {
@@ -224,20 +269,32 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             demoProducts = demoProducts && records.Any(item => item.RecordKind == CatalogData.Product);
         }
 
-        return new(records, versioned, demoProducts);
+        return new(records, versioned, demoProducts, shop);
     }
 
     public Task<string> PreviewPromptAsync(string? contextText, string? channel, string? domain,
         IReadOnlyList<PromptSection>? addOns, bool? useCatalog, string[]? catalogKinds, CancellationToken token) =>
         PreviewPromptAsync(contextText, channel, domain, addOns, useCatalog, catalogKinds, useWebSearch: null, token);
 
+    public Task<string> PreviewPromptAsync(string? contextText, string? channel, string? domain,
+        IReadOnlyList<PromptSection>? addOns, bool? useCatalog, string[]? catalogKinds, bool? useWebSearch, CancellationToken token) =>
+        PreviewPromptAsync(contextText, channel, domain, addOns, useCatalog, catalogKinds, useWebSearch, useRobot: null, siteKey: null, token);
+
+    public Task<string> PreviewPromptAsync(string? contextText, string? channel, string? domain,
+        IReadOnlyList<PromptSection>? addOns, bool? useCatalog, string[]? catalogKinds, bool? useWebSearch, bool? useRobot, CancellationToken token) =>
+        PreviewPromptAsync(contextText, channel, domain, addOns, useCatalog, catalogKinds, useWebSearch, useRobot, siteKey: null, token);
+
     public async Task<string> PreviewPromptAsync(string? contextText, string? channel, string? domain,
-        IReadOnlyList<PromptSection>? addOns, bool? useCatalog, string[]? catalogKinds, bool? useWebSearch, CancellationToken token)
+        IReadOnlyList<PromptSection>? addOns, bool? useCatalog, string[]? catalogKinds, bool? useWebSearch, bool? useRobot,
+        string? siteKey, CancellationToken token)
     {
         bool catalogEnabled = useCatalog != false;
-        var snapshot = await LoadCatalogAsync(catalogEnabled, catalogKinds, token);
+        var snapshot = await LoadCatalogAsync(catalogEnabled, catalogKinds, siteKey, token);
         bool webSearchEnabled = useWebSearch == true;
+        bool useRobotEnabled = useRobot == true;
+        var pipeline = PipelineResolver.Resolve(useRobotEnabled, catalogEnabled, snapshot.Records is not null, siteKey);
         var promptContext = BuildPromptContext(
+            pipeline,
             contextText,
             channel,
             domain,
@@ -247,14 +304,17 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             hasImage: false,
             catalogKinds,
             webSearchEnabled,
-            hasWebSearch: webSearchEnabled && webSearch is not null);
+            hasWebSearch: webSearchEnabled && webSearch is not null,
+            robotEnabled: useRobotEnabled,
+            shop: snapshot.Shop);
         return composer.Compose(promptContext, addOns);
     }
 
-    private static PromptContext BuildPromptContext(string? contextText, string? channel, string? domain,
+    private static PromptContext BuildPromptContext(ChatPipeline pipeline, string? contextText, string? channel, string? domain,
         bool catalogEnabled, bool hasCatalog, bool hasDemoProducts, bool hasImage, string[]? catalogKinds,
-        bool webSearchEnabled, bool hasWebSearch) => new()
+        bool webSearchEnabled, bool hasWebSearch, bool robotEnabled, ShopDto? shop = null) => new()
     {
+        Pipeline = pipeline,
         Channel = PromptComposer.ParseChannel(channel),
         Domain = domain,
         CatalogEnabled = catalogEnabled,
@@ -262,8 +322,13 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         HasCatalog = hasCatalog,
         HasDemoProducts = hasDemoProducts,
         HasImage = hasImage,
+        RobotEnabled = robotEnabled,
         WebSearchEnabled = webSearchEnabled,
         HasWebSearch = hasWebSearch,
+        ShopName = shop?.Name,
+        ShopIndustry = shop?.Industry,
+        ShopDomainPrompt = shop?.DomainPrompt,
+        ShopAttributeKeys = shop?.AttributeKeys,
         UserContext = contextText
     };
 
@@ -323,11 +388,13 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
     }
 }
 
-public sealed record CatalogSnapshot(CatalogItem[]? Records, bool Versioned, bool HasDemoProducts);
+public sealed record CatalogSnapshot(CatalogItem[]? Records, bool Versioned, bool HasDemoProducts, ShopDto? Shop = null);
 public sealed record ChatRequest(string? Context, ChatTurn[]? Messages, string? Summary, string? ImageData, ChatImageReference? ImageReference,
     string? Channel = null, string? Domain = null, IReadOnlyList<PromptSection>? AddOns = null,
-    bool? UseCatalog = null, bool? VisionEnabled = null, string[]? CatalogKinds = null, bool? UseWebSearch = null);
+    bool? UseCatalog = null, bool? VisionEnabled = null, string[]? CatalogKinds = null, bool? UseWebSearch = null,
+    bool? UseRobot = null, string? SiteKey = null);
 public sealed record ChatTurn(string Role, string? Text);
 public sealed record ChatCompletion(string? Summary, int Covered, IReadOnlyList<CatalogImage> Images,
-    IReadOnlyList<CatalogProduct> Products, IReadOnlyCollection<CatalogSource> Sources, long? ElapsedMs = null);
+    IReadOnlyList<CatalogProduct> Products, IReadOnlyCollection<CatalogSource> Sources, long? ElapsedMs = null,
+    IReadOnlyList<RobotAction>? Actions = null);
 public sealed class ChatReplyException(string message, Exception inner) : Exception(message, inner);

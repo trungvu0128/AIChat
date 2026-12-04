@@ -2,7 +2,14 @@ using System.Text.Json;
 
 namespace AIChat;
 
-public sealed class QuoteInbox
+public interface IQuoteInbox
+{
+    Task<SavedQuote> SaveAsync(SavedQuote quote, CancellationToken token);
+    Task<SavedQuote?> ReadAsync(Guid id, CancellationToken token);
+    Task<List<QuotePreview>> ListAsync(CancellationToken token);
+}
+
+public sealed class QuoteInbox : IQuoteInbox
 {
     private readonly string directory = Path.GetFullPath(AppSettings.Get("Showroom:QuoteDirectory", "AICHAT_SHOWROOM_QUOTE_DIR")
         ?? Path.Combine(AppContext.BaseDirectory, "showroom-quotes"));

@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: aichat-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aichat}
+      POSTGRES_USER: ${POSTGRES_USER:-aichat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - aichat_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aichat} -d ${POSTGRES_DB:-aichat}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  aichat:
+    image: ${AICHAT_IMAGE:-ghcr.io/trungvu0128/aichat:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aichat-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-5074}:5074"
+    environment:
+      AICHAT_POSTGRES_CONNECTION_STRING: Host=postgres;Port=5432;Database=${POSTGRES_DB:-aichat};Username=${POSTGRES_USER:-aichat};Password=${POSTGRES_PASSWORD}
+      AICHAT_ENDPOINT: ${AICHAT_ENDPOINT:?AICHAT_ENDPOINT is required}
+      AICHAT_MODEL: ${AICHAT_MODEL:-cmc/deepseek/deepseek-v4.1-flash-fast}
+      AICHAT_API_KEY: ${AICHAT_API_KEY:?AICHAT_API_KEY is required}
+      ARK_API_KEY: ${ARK_API_KEY:-}
+      AICHAT_WEB_SEARCH_KEY: ${AICHAT_WEB_SEARCH_KEY:-}
+      AICHAT_STT_KEY: ${AICHAT_STT_KEY:-}
+      AICHAT_ADMIN_KEY: ${AICHAT_ADMIN_KEY:-}
+      AICHAT_ALLOWED_ORIGINS: ${AICHAT_ALLOWED_ORIGINS:-http://localhost:5074}
+      AICHAT_RATE_LIMIT_ENABLED: ${AICHAT_RATE_LIMIT_ENABLED:-true}
+      AICHAT_RATE_LIMIT_CHAT_IP: ${AICHAT_RATE_LIMIT_CHAT_IP:-20}
+      AICHAT_RATE_LIMIT_CHAT_SHOP: ${AICHAT_RATE_LIMIT_CHAT_SHOP:-120}
+      AICHAT_SERVE_STATIC: "true"
+      AICHAT_TRUST_PROXY_HEADERS: "true"
+
+volumes:
+  aichat_pgdata:

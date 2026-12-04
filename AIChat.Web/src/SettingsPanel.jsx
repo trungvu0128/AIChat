@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import BrandMark from "./BrandMark";
+import { downloadSampleCsv } from "./csv-sample";
 import {
   buildChatQuery,
+  createShop,
   defaultChatSettings,
+  deleteShop,
+  fetchShops,
+  importShopCatalog,
   previewPrompt,
   queryCatalogPlayground,
   queryWebSearchPlayground,
+  seedDemoShops,
   transcribeAudio
 } from "./chat-api";
 
 const contextPresets = {
-  "Bán hàng tư vấn": "Đóng vai tư vấn viên bán hàng thân thiện, trung thực về giá, size và tồn kho theo dữ liệu cửa hàng.",
+  "Bán hàng tư vấn": "Đóng vai tư vấn viên bán hàng thân thiện, xưng 'em' và gọi khách theo tên/xưng hô nếu đã biết (chưa biết tên có thể chào thân thiện rồi hỏi nhẹ tên hoặc cách xưng hô). Nhắn tự nhiên như Messenger/Zalo; KHÔNG kẻ bảng Markdown, KHÔNG tiêu đề lớn (#), KHÔNG viết dồn 1 đoạn dài hay tự báo thiếu ảnh khi khách không hỏi ảnh. Hãy tách **giá**, tình trạng/bảo hành và từng thông số hoặc chi tiết quan trọng thành các gạch đầu dòng ngắn có in đậm — giải thích xong 1 ý thì xuống dòng sang ý tiếp theo cho dễ đọc. Cuối câu hỏi nhẹ 1 câu gợi mở tự nhiên.",
   "Robot để bàn": "Đóng vai trợ lý robot để bàn thân thiện, trả lời ngắn gọn, tự nhiên để đọc thành tiếng và ưu tiên hành động rõ ràng.",
   "Viết nội dung": "Hãy giúp tôi viết và chỉnh sửa nội dung. Hỏi đối tượng đọc và mục tiêu trước khi góp ý. Giữ giọng văn của tôi.",
   "Review mã": "Hãy review mã nguồn, ưu tiên tính đúng, trường hợp biên và độ dễ đọc. Giải thích vấn đề và đề xuất cách sửa cụ thể.",
@@ -37,6 +43,7 @@ const kindOptions = [
 ];
 
 const addOnTemplates = [
+  { label: "+ Tư vấn tự nhiên", name: "sales_tone", priority: 30, content: "Xưng 'em', gọi khách theo tên nếu có. Không kẻ bảng hay viết đoạn văn dày; tách **giá**, tình trạng và các thông số quan trọng thành từng gạch đầu dòng ngắn có in đậm, giải thích xong 1 ý thì xuống dòng cho thoáng mắt, cuối cùng hỏi 1 câu ngắn để tư vấn tiếp." },
   { label: "+ Gợi ý hỏi tiếp", name: "follow_up", priority: 40, content: "Cuối câu trả lời, gợi ý 1 câu hỏi tiếp theo ngắn gọn để khách dễ chọn." },
   { label: "+ Văn nói Robot", name: "robot_tone", priority: 35, content: "Xưng hô gần gũi, mỗi câu tối đa 20 từ để đọc qua loa rõ ràng." },
   { label: "+ Dạng checklist", name: "checklist", priority: 45, content: "Trình bày các bước hành động ngắn gọn theo từng ý chính." }
@@ -82,6 +89,9 @@ export default function SettingsPanel({
   memory,
   capabilities,
   disabled,
+  expanded = false,
+  onToggleExpand,
+  onNavigate,
   onName,
   onContext,
   onSettings,
@@ -118,12 +128,38 @@ export default function SettingsPanel({
   const [sttError, setSttError] = useState("");
   const [sttResult, setSttResult] = useState(null);
 
+  const [shops, setShops] = useState([]);
+  const [shopsBusy, setShopsBusy] = useState(false);
+  const [shopError, setShopError] = useState("");
+  const [shopNote, setShopNote] = useState("");
+  const [newShopOpen, setNewShopOpen] = useState(false);
+  const [newSiteKey, setNewSiteKey] = useState("");
+  const [newShopName, setNewShopName] = useState("");
+  const [newShopIndustry, setNewShopIndustry] = useState("");
+  const [newShopPrompt, setNewShopPrompt] = useState("");
+  const [importFile, setImportFile] = useState(null);
+  const [importReplace, setImportReplace] = useState(true);
+  const [importBusy, setImportBusy] = useState(false);
+
   const activeSettings = settings ?? defaultChatSettings;
   const serverVision = capabilities?.visionEnabled !== false;
   const webSearchAvailable = Boolean(capabilities?.webSearchAvailable);
   const sttAvailable = Boolean(capabilities?.sttAvailable);
+  const postgresConnected = Boolean(capabilities?.postgres?.connected);
   const catalogInfo = capabilities?.catalog;
+  const selectedShop = shops.find(shop => shop.siteKey === activeSettings.siteKey) ?? null;
+  const availableCategories = selectedShop ? (selectedShop.categories ?? []) : (catalogInfo?.categories ?? []);
   const queryString = buildChatQuery(activeSettings);
+
+  useEffect(() => {
+    if (!postgresConnected) {
+      setShops([]);
+      return;
+    }
+    const controller = new AbortController();
+    fetchShops(controller.signal).then(setShops).catch(() => {});
+    return () => controller.abort();
+  }, [postgresConnected]);
 
   function updateSetting(changes) {
     onSettings({ ...activeSettings, ...changes });
@@ -175,12 +211,106 @@ export default function SettingsPanel({
     }
   }
 
+  async function handleSeedDemos() {
+    setShopsBusy(true);
+    setShopError("");
+    setShopNote("");
+    try {
+      const list = await seedDemoShops(AbortSignal.timeout(20000));
+      setShops(list);
+      if (!activeSettings.siteKey && list.length > 0) {
+        updateSetting({ siteKey: list[0].siteKey });
+      }
+      setShopNote(`Đã nạp ${list.length} shop mẫu sẵn sàng để test.`);
+    } catch (error) {
+      setShopError(error.message);
+    } finally {
+      setShopsBusy(false);
+    }
+  }
+
+  async function handleCreateShop(event) {
+    event.preventDefault();
+    if (!newSiteKey.trim() || !newShopName.trim()) return;
+    setShopsBusy(true);
+    setShopError("");
+    setShopNote("");
+    try {
+      const created = await createShop({
+        siteKey: newSiteKey.trim(),
+        name: newShopName.trim(),
+        industry: newShopIndustry.trim() || "general",
+        domainPrompt: newShopPrompt.trim() || null
+      }, AbortSignal.timeout(15000));
+      const list = await fetchShops(AbortSignal.timeout(15000));
+      setShops(list);
+      if (created?.siteKey) {
+        updateSetting({ siteKey: created.siteKey });
+        setPgCategory("");
+        setPgResult(null);
+      }
+      setNewSiteKey("");
+      setNewShopName("");
+      setNewShopIndustry("");
+      setNewShopPrompt("");
+      setNewShopOpen(false);
+      setShopNote(`Đã tạo shop "${created?.name ?? created?.siteKey}".`);
+    } catch (error) {
+      setShopError(error.message);
+    } finally {
+      setShopsBusy(false);
+    }
+  }
+
+  async function handleDeleteShop(siteKey) {
+    setShopsBusy(true);
+    setShopError("");
+    setShopNote("");
+    try {
+      await deleteShop(siteKey, AbortSignal.timeout(15000));
+      const list = await fetchShops(AbortSignal.timeout(15000));
+      setShops(list);
+      if (activeSettings.siteKey === siteKey) {
+        updateSetting({ siteKey: "" });
+        setPgCategory("");
+        setPgResult(null);
+      }
+      setShopNote(`Đã xóa shop ${siteKey}.`);
+    } catch (error) {
+      setShopError(error.message);
+    } finally {
+      setShopsBusy(false);
+    }
+  }
+
+  async function handleImportDataset(event) {
+    event.preventDefault();
+    if (!selectedShop || !importFile || importBusy) return;
+    setImportBusy(true);
+    setShopError("");
+    setShopNote("");
+    try {
+      const result = await importShopCatalog(selectedShop.siteKey, importFile, { replaceAll: importReplace });
+      const list = await fetchShops(AbortSignal.timeout(15000));
+      setShops(list);
+      setImportFile(null);
+      setPgCategory("");
+      setPgResult(null);
+      setShopNote(`Đã import cho ${selectedShop.name}: ${result.imported} mới/cập nhật, ${result.skippedUnchanged} giữ nguyên vector, ${result.removed} đã xóa.`);
+    } catch (error) {
+      setShopError(error.message);
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
   async function runCatalogPlayground(event) {
     event?.preventDefault();
     setPgBusy(true);
     setPgError("");
     try {
       const data = await queryCatalogPlayground({
+        siteKey: activeSettings.siteKey || null,
         query: pgQuery.trim() || null,
         catalogKinds: activeSettings.catalogKinds,
         category: pgCategory || null,
@@ -257,7 +387,17 @@ export default function SettingsPanel({
     <header className="context-head">
       <BrandMark size={34} />
       <div><h2 id="context-heading">Tùy chỉnh &amp; Playground</h2><p>Điều chỉnh prompt, kênh, catalog và thử API.</p></div>
-      <button type="button" className="icon-button" onClick={onClose} aria-label="Đóng bảng tùy chỉnh">×</button>
+      <div className="context-head-actions">
+        {onToggleExpand && (
+          <button type="button" className="icon-button" aria-pressed={expanded}
+            onClick={onToggleExpand}
+            title={expanded ? "Thu gọn bảng tùy chỉnh" : "Mở rộng bảng tùy chỉnh"}
+            aria-label={expanded ? "Thu gọn bảng tùy chỉnh" : "Mở rộng bảng tùy chỉnh"}>
+            {expanded ? "⤡" : "⤢"}
+          </button>
+        )}
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Đóng bảng tùy chỉnh">×</button>
+      </div>
     </header>
 
     <div className="settings-tabs" role="tablist" aria-label="Nhóm tùy chỉnh">
@@ -294,6 +434,11 @@ export default function SettingsPanel({
           </span>
           <span className={`cap-badge${sttAvailable ? " ok" : ""}`}>
             STT: {sttAvailable ? `Sẵn sàng (${capabilities?.sttModel ?? "whisper"})` : "Chưa bật"}
+          </span>
+          <span className={`cap-badge${capabilities?.postgres?.connected ? " ok" : ""}`}
+            title={capabilities?.postgres?.error ?? undefined}>
+            PostgreSQL: {capabilities?.postgres?.connected ? "Đã kết nối (pgvector)"
+              : capabilities?.postgres?.configured ? "Chưa kết nối" : "Chưa bật"}
           </span>
         </div>
       </section>
@@ -338,15 +483,129 @@ export default function SettingsPanel({
             </span>
           </label>
 
-          {activeSettings.useCatalog && <div className="kind-chips" aria-label="Phạm vi loại bản ghi Catalog">
-            {kindOptions.map(option => {
-              const checked = (activeSettings.catalogKinds ?? []).includes(option.value);
-              return <button key={option.value} type="button" className="chip" aria-pressed={checked}
-                onClick={() => toggleKind(option.value)}>
-                {option.label}
-              </button>;
-            })}
-          </div>}
+          {activeSettings.useCatalog && <>
+            <div className="kind-chips" aria-label="Phạm vi loại bản ghi Catalog">
+              {kindOptions.map(option => {
+                const checked = (activeSettings.catalogKinds ?? []).includes(option.value);
+                return <button key={option.value} type="button" className="chip" aria-pressed={checked}
+                  onClick={() => toggleKind(option.value)}>
+                  {option.label}
+                </button>;
+              })}
+            </div>
+
+            <div className="catalog-shop-panel">
+              <div className="cap-title">Chọn Shop / Ngành hàng (`siteKey`)</div>
+              <p className="panel-muted">
+                {postgresConnected
+                  ? "Mỗi shop có dataset, thuộc tính ngành (JSONB) và vector riêng cho cả khung chat lẫn Playground."
+                  : "Kết nối PostgreSQL để tạo shop và import dataset theo ngành hàng."}
+              </p>
+
+              {postgresConnected ? <>
+                <label htmlFor="config-shop">Shop đang chọn</label>
+                <select id="config-shop" value={activeSettings.siteKey} disabled={disabled || shopsBusy}
+                  onChange={event => {
+                    updateSetting({ siteKey: event.target.value });
+                    setPgCategory("");
+                    setPgResult(null);
+                    setShopError("");
+                    setShopNote("");
+                  }}>
+                  <option value="">Mặc định (Catalog hệ thống)</option>
+                  {shops.map(shop => (
+                    <option key={shop.siteKey} value={shop.siteKey}>
+                      {shop.name} — {shop.industry} ({shop.itemCount} mục)
+                    </option>
+                  ))}
+                </select>
+
+                <div className="panel-actions">
+                  <button type="button" className="chip" disabled={shopsBusy} onClick={handleSeedDemos}>
+                    {shopsBusy ? "Đang nạp…" : "Nạp 2 shop mẫu"}
+                  </button>
+                  <button type="button" className="chip" aria-expanded={newShopOpen}
+                    onClick={() => { setNewShopOpen(open => !open); setShopError(""); }}>
+                    {newShopOpen ? "Đóng form" : "+ Tạo shop mới"}
+                  </button>
+                  <button type="button" className="chip" onClick={() => downloadSampleCsv(selectedShop)}>
+                    Tải file CSV mẫu
+                  </button>
+                  {onNavigate && (
+                    <button type="button" className="chip" onClick={() => onNavigate("shops", activeSettings.siteKey)}>
+                      Mở trang Quản lý Shop →
+                    </button>
+                  )}
+                </div>
+
+                {newShopOpen && (
+                  <form className="shop-inline-form" onSubmit={handleCreateShop}>
+                    <input value={newSiteKey} maxLength={63} required placeholder="Mã siteKey (VD: my-spa-01)"
+                      aria-label="Mã siteKey" onChange={event => setNewSiteKey(event.target.value)} />
+                    <input value={newShopName} maxLength={120} required placeholder="Tên shop (VD: Aura Spa)"
+                      aria-label="Tên shop" onChange={event => setNewShopName(event.target.value)} />
+                    <input value={newShopIndustry} maxLength={64} placeholder="Ngành hàng (VD: Thời trang, Điện tử, Spa)"
+                      aria-label="Ngành hàng" onChange={event => setNewShopIndustry(event.target.value)} />
+                    <textarea rows={2} maxLength={2000} value={newShopPrompt}
+                      placeholder="Hướng dẫn riêng cho ngành hàng này…" aria-label="Hướng dẫn ngành"
+                      onChange={event => setNewShopPrompt(event.target.value)} />
+                    <div className="panel-actions">
+                      <button type="submit" className="chip primary" disabled={shopsBusy}>Lưu shop</button>
+                    </div>
+                  </form>
+                )}
+
+                {selectedShop && (
+                  <div className="shop-divider">
+                    <div className="shop-meta-row">
+                      <strong>{selectedShop.industry} · {selectedShop.productCount} SP · {selectedShop.serviceCount} DV · {selectedShop.knowledgeCount} KT</strong>
+                      <button type="button" className="chip" disabled={shopsBusy} onClick={() => handleDeleteShop(selectedShop.siteKey)}>
+                        Xóa shop
+                      </button>
+                    </div>
+                    {selectedShop.attributeKeys?.length > 0 && (
+                      <div className="shop-attr-chips" aria-label="Thuộc tính lọc của shop">
+                        {selectedShop.attributeKeys.map(attr => <span className="cap-badge ok" key={attr}>{attr}</span>)}
+                      </div>
+                    )}
+                    <form className="shop-inline-form" onSubmit={handleImportDataset}>
+                      <label htmlFor="shop-dataset-file">Import dataset (.csv hoặc .json)</label>
+                      <input id="shop-dataset-file" type="file" accept=".csv,.json,text/csv,application/json"
+                        disabled={importBusy}
+                        onChange={event => {
+                          setImportFile(event.target.files?.[0] ?? null);
+                          setShopError("");
+                        }} />
+                      <label className="setting-toggle">
+                        <input type="checkbox" checked={importReplace} onChange={event => setImportReplace(event.target.checked)} />
+                        <span>
+                          <strong>Thay thế catalog cũ</strong>
+                          <small>CSV hỗ trợ cột ngoài chuẩn (size, color, ram…) tự động lưu vào `attributes` JSONB.</small>
+                        </span>
+                      </label>
+                      <div className="panel-actions">
+                        <button type="submit" className="chip primary" disabled={!importFile || importBusy}>
+                          {importBusy ? "Đang import…" : `Import vào ${selectedShop.siteKey}`}
+                        </button>
+                        <button type="button" className="chip" onClick={() => downloadSampleCsv(selectedShop)}>
+                          Tải file CSV mẫu
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+
+                {shopError && <p className="panel-error" role="alert">{shopError}</p>}
+                {shopNote && <p className="panel-note" role="status">{shopNote}</p>}
+              </> : (
+                <div className="panel-actions">
+                  <button type="button" className="chip" onClick={() => downloadSampleCsv(null)}>
+                    Tải file CSV mẫu
+                  </button>
+                </div>
+              )}
+            </div>
+          </>}
 
           <label className="setting-toggle">
             <input type="checkbox" checked={webSearchAvailable && activeSettings.useWebSearch}
@@ -451,20 +710,40 @@ export default function SettingsPanel({
         <code className="query-preview">/api/chat{queryString}</code>
         <div className="panel-actions">
           <button type="button" className="chip" onClick={copyQueryUrl}>{copiedQuery ? "Đã sao chép URL" : "Sao chép URL"}</button>
+          {onNavigate ? (
+            <button type="button" className="chip primary" onClick={() => onNavigate("chatbots", activeSettings.siteKey)}>
+              Mở Chatbot &amp; Nhúng Widget →
+            </button>
+          ) : (
+            <a className="chip primary" href={(() => {
+              const params = new URLSearchParams();
+              if (activeSettings.siteKey) params.set("siteKey", activeSettings.siteKey);
+              if (!activeSettings.useCatalog) params.set("useCatalog", "false");
+              if (activeSettings.useWebSearch) params.set("useWebSearch", "true");
+              const qs = params.toString();
+              return `/embed-demo.html${qs ? `?${qs}` : ""}`;
+            })()} target="_blank" rel="noreferrer">Mở Demo &amp; Tạo Iframe ↗</a>
+          )}
         </div>
       </section>
 
       <form className="playground-box" onSubmit={runCatalogPlayground}>
-        <div className="cap-title">Test tra cứu Catalog trực tiếp</div>
+        <div className="cap-title">
+          {selectedShop ? `Test Catalog: ${selectedShop.name}` : "Test tra cứu Catalog trực tiếp"}
+        </div>
+        <div className="shop-pg-bar">
+          <span>Shop: <strong>{selectedShop ? `${selectedShop.name} (${selectedShop.siteKey})` : "Catalog mặc định"}</strong></span>
+          <button type="button" className="chip" onClick={() => setTab("config")}>Đổi shop</button>
+        </div>
         <p className="panel-muted">Kiểm tra tìm kiếm catalog không qua LLM (áp dụng phạm vi loại: {(activeSettings.catalogKinds ?? []).join(", ")}).</p>
         <label htmlFor="pg-query">Từ khóa / Tên / SKU</label>
         <input id="pg-query" value={pgQuery} onChange={event => setPgQuery(event.target.value)} placeholder="Để trống để duyệt danh mục…" />
 
-        {catalogInfo?.categories?.length > 0 && <>
+        {availableCategories.length > 0 && <>
           <label htmlFor="pg-category">Danh mục (`category`)</label>
           <select id="pg-category" value={pgCategory} onChange={event => setPgCategory(event.target.value)}>
             <option value="">Tất cả danh mục</option>
-            {catalogInfo.categories.map(category => <option key={category} value={category}>{category}</option>)}
+            {availableCategories.map(category => <option key={category} value={category}>{category}</option>)}
           </select>
         </>}
 

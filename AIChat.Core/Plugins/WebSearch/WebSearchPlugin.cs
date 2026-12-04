@@ -6,9 +6,11 @@ using Microsoft.Extensions.Logging;
 
 namespace AIChat;
 
-public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Func<string, Task>? onStatus = null)
+public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Func<string, Task>? onStatus = null) : IChatPlugin
 {
     public const int ContextReserve = 2_048;
+    string IChatPlugin.Name => "web_search";
+    int IChatPlugin.ContextReserve => ContextReserve;
     private readonly Dictionary<string, CatalogSource> sources = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<CatalogImage> images = [];
 

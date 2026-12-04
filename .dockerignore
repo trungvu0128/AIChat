@@ -1,0 +1,12 @@
+.git
+.vs
+**/bin
+**/obj
+**/node_modules
+AIChat.Web/dist
+.env
+.env.*
+!.env.example
+*.user
+*.suo
+*.log

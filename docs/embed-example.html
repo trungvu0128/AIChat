@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Website đối tác — Ví dụ nhúng Nova AI Chat Iframe</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+        line-height: 1.6;
+      }
+      main {
+        max-width: 820px;
+        margin: 48px auto;
+        padding: 28px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 16px;
+      }
+      code {
+        background: #f1f5f9;
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-size: 0.9em;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Website bán hàng mẫu (Nhúng Chatbot qua Iframe)</h1>
+      <p>
+        Đây là trang HTML độc lập minh họa cách gắn khung chat <strong>Nova AI</strong> vào một website khác
+        thông qua thẻ <code>&lt;iframe&gt;</code>. Nhìn xuống góc dưới bên phải để bấm mở / thu gọn bong bóng chat.
+      </p>
+      <h2>Các tham số Query trên URL Iframe</h2>
+      <ul>
+        <li><code>siteKey</code>: Mã shop/dataset trong PostgreSQL (ví dụ: <code>fashion-knott</code>, <code>tech-nova</code>)</li>
+        <li><code>template</code>: <code>modern</code> | <code>glass</code> | <code>luxury</code> | <code>midnight</code> | <code>playful</code></li>
+        <li><code>bubble</code>: <code>chat</code> | <code>sparkle</code> | <code>robot</code> | <code>bag</code> | <code>headset</code> | <code>bolt</code></li>
+        <li><code>accent</code>: Mã màu hex (ví dụ <code>%232563eb</code>)</li>
+        <li><code>position</code>: <code>right</code> | <code>left</code></li>
+        <li><code>bubbleLabel</code>: Chữ hiện cạnh icon khi thu gọn (ví dụ <code>Chat ngay</code>)</li>
+        <li><code>title</code>, <code>subtitle</code>, <code>greeting</code>: Tiêu đề và lời chào của shop</li>
+        <li><code>open</code>: <code>1</code> để mở sẵn khung chat khi tải trang</li>
+      </ul>
+      <p>
+        <em>Lưu ý:</em> Chạy cả backend <code>AIChat</code> (<code>http://localhost:5074</code>) và
+        frontend Vite <code>AIChat.Web</code> (<code>http://localhost:5173</code>). Thẻ <code>&lt;iframe&gt;</code> bên dưới
+        trỏ tới <code>http://localhost:5173/widget.html</code> để tải giao diện widget và gọi API qua proxy <code>/api</code>.
+      </p>
+    </main>
+
+    <!--
+      ĐOẠN MÃ NHÚNG (dán trước thẻ </body> trên website của bạn).
+      Đổi http://localhost:5173 thành domain triển khai thực tế của Nova AI.
+    -->
+    <iframe
+      id="nova-chat-widget"
+      src="http://localhost:5173/widget.html?siteKey=fashion-knott&amp;template=glass&amp;bubble=sparkle&amp;bubbleLabel=T%C6%B0%20v%E1%BA%A5n%20ngay"
+      title="Trợ lý Nova AI"
+      allow="clipboard-write"
+      style="position:fixed;bottom:16px;right:16px;width:216px;height:88px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);border:0;background:transparent;z-index:2147483647;color-scheme:normal;transition:width .22s ease,height .22s ease;"
+    ></iframe>
+    <script>
+      window.addEventListener("message", function (event) {
+        if (!event.data || event.data.type !== "nova-widget:resize") return;
+        var frame = document.getElementById("nova-chat-widget");
+        if (!frame || event.source !== frame.contentWindow) return;
+        frame.style.width = event.data.open ? "min(calc(100vw - 24px), " + event.data.width + "px)" : event.data.width + "px";
+        frame.style.height = event.data.open ? "min(calc(100vh - 24px), " + event.data.height + "px)" : event.data.height + "px";
+      });
+    </script>
+  </body>
+</html>

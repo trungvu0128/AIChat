@@ -17,8 +17,6 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <None Update="catalog.example.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="catalog.showroom.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="../AIChat.Web/public/showroom-assets/*.jpg" Link="showroom-assets/%(Filename)%(Extension)"
-      CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 

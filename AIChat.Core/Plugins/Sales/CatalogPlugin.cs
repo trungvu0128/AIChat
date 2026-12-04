@@ -10,9 +10,11 @@ namespace AIChat;
 
 // A plugin instance belongs to a single reply. Only the embedding cache is shared across chats.
 public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, string? imageSource, ILogger logger,
-    bool versioned = false, Func<string, Task>? onStatus = null)
+    bool versioned = false, Func<string, Task>? onStatus = null, string? sourceKey = null) : IChatPlugin
 {
     public const int ContextReserve = 3_072;
+    string IChatPlugin.Name => "sales_catalog";
+    int IChatPlugin.ContextReserve => ContextReserve;
     private const int PageSize = 5;
     private readonly CatalogItem[] productRecords = items.Where(item => item.RecordKind == CatalogData.Product).ToArray();
     private readonly List<CatalogImage> images = [];
@@ -174,7 +176,7 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         var elapsed = Stopwatch.StartNew();
         try
         {
-            var hits = await search.FindAsync(candidates, input, byImage ? candidates.Length : PageSize, byImage, token);
+            var hits = await search.FindAsync(candidates, input, byImage ? candidates.Length : PageSize, byImage, token, sourceKey);
             double threshold = byImage ? CatalogSearch.ImageThreshold() : 0.45;
             var relevant = hits.Where(hit => hit.Score >= threshold);
             if (byImage && !rankBySimilarity) relevant = relevant.OrderBy(hit => hit.Index);

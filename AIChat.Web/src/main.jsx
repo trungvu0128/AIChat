@@ -3,19 +3,44 @@ import { createRoot } from "react-dom/client";
 import {
   activeAddOns,
   defaultChatSettings,
+  deletePersistedChat,
+  fetchAdminSession,
   fetchCapabilities,
+  fetchPersistedChats,
+  importPersistedChats,
+  logoutAdmin,
   normalizeSettings,
+  patchPersistedChat,
+  savePersistedChat,
   streamReply,
   transcribeAudio,
   visibleAssistantText
 } from "./chat-api";
+import AdminLoginDialog from "./AdminLoginDialog";
 import BrandMark, { AI_NAME } from "./BrandMark";
 import ChatMarkdown from "./ChatMarkdown";
+import ChatbotWidgetPage from "./ChatbotWidgetPage";
+import RobotSystemPage from "./RobotSystemPage";
 import SettingsPanel from "./SettingsPanel";
+import ShopsPage from "./ShopsPage";
 import { ProductCards, QuoteDialog } from "./ProductCards";
 import { isSupportedImage, readImage } from "./image-file";
 import { quoteDraftFromMessage } from "./quote-draft";
 import "./studio.css";
+
+const STUDIO_VIEWS = [
+  { id: "playground", label: "Playground" },
+  { id: "shops", label: "Quản lý Shop" },
+  { id: "chatbots", label: "Chatbot & Widget" },
+  { id: "robot", label: "Robot & Hệ thống" }
+];
+
+const VIEW_IDS = new Set(STUDIO_VIEWS.map(v => v.id));
+
+function readViewFromHash() {
+  const hash = window.location.hash.replace(/^#/, "").trim().toLowerCase();
+  return VIEW_IDS.has(hash) ? hash : "playground";
+}
 
 const storageKey = "aichat.studio.chats.v1";
 const defaultsKey = "aichat.studio.defaults.v1";
@@ -194,9 +219,20 @@ function App() {
   });
   const [activeId, setActiveId] = useState(() => loadActiveChatId(chats));
   const [draft, setDraft] = useState(loadDefaults);
+  const [adminSession, setAdminSession] = useState({
+    loading: true,
+    enabled: false,
+    authenticated: true,
+    hasUsers: false,
+    hasAdminKey: false,
+    user: null
+  });
   const [capabilities, setCapabilities] = useState(null);
   const [sessions, setSessions] = useState({});
   const [contextOpen, setContextOpen] = useState(false);
+  const [contextExpanded, setContextExpanded] = useState(false);
+  const [activeView, setActiveView] = useState(readViewFromHash);
+  const [selectedManageSiteKey, setSelectedManageSiteKey] = useState("");
   const [navOpen, setNavOpen] = useState(false);
   const [chatToDelete, setChatToDelete] = useState(null);
   const [quote, setQuote] = useState(null);
@@ -213,6 +249,8 @@ function App() {
   const composer = useRef(null);
   const scrollArea = useRef(null);
   const contextButton = useRef(null);
+  const patchTimers = useRef(new Map());
+  const postgresConnected = Boolean(capabilities?.postgres?.connected);
   const active = chats.find(chat => chat.id === activeId);
   const current = active ?? draft;
   const currentSettings = normalizeSettings(current.settings);
@@ -220,11 +258,77 @@ function App() {
   const { input = "", attachment = null, pending = null, interrupted = null, status = "" } = sessions[sessionKey] ?? {};
   const visibleTurn = pending ?? interrupted;
 
+  function loadAdminAndCapabilities(signal) {
+    fetchAdminSession(signal)
+      .then(session => {
+        setAdminSession({
+          loading: false,
+          enabled: Boolean(session.enabled),
+          authenticated: Boolean(session.authenticated),
+          hasUsers: Boolean(session.hasUsers),
+          hasAdminKey: Boolean(session.hasAdminKey),
+          user: session.user ?? null
+        });
+      })
+      .catch(() => setAdminSession({
+        loading: false,
+        enabled: false,
+        authenticated: true,
+        hasUsers: false,
+        hasAdminKey: false,
+        user: null
+      }));
+    fetchCapabilities(signal).then(setCapabilities).catch(() => {});
+  }
+
   useEffect(() => {
     const controller = new AbortController();
-    fetchCapabilities(controller.signal).then(setCapabilities).catch(() => {});
+    loadAdminAndCapabilities(controller.signal);
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    function onHashChange() {
+      setActiveView(readViewFromHash());
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  function navigateTo(view, siteKey) {
+    if (typeof siteKey === "string") setSelectedManageSiteKey(siteKey);
+    const nextView = VIEW_IDS.has(view) ? view : "playground";
+    setActiveView(nextView);
+    setNavOpen(false);
+    if (window.location.hash !== `#${nextView}`) {
+      window.history.replaceState(null, "", `#${nextView}`);
+    }
+  }
+
+  function testShopInPlayground(siteKey) {
+    updateField("settings", { ...currentSettings, siteKey: siteKey || "", useCatalog: true });
+    navigateTo("playground", siteKey);
+  }
+
+  useEffect(() => {
+    if (!postgresConnected) return;
+    const controller = new AbortController();
+    (async () => {
+      try {
+        let remote = await fetchPersistedChats("", controller.signal);
+        if (remote.length === 0 && chats.length > 0) {
+          await importPersistedChats(chats, controller.signal);
+          remote = await fetchPersistedChats("", controller.signal);
+        }
+        if (controller.signal.aborted) return;
+        setChats(remote);
+        setActiveId(previous => (previous && remote.some(chat => chat.id === previous)) ? previous : loadActiveChatId(remote));
+      } catch {
+        // Keep browser history if Postgres sync fails temporarily.
+      }
+    })();
+    return () => controller.abort();
+  }, [postgresConnected]);
 
   useEffect(() => {
     return () => {
@@ -294,6 +398,16 @@ function App() {
     setSessions(previous => ({ ...previous, [id]: { ...previous[id], ...changes } }));
   }
 
+  function schedulePatchChat(id, patch) {
+    if (!postgresConnected) return;
+    const existing = patchTimers.current.get(id);
+    if (existing) clearTimeout(existing);
+    patchTimers.current.set(id, setTimeout(() => {
+      patchTimers.current.delete(id);
+      patchPersistedChat(id, patch).catch(() => {});
+    }, 250));
+  }
+
   function deleteChat(chat) {
     setChatToDelete(null);
     requests.current.get(chat.id)?.abort();
@@ -306,11 +420,15 @@ function App() {
       return next;
     });
     if (activeId === chat.id) changeChat(remaining[0]?.id ?? null);
+    if (postgresConnected) deletePersistedChat(chat.id).catch(() => {});
   }
 
   function updateField(field, value) {
     if (active) {
       setChats(items => items.map(chat => chat.id === activeId ? { ...chat, [field]: value } : chat));
+      if (field === "name" || field === "context" || field === "settings") {
+        schedulePatchChat(activeId, { [field]: value });
+      }
     } else {
       setDraft(previous => ({ ...previous, [field]: value }));
     }
@@ -318,15 +436,21 @@ function App() {
 
   function renameChat(id, name) {
     setChats(items => items.map(chat => chat.id === id ? { ...chat, name } : chat));
+    if (postgresConnected) patchPersistedChat(id, { name }).catch(() => {});
   }
 
   function togglePinChat(id) {
-    setChats(items => items.map(chat => chat.id === id ? { ...chat, pinned: !chat.pinned } : chat));
+    const target = chats.find(chat => chat.id === id);
+    if (!target) return;
+    const nextPinned = !target.pinned;
+    setChats(items => items.map(chat => chat.id === id ? { ...chat, pinned: nextPinned } : chat));
+    if (postgresConnected) patchPersistedChat(id, { pinned: nextPinned }).catch(() => {});
   }
 
   function clearMemory() {
     if (!active) return;
     setChats(items => items.map(chat => chat.id === activeId ? { ...chat, memory: null } : chat));
+    if (postgresConnected) patchPersistedChat(activeId, { clearMemory: true }).catch(() => {});
   }
 
   function saveDefaults() {
@@ -397,8 +521,15 @@ function App() {
       controller.signal.throwIfAborted();
       if (!isCurrentRequest()) return;
       if (!visibleAssistantText(reply).trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
-      setChats(items => items.map(item => item.id === chat.id
-        ? { ...item, updatedAt: user.sentAt, memory, messages: [...item.messages, user, { role: "assistant", text: visibleAssistantText(reply), images, products, sources, elapsedMs }] } : item));
+      const assistantMessage = { role: "assistant", text: visibleAssistantText(reply), images, products, sources, elapsedMs, sentAt: new Date().toISOString() };
+      const persistedChat = {
+        ...chat,
+        updatedAt: user.sentAt,
+        memory,
+        messages: [...chat.messages, user, assistantMessage]
+      };
+      setChats(items => items.map(item => item.id === chat.id ? persistedChat : item));
+      if (postgresConnected) savePersistedChat(persistedChat).catch(() => {});
       updateSession(chat.id, { status: "Đã nhận phản hồi." });
     } catch (error) {
       if (isCurrentRequest()) {
@@ -506,6 +637,7 @@ function App() {
   if (currentSettings.channel === "robot") topbarBadges.push("Robot");
   else if (currentSettings.channel === "api") topbarBadges.push("API");
   if (currentSettings.domain.trim()) topbarBadges.push(currentSettings.domain.trim());
+  if (currentSettings.siteKey) topbarBadges.push(`Shop: ${currentSettings.siteKey}`);
   if (!currentSettings.useCatalog) topbarBadges.push("Catalog tắt");
   else if (currentSettings.catalogKinds.length < 3) {
     const labels = { product: "SP", service: "DV", knowledge: "KT" };
@@ -534,85 +666,138 @@ function App() {
     .map(label => ({ label, items: groupedChats.get(label) }))
     .filter(group => group.items.length > 0);
 
+  if (!adminSession.loading && adminSession.enabled && !adminSession.authenticated) {
+    return <AdminLoginDialog
+      hasUsers={adminSession.hasUsers}
+      hasAdminKey={adminSession.hasAdminKey}
+      onAuthenticated={user => {
+        setAdminSession(prev => ({ ...prev, loading: false, enabled: true, authenticated: true, user }));
+        loadAdminAndCapabilities();
+      }} />;
+  }
+
   return <div className="app">
     <aside className={`sidebar${navOpen ? " open" : ""}`} id="chat-history" aria-labelledby="history-heading">
       <div className="brand">
         <BrandMark size={34} />
         <div className="brand-copy">
           <div className="brand-name"><strong>{AI_NAME}</strong><span className="brand-tag">AI</span></div>
-          <span className="brand-sub">Trợ lý thông minh</span>
+          <span className="brand-sub">Studio &amp; Quản trị Chatbot</span>
         </div>
       </div>
-      <button className="new-button" type="button" onClick={() => changeChat(null)}>
-        <span aria-hidden="true">＋</span> Chat mới
-      </button>
-      <div className="history-head">
-        <div className="history-head-title">
-          <h2 id="history-heading">Lịch sử chat</h2>
-          {chats.length > 0 && <span className="history-count">{chats.length}</span>}
-        </div>
-        {chats.length > 0 && (
-          <button type="button" className={`history-search-toggle${historySearchOpen ? " active" : ""}`}
-            aria-label={historySearchOpen ? "Đóng tìm kiếm lịch sử" : "Tìm kiếm lịch sử"}
-            aria-expanded={historySearchOpen}
-            title="Tìm cuộc trò chuyện"
-            onClick={() => {
-              setHistorySearchOpen(open => {
-                if (open) setHistoryQuery("");
-                return !open;
-              });
-            }}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
-              <path d="m10.7 10.7 3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
+      <nav className="studio-nav" aria-label="Menu chính">
+        {STUDIO_VIEWS.map(item => (
+          <button
+            key={item.id}
+            type="button"
+            className={`studio-nav-item${activeView === item.id ? " active" : ""}`}
+            aria-current={activeView === item.id ? "page" : undefined}
+            onClick={() => navigateTo(item.id)}
+          >
+            <NavIcon name={item.id} />
+            <span>{item.label}</span>
           </button>
-        )}
-      </div>
-      {historySearchOpen && chats.length > 0 && (
-        <div className="history-search-box">
-          <input type="search" value={historyQuery} autoFocus maxLength={80}
-            placeholder="Tìm theo tên hoặc nội dung…"
-            aria-label="Tìm kiếm cuộc trò chuyện"
-            onChange={event => setHistoryQuery(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === "Escape") {
-                setHistoryQuery("");
-                setHistorySearchOpen(false);
-              }
-            }} />
-          {historyQuery && (
-            <button type="button" className="history-search-clear" aria-label="Xóa từ khóa" onClick={() => setHistoryQuery("")}>×</button>
+        ))}
+      </nav>
+      {activeView === "playground" ? <>
+        <button className="new-button" type="button" onClick={() => changeChat(null)}>
+          <span aria-hidden="true">＋</span> Chat mới
+        </button>
+        <div className="history-head">
+          <div className="history-head-title">
+            <h2 id="history-heading">Lịch sử chat</h2>
+            {chats.length > 0 && <span className="history-count">{chats.length}</span>}
+          </div>
+          {chats.length > 0 && (
+            <button type="button" className={`history-search-toggle${historySearchOpen ? " active" : ""}`}
+              aria-label={historySearchOpen ? "Đóng tìm kiếm lịch sử" : "Tìm kiếm lịch sử"}
+              aria-expanded={historySearchOpen}
+              title="Tìm cuộc trò chuyện"
+              onClick={() => {
+                setHistorySearchOpen(open => {
+                  if (open) setHistoryQuery("");
+                  return !open;
+                });
+              }}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+                <path d="m10.7 10.7 3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            </button>
           )}
         </div>
+        {historySearchOpen && chats.length > 0 && (
+          <div className="history-search-box">
+            <input type="search" value={historyQuery} autoFocus maxLength={80}
+              placeholder="Tìm theo tên hoặc nội dung…"
+              aria-label="Tìm kiếm cuộc trò chuyện"
+              onChange={event => setHistoryQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === "Escape") {
+                  setHistoryQuery("");
+                  setHistorySearchOpen(false);
+                }
+              }} />
+            {historyQuery && (
+              <button type="button" className="history-search-clear" aria-label="Xóa từ khóa" onClick={() => setHistoryQuery("")}>×</button>
+            )}
+          </div>
+        )}
+        {chats.length === 0 ? <p className="empty-history">Chưa có cuộc trò chuyện.</p>
+          : historyGroups.length === 0 ? <p className="empty-history">Không tìm thấy cuộc trò chuyện nào.</p>
+          : <nav className="history-list" aria-label="Cuộc trò chuyện đã lưu">
+            {historyGroups.map(group => (
+              <section className="history-group" key={group.label} aria-label={group.label}>
+                <div className="history-group-label">{group.label}</div>
+                {group.items.map(chat => (
+                  <HistoryRow key={chat.id} chat={chat} selected={chat.id === activeId}
+                    pending={Boolean(sessions[chat.id]?.pending)}
+                    onOpen={() => changeChat(chat.id)}
+                    onRename={name => renameChat(chat.id, name)}
+                    onTogglePin={() => togglePinChat(chat.id)}
+                    onDelete={() => setChatToDelete(chat)} />
+                ))}
+              </section>
+            ))}
+          </nav>}
+      </> : (
+        <div className="sidebar-mode-note">
+          <h2 id="history-heading">{STUDIO_VIEWS.find(v => v.id === activeView)?.label}</h2>
+          <p>
+            {activeView === "shops"
+              ? "Quản lý cửa hàng, cấu hình prompt theo ngành hàng và dataset CSV/JSON riêng trong PostgreSQL."
+              : activeView === "chatbots"
+                ? "Tùy biến giao diện khung chat nổi, lưu xuống PostgreSQL và lấy mã iframe gắn sang website ngoài."
+                : "Kiểm thử luồng Robot nói (TTS) độc lập với Catalog bán hàng và xem trạng thái các module hệ thống."}
+          </p>
+        </div>
       )}
-      {chats.length === 0 ? <p className="empty-history">Chưa có cuộc trò chuyện.</p>
-        : historyGroups.length === 0 ? <p className="empty-history">Không tìm thấy cuộc trò chuyện nào.</p>
-        : <nav className="history-list" aria-label="Cuộc trò chuyện đã lưu">
-          {historyGroups.map(group => (
-            <section className="history-group" key={group.label} aria-label={group.label}>
-              <div className="history-group-label">{group.label}</div>
-              {group.items.map(chat => (
-                <HistoryRow key={chat.id} chat={chat} selected={chat.id === activeId}
-                  pending={Boolean(sessions[chat.id]?.pending)}
-                  onOpen={() => changeChat(chat.id)}
-                  onRename={name => renameChat(chat.id, name)}
-                  onTogglePin={() => togglePinChat(chat.id)}
-                  onDelete={() => setChatToDelete(chat)} />
-              ))}
-            </section>
-          ))}
-        </nav>}
       <div className="sidebar-footer">
-        <p className="local-note"><span aria-hidden="true" />{storageError ? "Không thể lưu trên trình duyệt" : "Lưu trên trình duyệt này"}</p>
+        <p className="local-note"><span aria-hidden="true" />{postgresConnected ? "Lưu trên PostgreSQL" : storageError ? "Không thể lưu trên trình duyệt" : "Lưu trên trình duyệt này"}</p>
+        {adminSession.enabled && adminSession.authenticated && (
+          <div className="admin-user-bar">
+            {adminSession.user && (
+              <span className="admin-user-pill" title={`Role: ${adminSession.user.role}`}>
+                <strong>{adminSession.user.displayName || adminSession.user.username}</strong>
+                <small>{adminSession.user.role === "shop_owner" ? "Shop" : "Super"}</small>
+              </span>
+            )}
+            <button type="button" className="logout-link" onClick={async () => {
+              await logoutAdmin();
+              setAdminSession(prev => ({ ...prev, loading: false, enabled: true, authenticated: false, user: null }));
+            }}>
+              Đăng xuất
+            </button>
+          </div>
+        )}
       </div>
     </aside>
-    {navOpen && <button className="scrim" type="button" aria-label="Đóng lịch sử" onClick={() => setNavOpen(false)} />}
-    <main className={`workspace${contextOpen ? " context-open" : ""}`}>
+    {navOpen && <button className="scrim" type="button" aria-label="Đóng menu" onClick={() => setNavOpen(false)} />}
+    {activeView === "playground" ? <main className={`workspace${contextOpen ? " context-open" : ""}${contextOpen && contextExpanded ? " context-expanded" : ""}`}>
       <header className="topbar">
-        <button type="button" className="icon-button mobile-menu" aria-label={navOpen ? "Đóng lịch sử" : "Mở lịch sử"}
+        <button type="button" className="icon-button mobile-menu" aria-label={navOpen ? "Đóng menu" : "Mở menu"}
           aria-controls="chat-history" aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button>
-        <h1>{active?.name || "Chat mới"}</h1>
+        <h1>{active?.name || "Playground Chat"}</h1>
         {topbarBadges.length > 0 && <div className="topbar-badges" aria-label="Cấu hình đang áp dụng">
           {topbarBadges.map(badge => <span className="topbar-badge" key={badge}>{badge}</span>)}
         </div>}
@@ -745,6 +930,9 @@ function App() {
         memory={active?.memory ?? null}
         capabilities={capabilities}
         disabled={Boolean(pending)}
+        expanded={contextExpanded}
+        onToggleExpand={() => setContextExpanded(value => !value)}
+        onNavigate={navigateTo}
         onName={value => updateField("name", value)}
         onContext={value => updateField("context", value)}
         onSettings={value => updateField("settings", value)}
@@ -756,15 +944,70 @@ function App() {
         onSaveDefaults={saveDefaults}
         onResetDefaults={resetDefaults}
         onClose={() => { setContextOpen(false); contextButton.current.focus(); }} />}
-    </main>
+    </main> : (
+      <main className="manage-workspace">
+        <header className="topbar">
+          <button type="button" className="icon-button mobile-menu" aria-label={navOpen ? "Đóng menu" : "Mở menu"}
+            aria-controls="chat-history" aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button>
+          <h1>{STUDIO_VIEWS.find(v => v.id === activeView)?.label}</h1>
+          <button type="button" className="icon-button theme-toggle" aria-label="Giao diện tối" aria-pressed={dark}
+            title={dark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"} onClick={() => setDark(value => !value)}>
+            <span aria-hidden="true">{dark ? "☀" : "☾"}</span>
+          </button>
+          <button type="button" className="context-toggle" onClick={() => navigateTo("playground")}>
+            Mở Playground →
+          </button>
+        </header>
+        {activeView === "shops" && (
+          <ShopsPage
+            postgresConnected={postgresConnected}
+            selectedSiteKey={selectedManageSiteKey || currentSettings.siteKey}
+            onSelectSiteKey={setSelectedManageSiteKey}
+            onTestInPlayground={testShopInPlayground}
+            onOpenWidget={siteKey => navigateTo("chatbots", siteKey)}
+          />
+        )}
+        {activeView === "chatbots" && (
+          <ChatbotWidgetPage
+            postgresConnected={postgresConnected}
+            selectedSiteKey={selectedManageSiteKey || currentSettings.siteKey}
+            onSelectSiteKey={setSelectedManageSiteKey}
+            onGoToShops={siteKey => navigateTo("shops", siteKey)}
+          />
+        )}
+        {activeView === "robot" && (
+          <RobotSystemPage
+            capabilities={capabilities}
+            adminSession={adminSession}
+            onSessionChanged={() => loadAdminAndCapabilities()}
+            onOpenPlayground={() => navigateTo("playground")}
+          />
+        )}
+      </main>
+    )}
     {chatToDelete && <DeleteChatDialog chat={chatToDelete}
       onCancel={() => setChatToDelete(null)} onDelete={() => deleteChat(chatToDelete)} />}
     {quote && <QuoteDialog products={quote.products} initialPhoto={quote.photo} budget={quote.budget}
-      initialContact={quote.initialContact} initialNotes={quote.initialNotes} trigger={quote.trigger}
+      initialContact={quote.initialContact} initialNotes={quote.initialNotes} siteKey={currentSettings.siteKey || undefined}
+      trigger={quote.trigger}
       onSaved={() => {
         if (quote.sessionKey) updateSession(quote.sessionKey, { input: "", attachment: null, status: "Đã gửi yêu cầu báo giá." });
       }} onClose={() => setQuote(null)} />}
   </div>;
+}
+
+function NavIcon({ name }) {
+  const props = { width: 15, height: 15, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" };
+  switch (name) {
+    case "shops":
+      return <svg {...props}><path d="M2.5 5.5 3.6 2.5h8.8l1.1 3M2.5 5.5v7.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V5.5M2.5 5.5h11" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" /><path d="M6.2 14V9.5h3.6V14" stroke="currentColor" strokeWidth="1.3" /></svg>;
+    case "chatbots":
+      return <svg {...props}><rect x="2" y="2.8" width="12" height="9" rx="2.5" stroke="currentColor" strokeWidth="1.4" /><path d="M5 11.8 4 14l2.8-2.2" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" /><circle cx="6" cy="7.3" r=".9" fill="currentColor" /><circle cx="10" cy="7.3" r=".9" fill="currentColor" /></svg>;
+    case "robot":
+      return <svg {...props}><path d="M8 2v2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" /><rect x="3" y="4.2" width="10" height="8" rx="3" stroke="currentColor" strokeWidth="1.4" /><circle cx="6.2" cy="8" r=".9" fill="currentColor" /><circle cx="9.8" cy="8" r=".9" fill="currentColor" /><path d="M6 10.2h4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /></svg>;
+    default:
+      return <svg {...props}><path d="M3 4.2A2.2 2.2 0 0 1 5.2 2h5.6A2.2 2.2 0 0 1 13 4.2v4.6A2.2 2.2 0 0 1 10.8 11H6.6L3.5 13.5V11A2.2 2.2 0 0 1 3 8.8V4.2Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" /></svg>;
+  }
 }
 
 function DeleteChatDialog({ chat, onCancel, onDelete }) {

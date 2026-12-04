@@ -56,7 +56,7 @@ export function ProductCards({ products, onAction, selectedSkus, demo = false })
   </div>;
 }
 
-export function QuoteDialog({ products, budget, initialContact, initialNotes, initialPhoto, trigger, onSaved, onClose }) {
+export function QuoteDialog({ products, budget, initialContact, initialNotes, initialPhoto, siteKey, trigger, onSaved, onClose }) {
   const dialog = useRef(null);
   const submitting = useRef(false);
   const [requestId] = useState(() => crypto.randomUUID());
@@ -78,7 +78,8 @@ export function QuoteDialog({ products, budget, initialContact, initialNotes, in
       const imageData = photo instanceof File ? await readImage(photo) : photo;
       const { id } = await showroomRequest("quotes", { signal: AbortSignal.timeout(25_000), body: {
         requestId, skus: products.map(product => product.sku), name: form.get("name"), contact: form.get("contact"),
-        budgetVnd: form.get("budget") ? Number(form.get("budget")) : null, notes: form.get("notes"), imageData
+        budgetVnd: form.get("budget") ? Number(form.get("budget")) : null, notes: form.get("notes"), imageData,
+        siteKey: siteKey || null
       } });
       setState({ id });
       onSaved?.();

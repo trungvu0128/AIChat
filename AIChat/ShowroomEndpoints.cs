@@ -16,9 +16,17 @@ internal static class ShowroomEndpoints
     public static void Map(WebApplication app)
     {
         var routes = app.MapGroup("/api/showroom");
+        var security = app.Services.GetRequiredService<SecurityOptions>();
         routes.MapGet("/catalog", CatalogAsync);
-        routes.MapPost("/image-search", ImageSearchAsync).WithMetadata(new RequestSizeLimitAttribute(6 * 1024 * 1024));
-        routes.MapPost("/quotes", CreateQuoteAsync).WithMetadata(new RequestSizeLimitAttribute(6 * 1024 * 1024));
+        var imageSearch = routes.MapPost("/image-search", ImageSearchAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(6 * 1024 * 1024));
+        var createQuote = routes.MapPost("/quotes", CreateQuoteAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(6 * 1024 * 1024));
+        if (security.RateLimitEnabled)
+        {
+            imageSearch.RequireRateLimiting("expensive");
+            createQuote.RequireRateLimiting("expensive");
+        }
         routes.MapGet("/quotes", ListQuotesAsync);
         routes.MapGet("/quotes/{id:guid}", ReadQuoteAsync);
     }
@@ -65,10 +73,11 @@ internal static class ShowroomEndpoints
         }
     }
 
-    private static async Task<IResult> CreateQuoteAsync(QuoteRequest request, QuoteInbox inbox, CatalogStore store,
+    private static async Task<IResult> CreateQuoteAsync(QuoteRequest request, IQuoteInbox inbox, CatalogStore store,
         HttpContext http, CancellationToken token)
     {
-        if (!WebChat.HasAllowedOrigin(http)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (!await WebChat.IsWidgetOriginAllowedAsync(http, request.SiteKey, token))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
         var name = request.Name?.Trim();
         var contact = request.Contact?.Trim();
         var notes = request.Notes?.Trim() ?? "";
@@ -82,7 +91,16 @@ internal static class ShowroomEndpoints
 
         if (await inbox.ReadAsync(request.RequestId, token) is { } existing) return Accepted(existing);
 
-        var (records, _) = await ReadShowroomCatalogAsync(store, token);
+        CatalogItem[] records;
+        if (!string.IsNullOrWhiteSpace(request.SiteKey)
+            && http.RequestServices.GetService<PostgresShopStore>() is { } shopStore)
+        {
+            records = await shopStore.LoadCatalogAsync(request.SiteKey, token);
+        }
+        else
+        {
+            (records, _) = await ReadShowroomCatalogAsync(store, token);
+        }
         var catalog = records.Select(item => item.ToProduct()).OfType<CatalogProduct>()
             .ToDictionary(product => product.Sku, StringComparer.OrdinalIgnoreCase);
         if (skus.Any(sku => !catalog.ContainsKey(sku)))
@@ -101,22 +119,29 @@ internal static class ShowroomEndpoints
         ? MailAddress.TryCreate(value, out var address) && address.Address == value
         : value.Count(char.IsAsciiDigit) is >= 8 and <= 16 && value.All(ch => char.IsAsciiDigit(ch) || "+ -().".Contains(ch));
 
-    private static async Task<IResult> ListQuotesAsync(QuoteInbox inbox, HttpContext http, CancellationToken token)
+    private static async Task<IResult> ListQuotesAsync(IQuoteInbox inbox, HttpContext http, CancellationToken token)
     {
         http.Response.Headers.CacheControl = "no-store";
-        if (CheckStaff(http) is { } error) return error;
+        if (await CheckStaffAsync(http, token) is { } error) return error;
         return Results.Ok(await inbox.ListAsync(token));
     }
 
-    private static async Task<IResult> ReadQuoteAsync(Guid id, QuoteInbox inbox, HttpContext http, CancellationToken token)
+    private static async Task<IResult> ReadQuoteAsync(Guid id, IQuoteInbox inbox, HttpContext http, CancellationToken token)
     {
         http.Response.Headers.CacheControl = "no-store";
-        if (CheckStaff(http) is { } error) return error;
+        if (await CheckStaffAsync(http, token) is { } error) return error;
         return await inbox.ReadAsync(id, token) is { } quote ? Results.Ok(quote) : Results.NotFound();
     }
 
-    private static IResult? CheckStaff(HttpContext http)
+    private static async Task<IResult?> CheckStaffAsync(HttpContext http, CancellationToken token)
     {
+        if (http.RequestServices.GetService<AdminAuthService>() is { } adminAuth)
+        {
+            var session = await adminAuth.ResolveSessionAsync(http, token);
+            if (session is { Enabled: true, Authenticated: true })
+                return null;
+        }
+
         var key = AppSettings.Get("Showroom:StaffKey", "AICHAT_SHOWROOM_STAFF_KEY");
         if (string.IsNullOrWhiteSpace(key))
             return Results.Json(new { error = "Hộp thư chưa được cấu hình khóa nhân viên." }, statusCode: StatusCodes.Status503ServiceUnavailable);
@@ -141,5 +166,5 @@ internal static class ShowroomEndpoints
 
     internal sealed record ImageSearchRequest(string? ImageData, int? MaxPriceVnd);
     internal sealed record QuoteRequest(Guid RequestId, string[]? Skus, string? Name, string? Contact,
-        int? BudgetVnd, string? Notes, string? ImageData);
+        int? BudgetVnd, string? Notes, string? ImageData, string? SiteKey = null);
 }

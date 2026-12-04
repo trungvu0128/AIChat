@@ -1,0 +1,5 @@
+id,kind,sku,title,text,category,price,currency,availability,dimensions,imageUrl,productUrl,size,color,material,warranty
+ao-linen-co-tru,product,LN-204,Áo sơ mi Linen cổ trụ,"Áo sơ mi linen dệt thoáng mát, phom suông nhẹ phù hợp đi làm và dạo phố.",Áo sơ mi,590000,VND,in_stock,,"https://example.com/images/ao-linen-204.jpg","https://example.com/p/ao-linen-204","S, M, L, XL","Trắng kem, Xanh rêu",Linen tự nhiên,
+quan-tay-ong-suong,product,QT-108,Quần tây ống suông cạp cao,"Quần tây nữ cạp cao tôn dáng, ít nhăn, phối hợp tốt với áo sơ mi.",Quần tây,750000,VND,in_stock,"Dài 98 cm","https://example.com/images/quan-tay-108.jpg","https://example.com/p/quan-tay-108","S, M, L","Đen, Be",Vải tuyết mưa,
+dv-sua-lai-quan,service,DV-001,Dịch vụ cắt gấu & chỉnh sửa phom,"Hỗ trợ đo và chỉnh chiều dài quần áo miễn phí cho đơn hàng trên 500.000đ, lấy ngay trong ngày.",Dịch vụ cửa hàng,0,VND,available,,,,,,
+chinh-sach-doi-tra,knowledge,KB-001,Chính sách đổi trả trong 7 ngày,"Hỗ trợ đổi size hoặc đổi mẫu trong vòng 7 ngày kể từ khi nhận hàng với sản phẩm còn nguyên tem mác.",Chính sách,,VND,available,,,,,,"Đổi size 7 ngày"

@@ -1,12 +1,16 @@
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.EventLog;
 
@@ -17,14 +21,81 @@ internal static class WebChat
     public static async Task RunAsync()
     {
         var builder = WebApplication.CreateBuilder();
-        builder.Services.AddSingleton<QuoteInbox>();
-        builder.Services.AddSingleton<CatalogStore>();
         if (OperatingSystem.IsWindows())
             builder.Logging.AddFilter<EventLogLoggerProvider>(null, LogLevel.None);
+        var security = SecurityOptions.FromSettings();
+        builder.Services.AddSingleton(security);
+        builder.Services.AddSingleton<AdminAuthService>();
+        builder.Services.AddMemoryCache();
+        if (security.RateLimitEnabled)
+        {
+            builder.Services.AddRateLimiter(options =>
+            {
+                options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                options.OnRejected = async (context, token) =>
+                {
+                    int retrySeconds = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
+                        ? Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds))
+                        : 15;
+                    context.HttpContext.Response.Headers.RetryAfter = retrySeconds.ToString(CultureInfo.InvariantCulture);
+                    await context.HttpContext.Response.WriteAsJsonAsync(
+                        new { error = "Bạn gửi yêu cầu quá nhanh. Vui lòng chờ một lát rồi thử lại." },
+                        token);
+                };
+
+                options.AddPolicy("chat", http =>
+                {
+                    string ip = ClientIp(http);
+                    string siteKey = http.Request.Query["siteKey"].ToString().Trim().ToLowerInvariant();
+                    string partition = string.IsNullOrEmpty(siteKey) ? ip : $"{ip}:{siteKey}";
+                    return RateLimitPartition.GetSlidingWindowLimiter(partition, _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = security.ChatPerMinutePerIp,
+                        Window = TimeSpan.FromMinutes(1),
+                        SegmentsPerWindow = 4,
+                        QueueLimit = 0
+                    });
+                });
+
+                options.AddPolicy("expensive", http =>
+                    RateLimitPartition.GetFixedWindowLimiter(ClientIp(http), _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = security.ExpensivePerMinutePerIp,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0
+                    }));
+
+                options.AddPolicy("admin_login", http =>
+                    RateLimitPartition.GetFixedWindowLimiter(ClientIp(http), _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = security.AdminLoginPerWindow,
+                        Window = TimeSpan.FromMinutes(5),
+                        QueueLimit = 0
+                    }));
+            });
+        }
+        if (PostgresDatabase.ConfiguredConnectionString() is { } postgresConnection)
+        {
+            builder.Services.AddSingleton(sp => new PostgresDatabase(
+                postgresConnection,
+                sp.GetRequiredService<ILoggerFactory>().CreateLogger<PostgresDatabase>()));
+            builder.Services.AddSingleton<PostgresConversationStore>();
+            builder.Services.AddSingleton<PostgresShopStore>();
+            builder.Services.AddSingleton<PostgresAdminStore>();
+            builder.Services.AddSingleton<IQuoteInbox>(sp => new PostgresQuoteInbox(sp.GetRequiredService<PostgresDatabase>()));
+        }
+        else
+        {
+            builder.Services.AddSingleton<IQuoteInbox, QuoteInbox>();
+        }
+        builder.Services.AddSingleton<CatalogStore>();
         if (AppSettings.Get("Catalog:ApiKey", "ARK_API_KEY") is { } key && !string.IsNullOrWhiteSpace(key))
         {
             builder.Services.TryAddSingleton<HttpClient>();
-            builder.Services.AddSingleton(sp => CatalogSearch.Create(sp.GetRequiredService<HttpClient>(), key));
+            builder.Services.AddSingleton(sp => CatalogSearch.Create(
+                sp.GetRequiredService<HttpClient>(),
+                key,
+                sp.GetService<PostgresDatabase>()));
         }
         if (!string.Equals(AppSettings.Get("WebSearch:Enabled", "AICHAT_WEB_SEARCH_ENABLED"), "false", StringComparison.OrdinalIgnoreCase))
         {
@@ -45,35 +116,440 @@ internal static class WebChat
         builder.Services.AddTransient<ChatReplyService>();
 
         await using var app = builder.Build();
+        if (security.TrustProxyHeaders)
+        {
+            app.UseForwardedHeaders(new ForwardedHeadersOptions
+            {
+                ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+            });
+        }
+        if (app.Services.GetService<PostgresDatabase>() is { } postgres)
+        {
+            await postgres.TryInitializeAsync(app.Lifetime.ApplicationStopping);
+        }
+
+        app.Use(async (http, next) =>
+        {
+            if (http.Request.Path.StartsWithSegments("/api") && http.Request.Headers.TryGetValue("Origin", out var originHeader))
+            {
+                string origin = originHeader.ToString();
+                bool isPublicWidget = IsPublicWidgetPath(http.Request.Path, http.Request.Method);
+                bool allowed = isPublicWidget
+                    ? await IsWidgetOriginAllowedAsync(http, siteKeyOverride: null, http.RequestAborted)
+                    : OriginValidator.IsServerOrigin(origin, security.ServerOrigins);
+
+                if (allowed)
+                {
+                    http.Response.Headers.AccessControlAllowOrigin = origin;
+                    http.Response.Headers.AccessControlAllowCredentials = "true";
+                    http.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization, X-Embed-Origin";
+                    http.Response.Headers.AccessControlAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+                    http.Response.Headers.Append("Vary", "Origin");
+                }
+
+                if (HttpMethods.IsOptions(http.Request.Method))
+                {
+                    http.Response.StatusCode = allowed ? StatusCodes.Status204NoContent : StatusCodes.Status403Forbidden;
+                    return;
+                }
+            }
+            await next();
+        });
+
+        if (security.RateLimitEnabled)
+        {
+            app.UseRateLimiter();
+        }
+
+        if (string.Equals(AppSettings.Get("Server:ServeStatic", "AICHAT_SERVE_STATIC"), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            string? staticRoot = ResolveStaticWebRoot();
+            if (staticRoot is not null)
+            {
+                var fileProvider = new PhysicalFileProvider(staticRoot);
+                app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
+                app.UseStaticFiles(new StaticFileOptions
+                {
+                    FileProvider = fileProvider,
+                    OnPrepareResponse = async ctx =>
+                    {
+                        if (string.Equals(ctx.Context.Request.Path.Value, "/widget.html", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string? siteKey = CatalogData.Clean(ctx.Context.Request.Query["siteKey"].ToString());
+                            string[]? shopOrigins = null;
+                            if (siteKey is not null && ctx.Context.RequestServices.GetService<PostgresShopStore>() is { } shopStore)
+                            {
+                                var shop = await shopStore.GetBySiteKeyAsync(siteKey, ctx.Context.RequestAborted);
+                                shopOrigins = shop?.AllowedOrigins;
+                            }
+                            ctx.Context.Response.Headers["Content-Security-Policy"] =
+                                OriginValidator.BuildFrameAncestors(security.ServerOrigins, shopOrigins);
+                        }
+                    }
+                });
+            }
+        }
+
         ShowroomEndpoints.Map(app);
         app.Logger.LogInformation("WebChat model: {Model}", ChatClientFactory.Model);
 
-        app.MapGet("/api/chat/capabilities", CapabilitiesAsync);
-        app.MapPost("/api/chat/prompt-preview", PromptPreviewAsync)
-            .AddEndpointFilter(RequireAllowedOriginAsync);
-        app.MapPost("/api/chat/playground/catalog", CatalogPlaygroundAsync)
-            .AddEndpointFilter(RequireAllowedOriginAsync);
-        app.MapPost("/api/chat/playground/web-search", WebSearchPlaygroundAsync)
-            .AddEndpointFilter(RequireAllowedOriginAsync);
-        app.MapPost("/api/chat/stt", TranscribeAsync)
-            .WithMetadata(new RequestSizeLimitAttribute(26 * 1024 * 1024))
-            .AddEndpointFilter(RequireAllowedOriginAsync);
-        app.MapPost("/api/chat", ReplyAsync)
-            .AddEndpointFilter(RequireAllowedOriginAsync);
+        app.MapGet("/api/admin/session", AdminSessionAsync);
+        var bootstrapEndpoint = app.MapPost("/api/admin/bootstrap", AdminBootstrapAsync)
+            .AddEndpointFilter(RequireServerOriginAsync);
+        var loginEndpoint = app.MapPost("/api/admin/login", AdminLoginAsync)
+            .AddEndpointFilter(RequireServerOriginAsync);
+        if (security.RateLimitEnabled)
+        {
+            bootstrapEndpoint.RequireRateLimiting("admin_login");
+            loginEndpoint.RequireRateLimiting("admin_login");
+        }
+        app.MapPost("/api/admin/logout", AdminLogoutAsync)
+            .AddEndpointFilter(RequireServerOriginAsync);
+        app.MapGet("/api/admin/users", ListAdminUsersAsync)
+            .AddEndpointFilter(RequireSuperAdminAsync);
+        app.MapPost("/api/admin/users", CreateAdminUserAsync)
+            .AddEndpointFilter(RequireSuperAdminAsync);
+        app.MapPut("/api/admin/users/{id:guid}", UpdateAdminUserAsync)
+            .AddEndpointFilter(RequireSuperAdminAsync);
+        app.MapDelete("/api/admin/users/{id:guid}", DeleteAdminUserAsync)
+            .AddEndpointFilter(RequireSuperAdminAsync);
 
-        await app.RunAsync("http://localhost:5074");
+        app.MapGet("/api/chat/capabilities", CapabilitiesAsync);
+        app.MapGet("/api/chats", ListChatsAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/chats/import", ImportChatsAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(16 * 1024 * 1024))
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPut("/api/chats/{id:guid}", UpsertChatAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(8 * 1024 * 1024))
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPatch("/api/chats/{id:guid}", PatchChatAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapDelete("/api/chats/{id:guid}", DeleteChatAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapGet("/api/shops", ListShopsAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/shops", UpsertShopAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/shops/seed-demos", SeedDemoShopsAsync)
+            .AddEndpointFilter(RequireSuperAdminAsync);
+        app.MapGet("/api/shops/{siteKey}/widget", GetShopWidgetConfigAsync)
+            .AddEndpointFilter(RequireWidgetOriginAsync);
+        app.MapPut("/api/shops/{siteKey}/widget", SaveShopWidgetConfigAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapGet("/api/shops/{siteKey}/catalog", ListShopCatalogAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapDelete("/api/shops/{siteKey}", DeleteShopAsync)
+            .AddEndpointFilter(RequireSuperAdminAsync);
+        app.MapPost("/api/shops/{siteKey}/catalog/import", ImportShopCatalogAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(10 * 1024 * 1024))
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/chat/prompt-preview", PromptPreviewAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/chat/playground/catalog", CatalogPlaygroundAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/chat/playground/web-search", WebSearchPlaygroundAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
+        var sttEndpoint = app.MapPost("/api/chat/stt", TranscribeAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(26 * 1024 * 1024))
+            .AddEndpointFilter(RequireWidgetOriginAsync);
+        var chatEndpoint = app.MapPost("/api/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
+                ReplyAsync(request, http, replies, robotProfile: false))
+            .AddEndpointFilter(RequireWidgetOriginAsync);
+        var robotEndpoint = app.MapPost("/api/robot/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
+                ReplyAsync(request, http, replies, robotProfile: true))
+            .AddEndpointFilter(RequireWidgetOriginAsync);
+        if (security.RateLimitEnabled)
+        {
+            sttEndpoint.RequireRateLimiting("expensive");
+            chatEndpoint.RequireRateLimiting("chat");
+            robotEndpoint.RequireRateLimiting("chat");
+        }
+
+        string? listenUrl = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_URLS"))
+            ? "http://localhost:5074"
+            : null;
+        await app.RunAsync(listenUrl);
     }
 
-    private static async ValueTask<object?> RequireAllowedOriginAsync(
+    private static string ClientIp(HttpContext http) =>
+        http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+    private static bool IsPublicWidgetPath(PathString path, string method) =>
+        path.StartsWithSegments("/api/chat") && !path.StartsWithSegments("/api/chat/playground") && !path.StartsWithSegments("/api/chat/prompt-preview")
+        || path.StartsWithSegments("/api/robot/chat")
+        || path.StartsWithSegments("/api/showroom/quotes") && HttpMethods.IsPost(method)
+        || HttpMethods.IsGet(method) && path.Value?.StartsWith("/api/shops/", StringComparison.OrdinalIgnoreCase) == true
+            && path.Value.EndsWith("/widget", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ResolveStaticWebRoot()
+    {
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+            Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "AIChat.Web", "dist")),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AIChat.Web", "dist"))
+        ];
+        return candidates.FirstOrDefault(dir => Directory.Exists(dir) && File.Exists(Path.Combine(dir, "index.html")));
+    }
+
+    private static async ValueTask<object?> RequireServerOriginAsync(
         EndpointFilterInvocationContext invocation, EndpointFilterDelegate next)
     {
-        if (!HasAllowedOrigin(invocation.HttpContext))
-            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var http = invocation.HttpContext;
+        var security = http.RequestServices.GetRequiredService<SecurityOptions>();
+        if (!OriginValidator.IsServerOrigin(http.Request.Headers.Origin.ToString(), security.ServerOrigins))
+            return Results.Json(new { error = "Origin không được phép truy cập." }, statusCode: StatusCodes.Status403Forbidden);
         return await next(invocation);
     }
 
-    internal static bool HasAllowedOrigin(HttpContext http) => !http.Request.Headers.ContainsKey("Origin")
-        || string.Equals(http.Request.Headers.Origin.ToString(), "http://localhost:5074", StringComparison.OrdinalIgnoreCase);
+    private static async ValueTask<object?> RequireAdminAuthAsync(
+        EndpointFilterInvocationContext invocation, EndpointFilterDelegate next)
+    {
+        var http = invocation.HttpContext;
+        var security = http.RequestServices.GetRequiredService<SecurityOptions>();
+        if (!OriginValidator.IsServerOrigin(http.Request.Headers.Origin.ToString(), security.ServerOrigins))
+            return Results.Json(new { error = "Origin không được phép truy cập." }, statusCode: StatusCodes.Status403Forbidden);
+
+        var auth = http.RequestServices.GetRequiredService<AdminAuthService>();
+        var session = await auth.ResolveSessionAsync(http, http.RequestAborted);
+        if (!session.Authenticated)
+            return Results.Json(new { error = "Cần đăng nhập Admin để thực hiện thao tác này." }, statusCode: StatusCodes.Status401Unauthorized);
+
+        http.Items["AdminSession"] = session;
+        return await next(invocation);
+    }
+
+    private static async ValueTask<object?> RequireSuperAdminAsync(
+        EndpointFilterInvocationContext invocation, EndpointFilterDelegate next)
+    {
+        var http = invocation.HttpContext;
+        var security = http.RequestServices.GetRequiredService<SecurityOptions>();
+        if (!OriginValidator.IsServerOrigin(http.Request.Headers.Origin.ToString(), security.ServerOrigins))
+            return Results.Json(new { error = "Origin không được phép truy cập." }, statusCode: StatusCodes.Status403Forbidden);
+
+        var auth = http.RequestServices.GetRequiredService<AdminAuthService>();
+        var session = await auth.ResolveSessionAsync(http, http.RequestAborted);
+        if (!session.Authenticated)
+            return Results.Json(new { error = "Cần đăng nhập Admin để thực hiện thao tác này." }, statusCode: StatusCodes.Status401Unauthorized);
+        if (!AdminAuthService.IsSuperAdmin(session))
+            return Results.Json(new { error = "Chỉ Super Admin mới có quyền thực hiện thao tác này." }, statusCode: StatusCodes.Status403Forbidden);
+
+        http.Items["AdminSession"] = session;
+        return await next(invocation);
+    }
+
+    private static AdminSessionState GetSession(HttpContext http) =>
+        http.Items["AdminSession"] as AdminSessionState ?? new(false, true, false, false, null);
+
+    private static async ValueTask<object?> RequireWidgetOriginAsync(
+        EndpointFilterInvocationContext invocation, EndpointFilterDelegate next)
+    {
+        var http = invocation.HttpContext;
+        if (!await IsWidgetOriginAllowedAsync(http, siteKeyOverride: null, http.RequestAborted))
+            return Results.Json(new { error = "Tên miền hiện tại chưa được cấp phép nhúng widget cho shop này." }, statusCode: StatusCodes.Status403Forbidden);
+        return await next(invocation);
+    }
+
+    internal static async Task<bool> IsWidgetOriginAllowedAsync(HttpContext http, string? siteKeyOverride, CancellationToken token)
+    {
+        var security = http.RequestServices.GetRequiredService<SecurityOptions>();
+        string requestOrigin = http.Request.Headers.Origin.ToString();
+        string embedOrigin = http.Request.Headers["X-Embed-Origin"].ToString();
+        string effectiveOrigin = !string.IsNullOrWhiteSpace(embedOrigin) ? embedOrigin : requestOrigin;
+
+        if (string.IsNullOrWhiteSpace(effectiveOrigin))
+            return true;
+
+        string? siteKey = siteKeyOverride
+            ?? CatalogData.Clean(http.Request.Query["siteKey"].ToString())
+            ?? CatalogData.Clean(http.Request.RouteValues.TryGetValue("siteKey", out var rv) ? rv?.ToString() : null);
+
+        string[]? shopOrigins = null;
+        if (siteKey is not null
+            && PostgresShopStore.TryNormalizeSiteKey(siteKey, out string normalized)
+            && http.RequestServices.GetService<PostgresShopStore>() is { } shopStore)
+        {
+            var shop = await shopStore.GetBySiteKeyAsync(normalized, token);
+            shopOrigins = shop?.AllowedOrigins;
+        }
+
+        // If the request came directly with a non-empty Origin and no X-Embed-Origin, also allow when shopOrigins is empty
+        // and Origin matches serverOrigins; otherwise require OriginValidator approval.
+        return OriginValidator.IsOriginAllowed(effectiveOrigin, security.ServerOrigins, shopOrigins);
+    }
+
+    internal static bool HasAllowedOrigin(HttpContext http)
+    {
+        var security = http.RequestServices.GetService<SecurityOptions>() ?? SecurityOptions.FromSettings();
+        return OriginValidator.IsServerOrigin(http.Request.Headers.Origin.ToString(), security.ServerOrigins);
+    }
+
+    private static async Task<IResult> AdminSessionAsync(HttpContext http, AdminAuthService auth, CancellationToken token)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        var session = await auth.ResolveSessionAsync(http, token);
+        return Results.Ok(new
+        {
+            enabled = session.Enabled,
+            authenticated = session.Authenticated,
+            hasUsers = session.HasUsers,
+            hasAdminKey = session.HasAdminKey,
+            user = session.User
+        });
+    }
+
+    private static async Task<IResult> AdminBootstrapAsync(AdminBootstrapRequest request, HttpContext http,
+        AdminAuthService auth, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresAdminStore>() is not { } adminStore)
+            return PostgresUnavailable();
+
+        try
+        {
+            if (await adminStore.HasAnyUsersAsync(token))
+                return Results.Conflict(new { error = "Hệ thống đã có tài khoản Admin. Hãy đăng nhập bằng tài khoản hiện có." });
+
+            var created = await adminStore.CreateUserAsync(
+                new CreateAdminUserRequest(
+                    request.Username ?? "",
+                    request.Password ?? "",
+                    request.DisplayName,
+                    PostgresAdminStore.SuperAdminRole),
+                token);
+            auth.SignInUser(http, created);
+            return Results.Ok(new
+            {
+                ok = true,
+                user = new AdminPrincipal(created.Id, created.Username, created.DisplayName, created.Role, created.SiteKeys)
+            });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to bootstrap admin ({Type}): {Message}", ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> AdminLoginAsync(AdminLoginRequest request, HttpContext http,
+        AdminAuthService auth, CancellationToken token)
+    {
+        if (!string.IsNullOrWhiteSpace(request.Username) || !string.IsNullOrWhiteSpace(request.Password))
+        {
+            if (http.RequestServices.GetService<PostgresAdminStore>() is not { } adminStore)
+                return Results.Json(new { error = "PostgreSQL chưa sẵn sàng để xác thực tài khoản." }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            var dbUser = await adminStore.AuthenticateAsync(request.Username, request.Password, token);
+            if (dbUser is null)
+                return Results.Json(new { error = "Tên đăng nhập hoặc mật khẩu không đúng (hoặc tài khoản đã bị khóa)." }, statusCode: StatusCodes.Status401Unauthorized);
+
+            auth.SignInUser(http, dbUser);
+            return Results.Ok(new
+            {
+                ok = true,
+                enabled = true,
+                user = new AdminPrincipal(dbUser.Id, dbUser.Username, dbUser.DisplayName, dbUser.Role, dbUser.SiteKeys)
+            });
+        }
+
+        if (auth.HasAdminKey && auth.VerifyKey(request.Key))
+        {
+            auth.SignInKey(http);
+            return Results.Ok(new
+            {
+                ok = true,
+                enabled = true,
+                user = new AdminPrincipal(null, "admin-key", "Admin Key", PostgresAdminStore.SuperAdminRole, [])
+            });
+        }
+
+        return Results.Json(new { error = "Thông tin đăng nhập không hợp lệ." }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    private static IResult AdminLogoutAsync(HttpContext http, AdminAuthService auth)
+    {
+        auth.SignOut(http);
+        return Results.Ok(new { ok = true });
+    }
+
+    private static async Task<IResult> ListAdminUsersAsync(HttpContext http, CancellationToken token)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (http.RequestServices.GetService<PostgresAdminStore>() is not { } store)
+            return PostgresUnavailable();
+        return Results.Ok(new { users = await store.ListAsync(token) });
+    }
+
+    private static async Task<IResult> CreateAdminUserAsync(CreateAdminUserRequest request, HttpContext http, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresAdminStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var user = await store.CreateUserAsync(request, token);
+            return Results.Ok(new { user });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> UpdateAdminUserAsync(Guid id, UpdateAdminUserRequest request, HttpContext http, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresAdminStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var user = await store.UpdateUserAsync(id, request, token);
+            return user is null
+                ? Results.NotFound(new { error = "Không tìm thấy tài khoản Admin." })
+                : Results.Ok(new { user });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> DeleteAdminUserAsync(Guid id, HttpContext http, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresAdminStore>() is not { } store)
+            return PostgresUnavailable();
+
+        var session = GetSession(http);
+        if (session.User?.Id == id)
+            return Results.BadRequest(new { error = "Không thể tự xóa tài khoản đang đăng nhập." });
+
+        try
+        {
+            bool deleted = await store.DeleteUserAsync(id, token);
+            return deleted ? Results.Ok(new { ok = true }) : Results.NotFound(new { error = "Không tìm thấy tài khoản Admin." });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
 
     private static async Task<IResult> CapabilitiesAsync(HttpContext http, ChatReplyService replies, CancellationToken token)
     {
@@ -86,6 +562,8 @@ internal static class WebChat
             && records.Any(item => !string.IsNullOrWhiteSpace(item.ImageUrl));
         var webSearchClient = http.RequestServices.GetService<IWebSearchClient>();
         var sttClient = http.RequestServices.GetService<ISpeechToTextClient>();
+        var postgres = http.RequestServices.GetService<PostgresDatabase>();
+        bool postgresConnected = postgres is not null && (postgres.SchemaReady || await postgres.TryInitializeAsync(token));
         string[] categories = records.Select(item => item.Category)
             .Where(category => !string.IsNullOrWhiteSpace(category))
             .Select(category => category!.Trim())
@@ -93,6 +571,9 @@ internal static class WebChat
             .OrderBy(category => category, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+        var security = http.RequestServices.GetRequiredService<SecurityOptions>();
+        var adminAuth = http.RequestServices.GetRequiredService<AdminAuthService>();
+        var session = await adminAuth.ResolveSessionAsync(http, token);
         return Results.Ok(new
         {
             model = ChatClientFactory.Model,
@@ -103,6 +584,22 @@ internal static class WebChat
             sttAvailable = sttClient is not null,
             sttModel = (sttClient as GatewaySpeechToTextClient)?.Model,
             sttLanguage = (sttClient as GatewaySpeechToTextClient)?.DefaultLanguage,
+            security = new
+            {
+                adminAuthEnabled = session.Enabled,
+                adminUsersCounted = session.HasUsers,
+                adminKeyConfigured = session.HasAdminKey,
+                rateLimitEnabled = security.RateLimitEnabled,
+                chatPerMinutePerIp = security.ChatPerMinutePerIp,
+                chatPerMinutePerShop = security.ChatPerMinutePerShop,
+                expensivePerMinutePerIp = security.ExpensivePerMinutePerIp
+            },
+            postgres = new
+            {
+                configured = postgres is not null,
+                connected = postgresConnected,
+                error = postgres is { SchemaReady: false } ? postgres.LastError : null
+            },
             catalog = new
             {
                 available = snapshot.Records is not null,
@@ -115,26 +612,439 @@ internal static class WebChat
                 categories
             },
             channels = new[] { "web", "robot", "api" },
-            catalogKinds = new[] { CatalogData.Product, CatalogData.Service, CatalogData.Knowledge }
+            catalogKinds = new[] { CatalogData.Product, CatalogData.Service, CatalogData.Knowledge },
+            plugins = new[] { "sales", "robot", "web_search" }
         });
+    }
+
+    private static IResult PostgresUnavailable() => Results.Json(
+        new { error = "PostgreSQL chưa được cấu hình hoặc chưa sẵn sàng." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+
+    private static async Task<IResult> ListChatsAsync(HttpContext http, string? q, CancellationToken token)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var chats = await store.ListAsync(q, token);
+            return Results.Ok(new { chats });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to list chats from PostgreSQL ({Type}): {Message}", ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> ImportChatsAsync(ImportChatsRequest request, HttpContext http, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
+            return PostgresUnavailable();
+        if (request.Chats is null || request.Chats.Length > 200)
+            return Results.BadRequest(new { error = "Danh sách import không hợp lệ (tối đa 200 cuộc trò chuyện)." });
+
+        try
+        {
+            int imported = await store.ImportMissingAsync(request.Chats, token);
+            return Results.Ok(new { imported });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to import chats to PostgreSQL ({Type}): {Message}", ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> UpsertChatAsync(Guid id, ConversationDto chat, HttpContext http, CancellationToken token)
+    {
+        if (id == Guid.Empty) return Results.BadRequest(new { error = "ID cuộc trò chuyện không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var saved = await store.UpsertAsync(chat with { Id = id }, token);
+            return Results.Ok(new { chat = saved });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to upsert chat {ChatId} ({Type}): {Message}", id, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> PatchChatAsync(Guid id, ConversationPatchDto patch, HttpContext http, CancellationToken token)
+    {
+        if (id == Guid.Empty) return Results.BadRequest(new { error = "ID cuộc trò chuyện không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            bool found = await store.PatchAsync(id, patch, token);
+            return found ? Results.Ok(new { ok = true }) : Results.NotFound();
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to patch chat {ChatId} ({Type}): {Message}", id, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> DeleteChatAsync(Guid id, HttpContext http, CancellationToken token)
+    {
+        if (id == Guid.Empty) return Results.BadRequest(new { error = "ID cuộc trò chuyện không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            await store.DeleteAsync(id, token);
+            return Results.Ok(new { ok = true });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to delete chat {ChatId} ({Type}): {Message}", id, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> ListShopsAsync(HttpContext http, CancellationToken token)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var shops = await store.ListAsync(token);
+            var session = GetSession(http);
+            if (!AdminAuthService.IsSuperAdmin(session))
+                shops = shops.Where(s => AdminAuthService.CanAccessShop(session, s.SiteKey)).ToList();
+            return Results.Ok(new { shops });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to list shops ({Type}): {Message}", ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> UpsertShopAsync(UpsertShopRequest request, HttpContext http, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+
+        var session = GetSession(http);
+        if (!AdminAuthService.IsSuperAdmin(session))
+        {
+            if (!PostgresShopStore.TryNormalizeSiteKey(request.SiteKey, out string targetKey)
+                || !AdminAuthService.CanAccessShop(session, targetKey)
+                || await store.GetBySiteKeyAsync(targetKey, token) is null)
+            {
+                return Results.Json(new { error = "Bạn không có quyền tạo mới hoặc sửa shop này." }, statusCode: StatusCodes.Status403Forbidden);
+            }
+        }
+
+        try
+        {
+            var shop = await store.UpsertShopAsync(request, token);
+            return Results.Ok(new { shop });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to upsert shop ({Type}): {Message}", ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> SeedDemoShopsAsync(HttpContext http, CancellationToken token)
+    {
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var shops = await store.SeedDemoShopsAsync(token);
+            return Results.Ok(new { shops });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to seed demo shops ({Type}): {Message}", ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> DeleteShopAsync(string siteKey, HttpContext http, CancellationToken token)
+    {
+        if (!PostgresShopStore.TryNormalizeSiteKey(siteKey, out string normalized))
+            return Results.BadRequest(new { error = "Mã shop (siteKey) không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            bool deleted = await store.DeleteShopAsync(normalized, token);
+            return deleted ? Results.Ok(new { ok = true }) : Results.NotFound(new { error = $"Không tìm thấy shop '{normalized}'." });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to delete shop {SiteKey} ({Type}): {Message}", normalized, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> GetShopWidgetConfigAsync(string siteKey, HttpContext http, CancellationToken token)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (!PostgresShopStore.TryNormalizeSiteKey(siteKey, out string normalized))
+            return Results.BadRequest(new { error = "Mã shop (siteKey) không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+
+        try
+        {
+            var shop = await store.GetBySiteKeyAsync(normalized, token);
+            if (shop is null)
+                return Results.NotFound(new { error = $"Không tìm thấy shop '{normalized}'." });
+            return Results.Ok(new
+            {
+                siteKey = shop.SiteKey,
+                name = shop.Name,
+                industry = shop.Industry,
+                widgetConfig = shop.WidgetConfig,
+                allowedOrigins = shop.AllowedOrigins ?? []
+            });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to load widget config for {SiteKey} ({Type}): {Message}", normalized, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> SaveShopWidgetConfigAsync(string siteKey, HttpContext http, CancellationToken token)
+    {
+        if (!PostgresShopStore.TryNormalizeSiteKey(siteKey, out string normalized))
+            return Results.BadRequest(new { error = "Mã shop (siteKey) không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+        if (!AdminAuthService.CanAccessShop(GetSession(http), normalized))
+            return Results.Json(new { error = "Bạn không có quyền chỉnh sửa widget của shop này." }, statusCode: StatusCodes.Status403Forbidden);
+
+        JsonElement payload;
+        try
+        {
+            payload = await http.Request.ReadFromJsonAsync<JsonElement>(JsonSerializerOptions.Web, token);
+        }
+        catch (JsonException)
+        {
+            return Results.BadRequest(new { error = "Payload cấu hình widget không hợp lệ." });
+        }
+
+        try
+        {
+            var shop = await store.UpdateWidgetConfigAsync(normalized, payload, token);
+            return shop is null
+                ? Results.NotFound(new { error = $"Không tìm thấy shop '{normalized}'." })
+                : Results.Ok(new { shop });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to save widget config for {SiteKey} ({Type}): {Message}", normalized, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> ListShopCatalogAsync(string siteKey, HttpContext http, CancellationToken token)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (!PostgresShopStore.TryNormalizeSiteKey(siteKey, out string normalized))
+            return Results.BadRequest(new { error = "Mã shop (siteKey) không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+        if (!AdminAuthService.CanAccessShop(GetSession(http), normalized))
+            return Results.Json(new { error = "Bạn không có quyền xem catalog của shop này." }, statusCode: StatusCodes.Status403Forbidden);
+
+        string? kindFilter = CatalogData.Clean(http.Request.Query["kind"].ToString())?.ToLowerInvariant();
+        if (kindFilter is not null && kindFilter is not (CatalogData.Product or CatalogData.Service or CatalogData.Knowledge))
+            return Results.BadRequest(new { error = "Loại bản ghi chỉ nhận product, service hoặc knowledge." });
+        string searchQuery = http.Request.Query["q"].ToString().Trim();
+        string foldedQuery = string.IsNullOrWhiteSpace(searchQuery) ? "" : CatalogText.Fold(searchQuery);
+
+        try
+        {
+            var items = await store.LoadCatalogAsync(normalized, token);
+            IEnumerable<CatalogItem> filtered = items;
+            if (kindFilter is not null)
+                filtered = filtered.Where(item => string.Equals(item.RecordKind, kindFilter, StringComparison.OrdinalIgnoreCase));
+            if (foldedQuery.Length > 0)
+            {
+                string[] terms = foldedQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                filtered = filtered.Where(item =>
+                {
+                    string haystack = CatalogText.Fold(CatalogText.For(item));
+                    return terms.All(term => haystack.Contains(term, StringComparison.Ordinal));
+                });
+            }
+
+            var matched = filtered.ToArray();
+            return Results.Ok(new
+            {
+                siteKey = normalized,
+                total = matched.Length,
+                items = matched.Take(200).Select(item => new
+                {
+                    id = item.RecordId,
+                    kind = item.RecordKind,
+                    sku = item.Sku,
+                    title = item.Title,
+                    text = item.Text,
+                    category = item.Category,
+                    price = item.Price,
+                    availability = item.Availability,
+                    dimensions = item.Dimensions,
+                    imageUrl = item.ImageUrl,
+                    productUrl = item.ProductUrl,
+                    attributes = item.Attributes
+                })
+            });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to list catalog for {SiteKey} ({Type}): {Message}", normalized, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
+    }
+
+    private static async Task<IResult> ImportShopCatalogAsync(string siteKey, HttpContext http, CancellationToken token)
+    {
+        if (!PostgresShopStore.TryNormalizeSiteKey(siteKey, out string normalized))
+            return Results.BadRequest(new { error = "Mã shop (siteKey) không hợp lệ." });
+        if (http.RequestServices.GetService<PostgresShopStore>() is not { } store)
+            return PostgresUnavailable();
+        if (!AdminAuthService.CanAccessShop(GetSession(http), normalized))
+            return Results.Json(new { error = "Bạn không có quyền import catalog cho shop này." }, statusCode: StatusCodes.Status403Forbidden);
+
+        bool replaceAll = false;
+        bool isCsv = false;
+        string content;
+
+        if (http.Request.HasFormContentType)
+        {
+            IFormCollection form;
+            try
+            {
+                form = await http.Request.ReadFormAsync(token);
+            }
+            catch (InvalidDataException)
+            {
+                return Results.BadRequest(new { error = "Tệp dataset tải lên không hợp lệ." });
+            }
+
+            var file = form.Files["file"] ?? form.Files.FirstOrDefault();
+            if (file is null || file.Length is 0 or > 8 * 1024 * 1024)
+                return Results.BadRequest(new { error = "Chọn tệp .csv hoặc .json hợp lệ (tối đa 8 MB)." });
+
+            if (bool.TryParse(form["replaceAll"].ToString(), out bool parsedReplace))
+                replaceAll = parsedReplace;
+
+            string ext = Path.GetExtension(file.FileName ?? "").ToLowerInvariant();
+            string formatHint = form["format"].ToString().Trim().ToLowerInvariant();
+            isCsv = formatHint == "csv"
+                || ext == ".csv"
+                || (ext != ".json" && (file.ContentType?.Contains("csv", StringComparison.OrdinalIgnoreCase) ?? false));
+
+            await using var stream = file.OpenReadStream();
+            using var reader = new StreamReader(stream);
+            content = await reader.ReadToEndAsync(token);
+        }
+        else
+        {
+            ShopCatalogImportBody? body;
+            try
+            {
+                body = await http.Request.ReadFromJsonAsync<ShopCatalogImportBody>(JsonSerializerOptions.Web, token);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { error = "Payload JSON import không hợp lệ." });
+            }
+
+            if (body is null || string.IsNullOrWhiteSpace(body.Content))
+                return Results.BadRequest(new { error = "Nội dung dataset (content) không được để trống." });
+
+            content = body.Content;
+            replaceAll = body.ReplaceAll == true;
+            isCsv = string.Equals(body.Format?.Trim(), "csv", StringComparison.OrdinalIgnoreCase);
+        }
+
+        CatalogData parsed;
+        try
+        {
+            parsed = isCsv ? CatalogData.ParseCsv(content) : CatalogData.ParseJson(content);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or JsonException)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+
+        try
+        {
+            var result = await store.ImportCatalogAsync(normalized, parsed.Records, replaceAll, token);
+            return Results.Ok(result);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Results.NotFound(new { error = ex.Message });
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AIChat.Postgres")
+                .LogWarning("Failed to import catalog for shop {SiteKey} ({Type}): {Message}", normalized, ex.GetType().Name, ex.Message);
+            return PostgresUnavailable();
+        }
     }
 
     private static async Task<IResult> PromptPreviewAsync(PromptPreviewRequest request, HttpContext http,
         ChatReplyService replies, CancellationToken token)
     {
         if (!TryParseOverrides(http.Request.Query, request.Channel, request.Domain, request.UseCatalog,
-                bodyVisionEnabled: null, request.CatalogKinds, request.UseWebSearch, out var options, out string? queryError))
+                bodyVisionEnabled: null, request.CatalogKinds, request.UseWebSearch, request.UseRobot, request.SiteKey, out var options, out string? queryError))
         {
             return Results.BadRequest(new { error = queryError });
         }
 
-        if (ValidateCustomization(request.Context, options.Channel, options.Domain, request.AddOns, options.CatalogKinds) is { } validationError)
+        if (ValidateCustomization(request.Context, options.Channel, options.Domain, request.AddOns, options.CatalogKinds, options.SiteKey) is { } validationError)
         {
             return Results.BadRequest(new { error = validationError });
         }
 
         string prompt = await replies.PreviewPromptAsync(request.Context, options.Channel, options.Domain,
-            request.AddOns, options.UseCatalog, options.CatalogKinds, options.UseWebSearch, token);
+            request.AddOns, options.UseCatalog, options.CatalogKinds, options.UseWebSearch, options.UseRobot, options.SiteKey, token);
         return Results.Ok(new
         {
             prompt,
@@ -142,6 +1052,8 @@ internal static class WebChat
             domain = CatalogData.Clean(options.Domain),
             useCatalog = options.UseCatalog != false,
             useWebSearch = options.UseWebSearch == true,
+            useRobot = options.UseRobot == true,
+            siteKey = options.SiteKey,
             catalogKinds = ChatReplyService.NormalizeCatalogKinds(options.CatalogKinds)
         });
     }
@@ -176,13 +1088,18 @@ internal static class WebChat
         if (!ChatReplyService.TryValidateCatalogKinds(rawKinds, out var kinds))
             return Results.BadRequest(new { error = "Loại bản ghi catalog chỉ nhận product, service hoặc knowledge." });
 
-        var snapshot = await replies.LoadCatalogAsync(useCatalog: true, kinds, token);
+        string? siteKey = CatalogData.Clean(query.TryGetValue("siteKey", out var skVal) ? skVal.ToString() : request.SiteKey);
+        if (siteKey is not null && !PostgresShopStore.TryNormalizeSiteKey(siteKey, out siteKey))
+            return Results.BadRequest(new { error = "Mã shop (siteKey) chỉ gồm 2-63 ký tự thường a-z, 0-9, '-' hoặc '_'." });
+
+        var snapshot = await replies.LoadCatalogAsync(useCatalog: true, kinds, siteKey, token);
         if (snapshot.Records is null)
         {
             return Results.Ok(new
             {
                 available = false,
                 demo = false,
+                shop = snapshot.Shop,
                 status = "unavailable",
                 total = 0,
                 products = Array.Empty<CatalogProduct>(),
@@ -191,7 +1108,8 @@ internal static class WebChat
         }
 
         var search = http.RequestServices.GetService<CatalogSearch>();
-        var plugin = new CatalogPlugin(snapshot.Records, search, null, loggers.CreateLogger("AIChat.Playground"), snapshot.Versioned);
+        string? shopSourceKey = snapshot.Shop is { } activeShop ? PostgresShopStore.SourceKeyFor(activeShop.SiteKey) : null;
+        var plugin = new CatalogPlugin(snapshot.Records, search, null, loggers.CreateLogger("AIChat.Playground"), snapshot.Versioned, sourceKey: shopSourceKey);
         bool hasSearchCriteria = !string.IsNullOrWhiteSpace(searchQuery)
             || !string.IsNullOrWhiteSpace(category)
             || maxPrice is not null
@@ -206,6 +1124,7 @@ internal static class WebChat
         {
             available = true,
             demo = snapshot.HasDemoProducts,
+            shop = snapshot.Shop,
             result,
             products = plugin.Products,
             sources = plugin.Sources
@@ -310,10 +1229,10 @@ internal static class WebChat
         }
     }
 
-    private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies)
+    private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies, bool robotProfile)
     {
         if (!TryParseOverrides(http.Request.Query, request.Channel, request.Domain, request.UseCatalog,
-                request.VisionEnabled, request.CatalogKinds, request.UseWebSearch, out var options, out string? queryError))
+                request.VisionEnabled, request.CatalogKinds, request.UseWebSearch, request.UseRobot, request.SiteKey, out var options, out string? queryError))
         {
             http.Response.StatusCode = StatusCodes.Status400BadRequest;
             await http.Response.WriteAsync(queryError!);
@@ -322,19 +1241,31 @@ internal static class WebChat
 
         var effectiveRequest = request with
         {
-            Channel = options.Channel,
+            Channel = robotProfile ? (options.Channel ?? "robot") : options.Channel,
             Domain = options.Domain,
-            UseCatalog = options.UseCatalog,
+            UseCatalog = robotProfile ? (options.UseCatalog ?? false) : options.UseCatalog,
             VisionEnabled = options.VisionEnabled,
             CatalogKinds = options.CatalogKinds,
-            UseWebSearch = options.UseWebSearch
+            UseWebSearch = options.UseWebSearch,
+            UseRobot = robotProfile ? (options.UseRobot ?? true) : options.UseRobot,
+            SiteKey = options.SiteKey
         };
 
         if (ValidateCustomization(effectiveRequest.Context, effectiveRequest.Channel, effectiveRequest.Domain,
-                effectiveRequest.AddOns, effectiveRequest.CatalogKinds) is { } customizationError)
+                effectiveRequest.AddOns, effectiveRequest.CatalogKinds, effectiveRequest.SiteKey) is { } customizationError)
         {
             http.Response.StatusCode = StatusCodes.Status400BadRequest;
             await http.Response.WriteAsync(customizationError);
+            return;
+        }
+
+        if (effectiveRequest.SiteKey is not null
+            && !await IsWidgetOriginAllowedAsync(http, effectiveRequest.SiteKey, http.RequestAborted))
+        {
+            http.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await http.Response.WriteAsJsonAsync(
+                new { error = "Tên miền hiện tại chưa được cấp phép nhúng widget cho shop này." },
+                http.RequestAborted);
             return;
         }
 
@@ -367,6 +1298,7 @@ internal static class WebChat
             {
                 done = true, summary = reply.Summary, summarizedMessages = reply.Covered,
                 images = reply.Images, products = reply.Products, sources = reply.Sources,
+                actions = reply.Actions ?? [],
                 elapsedMs = reply.ElapsedMs
             }, writeLock);
         }
@@ -376,7 +1308,7 @@ internal static class WebChat
 
     private static bool TryParseOverrides(IQueryCollection query, string? bodyChannel, string? bodyDomain,
         bool? bodyUseCatalog, bool? bodyVisionEnabled, string[]? bodyCatalogKinds, bool? bodyUseWebSearch,
-        out ParsedOptions options, out string? error)
+        bool? bodyUseRobot, string? bodySiteKey, out ParsedOptions options, out string? error)
     {
         string? channel = query.TryGetValue("channel", out var chVal) && !string.IsNullOrWhiteSpace(chVal.ToString())
             ? chVal.ToString().Trim() : bodyChannel;
@@ -421,6 +1353,19 @@ internal static class WebChat
             useWebSearch = parsed;
         }
 
+        bool? useRobot = bodyUseRobot;
+        if ((query.TryGetValue("useRobot", out var rbVal) || query.TryGetValue("robot", out rbVal))
+            && !string.IsNullOrWhiteSpace(rbVal.ToString()))
+        {
+            if (!bool.TryParse(rbVal.ToString(), out bool parsed))
+            {
+                options = default;
+                error = "Tham số useRobot/robot phải là true hoặc false.";
+                return false;
+            }
+            useRobot = parsed;
+        }
+
         if (!TryReadCatalogKindsQuery(query, out var queryKinds, out bool hasKindsQuery))
         {
             options = default;
@@ -428,7 +1373,15 @@ internal static class WebChat
             return false;
         }
 
-        options = new(channel, domain, useCatalog, visionEnabled, hasKindsQuery ? queryKinds : bodyCatalogKinds, useWebSearch);
+        string? siteKey = CatalogData.Clean(query.TryGetValue("siteKey", out var skVal) ? skVal.ToString() : bodySiteKey);
+        if (siteKey is not null && !PostgresShopStore.TryNormalizeSiteKey(siteKey, out siteKey))
+        {
+            options = default;
+            error = "Mã shop (siteKey) chỉ gồm 2-63 ký tự thường a-z, 0-9, '-' hoặc '_'.";
+            return false;
+        }
+
+        options = new(channel, domain, useCatalog, visionEnabled, hasKindsQuery ? queryKinds : bodyCatalogKinds, useWebSearch, useRobot, siteKey);
         error = null;
         return true;
     }
@@ -450,7 +1403,7 @@ internal static class WebChat
     }
 
     private static string? ValidateCustomization(string? context, string? channel, string? domain,
-        IReadOnlyList<PromptSection>? addOns, string[]? catalogKinds)
+        IReadOnlyList<PromptSection>? addOns, string[]? catalogKinds, string? siteKey = null)
     {
         if (context?.Length > 8_000)
             return "Ngữ cảnh hướng dẫn không được vượt quá 8.000 ký tự.";
@@ -458,6 +1411,8 @@ internal static class WebChat
             return "Tên kênh phản hồi không hợp lệ.";
         if (domain?.Length > 80)
             return "Tên lĩnh vực không được vượt quá 80 ký tự.";
+        if (siteKey is not null && !PostgresShopStore.TryNormalizeSiteKey(siteKey, out _))
+            return "Mã shop (siteKey) chỉ gồm 2-63 ký tự thường a-z, 0-9, '-' hoặc '_'.";
         if (!ChatReplyService.TryValidateCatalogKinds(catalogKinds, out _))
             return "Loại bản ghi catalog chỉ nhận product, service hoặc knowledge.";
 
@@ -497,13 +1452,24 @@ internal static class WebChat
         }
     }
 
-    private readonly record struct ParsedOptions(string? Channel, string? Domain, bool? UseCatalog, bool? VisionEnabled, string[]? CatalogKinds, bool? UseWebSearch);
+    private readonly record struct ParsedOptions(string? Channel, string? Domain, bool? UseCatalog, bool? VisionEnabled,
+        string[]? CatalogKinds, bool? UseWebSearch, bool? UseRobot, string? SiteKey);
 }
 
 internal sealed record PromptPreviewRequest(string? Context, string? Channel, string? Domain,
-    IReadOnlyList<PromptSection>? AddOns, bool? UseCatalog, string[]? CatalogKinds, bool? UseWebSearch = null);
+    IReadOnlyList<PromptSection>? AddOns, bool? UseCatalog, string[]? CatalogKinds, bool? UseWebSearch = null,
+    bool? UseRobot = null, string? SiteKey = null);
 
 internal sealed record CatalogPlaygroundRequest(string? Query = null, string[]? CatalogKinds = null,
-    string? Category = null, decimal? MaxPrice = null, string? Currency = null, string? Availability = null, int Offset = 0);
+    string? Category = null, decimal? MaxPrice = null, string? Currency = null, string? Availability = null,
+    int Offset = 0, string? SiteKey = null);
+
+internal sealed record ShopCatalogImportBody(string? Format, string? Content, bool? ReplaceAll = null);
 
 internal sealed record WebSearchPlaygroundRequest(string? Query = null, int MaxResults = 5, string? SearchType = null);
+
+internal sealed record ImportChatsRequest(ConversationDto[]? Chats);
+
+internal sealed record AdminLoginRequest(string? Key = null, string? Username = null, string? Password = null);
+
+internal sealed record AdminBootstrapRequest(string? Username, string? Password, string? DisplayName = null);

@@ -57,8 +57,14 @@ public static partial class AssistantText
     {
         if (string.IsNullOrEmpty(text)) return text;
         var filter = new ToolMarkupFilter();
-        return filter.Process(text) + filter.Flush();
+        string cleaned = filter.Process(text) + filter.Flush();
+        return LeakedInternalTagRegex().Replace(cleaned, "");
     }
+
+    [GeneratedRegex(
+        @"<\/?\s*(?:core_rules|pipeline_guard|conversation_memory_data|session_context)\b[^>]*>",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LeakedInternalTagRegex();
 
     [GeneratedRegex(@"^<\s*(?:(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+|function_calls\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex MarkupStartRegex();

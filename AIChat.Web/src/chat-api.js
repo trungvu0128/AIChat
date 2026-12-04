@@ -3,6 +3,7 @@ const allCatalogKinds = ["product", "service", "knowledge"];
 export const defaultChatSettings = {
   channel: "web",
   domain: "",
+  siteKey: "",
   useCatalog: true,
   catalogKinds: [...allCatalogKinds],
   useWebSearch: false,
@@ -15,6 +16,7 @@ export function normalizeSettings(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const channel = source.channel === "robot" || source.channel === "api" ? source.channel : "web";
   const domain = typeof source.domain === "string" ? source.domain.slice(0, 80) : "";
+  const siteKey = typeof source.siteKey === "string" ? source.siteKey.trim().toLowerCase().slice(0, 64) : "";
   const useCatalog = typeof source.useCatalog === "boolean" ? source.useCatalog : true;
   const useWebSearch = typeof source.useWebSearch === "boolean" ? source.useWebSearch : false;
   const sttLanguage = source.sttLanguage === "auto" || source.sttLanguage === "en" ? source.sttLanguage : "vi";
@@ -32,7 +34,7 @@ export function normalizeSettings(raw) {
       enabled: item?.enabled !== false
     }))
     : [];
-  return { channel, domain, useCatalog, catalogKinds, useWebSearch, sttLanguage, visionEnabled, addOns };
+  return { channel, domain, siteKey, useCatalog, catalogKinds, useWebSearch, sttLanguage, visionEnabled, addOns };
 }
 
 export function activeAddOns(addOns) {
@@ -51,6 +53,7 @@ export function buildChatQuery(settings) {
   const params = new URLSearchParams();
   if (normalized.channel !== "web") params.set("channel", normalized.channel);
   if (normalized.domain.trim()) params.set("domain", normalized.domain.trim());
+  if (normalized.siteKey) params.set("siteKey", normalized.siteKey);
   if (!normalized.useCatalog) params.set("useCatalog", "false");
   if (normalized.useCatalog && normalized.catalogKinds.length < allCatalogKinds.length) {
     params.set("catalogKinds", normalized.catalogKinds.join(","));
@@ -61,10 +64,179 @@ export function buildChatQuery(settings) {
   return query ? `?${query}` : "";
 }
 
+export async function fetchAdminSession(signal) {
+  const response = await fetch("/api/admin/session", { signal });
+  if (!response.ok) throw new Error(`Không kiểm tra được phiên đăng nhập (HTTP ${response.status}).`);
+  return await response.json();
+}
+
+export async function loginAdmin(credentials, signal) {
+  const payload = typeof credentials === "string" ? { key: credentials } : credentials;
+  const response = await fetch("/api/admin/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    if (response.status === 429) throw new Error(data?.error ?? "Thử đăng nhập quá nhiều lần. Vui lòng đợi ít phút.");
+    throw new Error(data?.error ?? "Thông tin đăng nhập không đúng.");
+  }
+  return data;
+}
+
+export async function bootstrapAdmin(payload, signal) {
+  const response = await fetch("/api/admin/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không tạo được Super Admin (HTTP ${response.status}).`);
+  return data;
+}
+
+export async function logoutAdmin(signal) {
+  await fetch("/api/admin/logout", { method: "POST", signal });
+}
+
+export async function fetchAdminUsers(signal) {
+  const response = await fetch("/api/admin/users", { signal });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không tải được danh sách Admin (HTTP ${response.status}).`);
+  return Array.isArray(data?.users) ? data.users : [];
+}
+
+export async function createAdminUser(payload, signal) {
+  const response = await fetch("/api/admin/users", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không tạo được tài khoản (HTTP ${response.status}).`);
+  return data?.user;
+}
+
+export async function updateAdminUser(id, payload, signal) {
+  const response = await fetch(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không cập nhật được tài khoản (HTTP ${response.status}).`);
+  return data?.user;
+}
+
+export async function deleteAdminUser(id, signal) {
+  const response = await fetch(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không xóa được tài khoản (HTTP ${response.status}).`);
+}
+
 export async function fetchCapabilities(signal) {
   const response = await fetch("/api/chat/capabilities", { signal });
   if (!response.ok) throw new Error(`Không tải được cấu hình backend (HTTP ${response.status}).`);
   return await response.json();
+}
+
+function normalizePersistedChat(chat) {
+  return {
+    id: chat.id ?? crypto.randomUUID(),
+    name: typeof chat.name === "string" ? chat.name : "Chat chưa đặt tên",
+    pinned: Boolean(chat.pinned),
+    context: typeof chat.context === "string" ? chat.context : "",
+    settings: normalizeSettings(chat.settings),
+    memory: chat.memory?.summary ? { summary: chat.memory.summary, covered: chat.memory.covered ?? 0 } : null,
+    updatedAt: chat.updatedAt ?? new Date().toISOString(),
+    messages: Array.isArray(chat.messages) ? chat.messages : []
+  };
+}
+
+function serializePersistedChat(chat) {
+  return {
+    id: chat.id,
+    name: chat.name ?? "",
+    pinned: Boolean(chat.pinned),
+    context: chat.context ?? "",
+    settings: normalizeSettings(chat.settings),
+    memory: chat.memory ?? null,
+    updatedAt: chat.updatedAt ?? new Date().toISOString(),
+    messages: (chat.messages ?? []).map(message => ({
+      role: message.role === "user" ? "user" : "assistant",
+      text: message.text ?? "",
+      thumbnail: message.thumbnail ?? null,
+      imageOnly: Boolean(message.imageOnly),
+      products: message.products ?? null,
+      sources: message.sources ?? null,
+      images: message.images ?? null,
+      elapsedMs: Number.isFinite(message.elapsedMs) ? Math.trunc(message.elapsedMs) : null,
+      sentAt: message.sentAt ?? null
+    }))
+  };
+}
+
+export async function fetchPersistedChats(query = "", signal) {
+  const url = query.trim() ? `/api/chats?q=${encodeURIComponent(query.trim())}` : "/api/chats";
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw new Error(`Không tải được lịch sử chat (HTTP ${response.status}).`);
+  const data = await response.json();
+  return Array.isArray(data?.chats) ? data.chats.map(normalizePersistedChat) : [];
+}
+
+export async function importPersistedChats(chats, signal) {
+  const response = await fetch("/api/chats/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chats: chats.map(serializePersistedChat) }),
+    signal
+  });
+  if (!response.ok) throw new Error(`Không đồng bộ được lịch sử chat (HTTP ${response.status}).`);
+  return await response.json();
+}
+
+export async function savePersistedChat(chat, signal) {
+  const response = await fetch(`/api/chats/${encodeURIComponent(chat.id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(serializePersistedChat(chat)),
+    signal
+  });
+  if (!response.ok) throw new Error(`Không lưu được cuộc trò chuyện (HTTP ${response.status}).`);
+  const data = await response.json();
+  return data?.chat ? normalizePersistedChat(data.chat) : chat;
+}
+
+export async function patchPersistedChat(id, patch, signal) {
+  const body = { ...patch };
+  if (body.settings) body.settings = normalizeSettings(body.settings);
+  const response = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Không cập nhật được cuộc trò chuyện (HTTP ${response.status}).`);
+  }
+}
+
+export async function deletePersistedChat(id, signal) {
+  const response = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    signal
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Không xóa được cuộc trò chuyện (HTTP ${response.status}).`);
+  }
 }
 
 export async function previewPrompt({ context, settings }, signal) {
@@ -76,6 +248,7 @@ export async function previewPrompt({ context, settings }, signal) {
       context,
       channel: normalized.channel,
       domain: normalized.domain.trim() || null,
+      siteKey: normalized.siteKey || null,
       addOns: activeAddOns(normalized.addOns),
       useCatalog: normalized.useCatalog,
       catalogKinds: normalized.useCatalog ? normalized.catalogKinds : null,
@@ -86,6 +259,127 @@ export async function previewPrompt({ context, settings }, signal) {
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new Error(data?.error ?? `Không xem trước được prompt (HTTP ${response.status}).`);
   return data;
+}
+
+export async function fetchShops(signal) {
+  const response = await fetch("/api/shops", { signal });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không tải được danh sách shop (HTTP ${response.status}).`);
+  return Array.isArray(data?.shops) ? data.shops : [];
+}
+
+export async function createShop(payload, signal) {
+  const response = await fetch("/api/shops", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không lưu được shop (HTTP ${response.status}).`);
+  return data?.shop;
+}
+
+export async function deleteShop(siteKey, signal) {
+  const response = await fetch(`/api/shops/${encodeURIComponent(siteKey)}`, {
+    method: "DELETE",
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không xóa được shop (HTTP ${response.status}).`);
+}
+
+export async function seedDemoShops(signal) {
+  const response = await fetch("/api/shops/seed-demos", {
+    method: "POST",
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không nạp được shop mẫu (HTTP ${response.status}).`);
+  return Array.isArray(data?.shops) ? data.shops : [];
+}
+
+export async function importShopCatalog(siteKey, file, { replaceAll = false, signal } = {}) {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  form.append("replaceAll", String(Boolean(replaceAll)));
+  const response = await fetch(`/api/shops/${encodeURIComponent(siteKey)}/catalog/import`, {
+    method: "POST",
+    body: form,
+    signal: signal ?? AbortSignal.timeout(60000)
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không import được dataset (HTTP ${response.status}).`);
+  return data;
+}
+
+export async function fetchShopCatalog(siteKey, { kind = "", q = "" } = {}, signal) {
+  const params = new URLSearchParams();
+  if (kind) params.set("kind", kind);
+  if (q.trim()) params.set("q", q.trim());
+  const qs = params.toString();
+  const response = await fetch(`/api/shops/${encodeURIComponent(siteKey)}/catalog${qs ? `?${qs}` : ""}`, { signal });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không tải được danh mục shop (HTTP ${response.status}).`);
+  return data;
+}
+
+export async function fetchShopWidgetConfig(siteKey, signal) {
+  const response = await fetch(`/api/shops/${encodeURIComponent(siteKey)}/widget`, { signal });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không tải được cấu hình widget (HTTP ${response.status}).`);
+  return data;
+}
+
+export async function saveShopWidgetConfig(siteKey, widgetConfig, signal) {
+  const response = await fetch(`/api/shops/${encodeURIComponent(siteKey)}/widget`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(widgetConfig),
+    signal
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không lưu được cấu hình widget (HTTP ${response.status}).`);
+  return data?.shop;
+}
+
+export async function streamRobotReply(messages, onDelta, signal, onStatus) {
+  const response = await fetch("/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      messages: messages.map(({ role, text }) => ({ role, text }))
+    }),
+    signal: signal ?? AbortSignal.timeout(90000)
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(`Không kết nối được Robot API (HTTP ${response.status}).`);
+  }
+
+  let buffer = "";
+  let fullText = "";
+  let completion;
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    const lines = (buffer + chunk).split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (!line) continue;
+      const event = JSON.parse(line);
+      if (event.error) throw new Error(event.error);
+      if (event.status) onStatus?.(event.status);
+      if (event.delta) {
+        fullText += event.delta;
+        onDelta?.(event.delta);
+      }
+      if (event.done) completion = event;
+    }
+  }
+  if (!completion) throw new Error("Phản hồi Robot bị gián đoạn.");
+  return {
+    text: visibleAssistantText(fullText) || fullText,
+    actions: completion.actions ?? [],
+    elapsedMs: completion.elapsedMs ?? null
+  };
 }
 
 export async function queryCatalogPlayground(payload, signal) {
@@ -144,6 +438,7 @@ export async function streamReply(chat, userMessage, onDelta, signal, imageData,
     const settings = normalizeSettings(chat.settings);
     body.channel = settings.channel;
     body.domain = settings.domain.trim() || null;
+    body.siteKey = settings.siteKey || null;
     body.useCatalog = settings.useCatalog;
     body.catalogKinds = settings.useCatalog ? settings.catalogKinds : undefined;
     body.useWebSearch = settings.useWebSearch;
@@ -152,17 +447,27 @@ export async function streamReply(chat, userMessage, onDelta, signal, imageData,
     if (addOns.length > 0) body.addOns = addOns;
   }
 
+  const headers = { "Content-Type": "application/json" };
+  if (chat.embedOrigin) headers["X-Embed-Origin"] = chat.embedOrigin;
+
   const response = await fetch("/api/chat", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
     signal: AbortSignal.any([signal, AbortSignal.timeout(180000)])
   });
   if (!response.ok || !response.body) {
-    const message = response.status === 400
-      ? ((await response.text().catch(() => "")) || "Lịch sử hoặc ngữ cảnh gửi lên không hợp lệ.")
-      : `Không thể kết nối API chat (HTTP ${response.status}). Kiểm tra ứng dụng .NET.`;
-    throw new Error(message);
+    const data = await response.json().catch(() => null);
+    if (response.status === 400) {
+      throw new Error(data?.error || (await response.text().catch(() => "")) || "Lịch sử hoặc ngữ cảnh gửi lên không hợp lệ.");
+    }
+    if (response.status === 403) {
+      throw new Error(data?.error ?? "Tên miền hiện tại chưa được cấp phép nhúng widget cho shop này.");
+    }
+    if (response.status === 429) {
+      throw new Error(data?.error ?? "Bạn gửi tin nhắn quá nhanh. Vui lòng chờ một lát rồi thử lại.");
+    }
+    throw new Error(data?.error ?? `Không thể kết nối API chat (HTTP ${response.status}). Kiểm tra ứng dụng .NET.`);
   }
 
   let buffer = "";

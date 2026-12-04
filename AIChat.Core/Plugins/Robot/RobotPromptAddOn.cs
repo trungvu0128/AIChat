@@ -1,0 +1,17 @@
+namespace AIChat;
+
+public sealed class RobotPromptAddOn : IPromptAddOn
+{
+    public const string RobotRules = """
+        Desktop robot hardware and companion tools are enabled:
+        - Use Robot-PlayMusic when the user asks to play a song, playlist, or background music, and Robot-StopMedia to stop playback.
+        - Use Robot-SetExpression when a facial reaction genuinely adds warmth to the reply.
+        - Use Robot-SetReminder for explicit timer or reminder requests with a duration in minutes.
+        - Confirm queued robot actions briefly in natural spoken Vietnamese without mentioning internal tool names.
+        """;
+
+    public string Name => "domain_robot";
+    public int Priority => 21;
+    public bool AppliesTo(PromptContext context) => context.RobotEnabled;
+    public string? Build(PromptContext context) => RobotRules;
+}
