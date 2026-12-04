@@ -253,6 +253,8 @@ function App() {
   const voiceVadTimerRef = useRef(null);
   const voiceRecorderRef = useRef(null);
   const voiceAudioElRef = useRef(null);
+  const voicePlayerRef = useRef(null);
+  const voicePlayStartedAtRef = useRef(0);
   const ttsAbortRef = useRef(null);
   const ttsQueueRef = useRef([]);
   const ttsDrainingRef = useRef(false);
@@ -691,14 +693,19 @@ function App() {
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
     ttsQueueRef.current = [];
-    if (voiceAudioElRef.current) {
+    const player = voiceAudioElRef.current ?? voicePlayerRef.current;
+    if (player) {
       try {
-        voiceAudioElRef.current.pause();
-        if (voiceAudioElRef.current.src?.startsWith("blob:")) URL.revokeObjectURL(voiceAudioElRef.current.src);
-        voiceAudioElRef.current.src = "";
+        player.onended = null;
+        player.onerror = null;
+        player.onpause = null;
+        player.pause();
+        if (player.src?.startsWith("blob:")) URL.revokeObjectURL(player.src);
+        player.removeAttribute("src");
+        player.load();
       } catch { /* Ignore audio stop errors. */ }
-      voiceAudioElRef.current = null;
     }
+    voiceAudioElRef.current = null;
     ttsDrainingRef.current = false;
   }
 
@@ -718,27 +725,38 @@ function App() {
         if (!nextText) continue;
         const ac = new AbortController();
         ttsAbortRef.current = ac;
-        updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
+        updateSession(targetSession, { status: "Đang tạo giọng nói…" });
         const blob = await synthesizeSpeech(nextText, { language, signal: ac.signal });
         if (!voiceChatRef.current || ttsGenRef.current !== gen) break;
         const url = URL.createObjectURL(blob);
-        await new Promise(resolve => {
-          const audio = new Audio(url);
+        await new Promise((resolve, reject) => {
+          const audio = voicePlayerRef.current ?? new Audio();
+          voicePlayerRef.current = audio;
           voiceAudioElRef.current = audio;
-          const finish = () => {
+          let settled = false;
+          const finish = err => {
+            if (settled) return;
+            settled = true;
+            audio.onended = null;
+            audio.onerror = null;
+            audio.onpause = null;
             if (voiceAudioElRef.current === audio) voiceAudioElRef.current = null;
             URL.revokeObjectURL(url);
-            resolve();
+            if (err) reject(err);
+            else resolve();
           };
-          audio.onended = finish;
-          audio.onerror = finish;
+          audio.onended = () => finish();
+          audio.onerror = () => finish(new Error("Không phát được audio TTS trên trình duyệt."));
           audio.onpause = () => { if (audio.ended || ttsGenRef.current !== gen) finish(); };
-          audio.play().catch(finish);
+          audio.src = url;
+          voicePlayStartedAtRef.current = performance.now();
+          updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
+          audio.play().catch(err => finish(err));
         });
       }
     } catch (error) {
       if (ttsGenRef.current === gen && error?.name !== "AbortError" && voiceChatRef.current) {
-        updateSession(targetSession, { status: error.message });
+        updateSession(targetSession, { status: error?.message || "Lỗi phát giọng nói." });
       }
     } finally {
       if (ttsGenRef.current === gen) {
@@ -794,6 +812,13 @@ function App() {
 
     const targetSession = sessionKey;
     voiceSessionRef.current = targetSession;
+    // Unlock a reusable Audio element synchronously inside the user gesture for mobile/browser autoplay.
+    if (!voicePlayerRef.current) voicePlayerRef.current = new Audio();
+    try {
+      voicePlayerRef.current.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      voicePlayerRef.current.play().then(() => voicePlayerRef.current?.pause()).catch(() => {});
+    } catch { /* Ignore autoplay unlock probe errors. */ }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -832,13 +857,13 @@ function App() {
         voiceRecorderRef.current = rec;
         rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
         rec.onstop = async () => {
-          const hadEnoughSpeech = activeTicksInTurn >= 4;
+          const hadEnoughSpeech = activeTicksInTurn >= 2;
           isCapturing = false;
           if (!voiceChatRef.current) return;
           const type = rec.mimeType || "audio/webm";
           const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const blob = new Blob(chunks, { type });
-          if (!hadEnoughSpeech || blob.size < 3500) {
+          if (!hadEnoughSpeech || blob.size < 2000) {
             updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
             return;
           }
@@ -870,14 +895,17 @@ function App() {
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
-        const aiBusy = ttsDrainingRef.current || Boolean(voiceAudioElRef.current) || requests.current.has(voiceSessionRef.current ?? targetSession);
-        const threshold = aiBusy ? 0.055 : 0.032;
+        const speakerPlaying = Boolean(voiceAudioElRef.current);
+        const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession);
+        const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 350;
+        const threshold = speakerPlaying ? 0.065 : aiBusy ? 0.025 : 0.014;
+        const neededTicks = speakerPlaying ? 4 : 2;
 
-        if (rms > threshold) {
+        if (!inEchoGrace && rms > threshold) {
           speechTicks += 1;
           lastVoiceAt = performance.now();
           if (isCapturing) activeTicksInTurn += 1;
-          if (speechTicks >= 3) {
+          if (speechTicks >= neededTicks) {
             if (aiBusy) interruptVoiceReply();
             if (!isCapturing) startTurnCapture();
           }
@@ -885,7 +913,7 @@ function App() {
           speechTicks = 0;
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 950 && now - speechStartAt >= 350) {
+            if (now - lastVoiceAt >= 900 && now - speechStartAt >= 300) {
               try {
                 if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
               } catch { isCapturing = false; }
