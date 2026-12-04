@@ -56,12 +56,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: publish-image
     environment: production
-    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
     steps:
       - name: Checkout repository
+        if: ${{ vars.DEPLOY_ENABLED != 'false' }}
         uses: actions/checkout@v4
 
       - name: Upload docker-compose.prod.yml
+        if: ${{ vars.DEPLOY_ENABLED != 'false' }}
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.DEPLOY_HOST }}
@@ -72,6 +73,7 @@ jobs:
           target: "${{ secrets.DEPLOY_PATH }}"
 
       - name: Deploy via SSH
+        if: ${{ vars.DEPLOY_ENABLED != 'false' }}
         uses: appleboy/ssh-action@v1.2.0
         env:
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
