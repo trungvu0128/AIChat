@@ -385,13 +385,15 @@ function App() {
   }, []);
 
   useEffect(() => {
-    scrollArea.current.scrollTop = scrollArea.current.scrollHeight;
-  }, [activeId, active?.messages, pending]);
+    if (scrollArea.current) {
+      scrollArea.current.scrollTop = scrollArea.current.scrollHeight;
+    }
+  }, [activeId, active?.messages, pending, activeView]);
 
   function changeChat(id) {
     setActiveId(id);
     setNavOpen(false);
-    composer.current.focus();
+    composer.current?.focus();
   }
 
   function updateSession(id, changes) {
@@ -943,7 +945,7 @@ function App() {
         onClearMemory={clearMemory}
         onSaveDefaults={saveDefaults}
         onResetDefaults={resetDefaults}
-        onClose={() => { setContextOpen(false); contextButton.current.focus(); }} />}
+        onClose={() => { setContextOpen(false); contextButton.current?.focus(); }} />}
     </main> : (
       <main className="manage-workspace">
         <header className="topbar">
