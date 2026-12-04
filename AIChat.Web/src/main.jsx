@@ -536,6 +536,7 @@ function App() {
     let activity = "Đang xử lý yêu cầu…";
     let spokenOffset = 0;
     const ttsLanguage = currentSettings.sttLanguage;
+    const ttsModel = currentSettings.ttsModel || undefined;
     try {
       const imageData = activeAttachment ? await readImage(activeAttachment) : undefined;
       if (activeAttachment) {
@@ -556,7 +557,7 @@ function App() {
           const match = slice.match(/^([\s\S]{18,}?[.!?\n:;]+)\s+/);
           if (match) {
             spokenOffset += match[0].length;
-            enqueueTts(match[1], ttsLanguage, chat.id);
+            enqueueTts(match[1], ttsLanguage, chat.id, ttsModel);
           }
         }
       }, controller.signal, imageData, statusText => {
@@ -569,7 +570,7 @@ function App() {
       if (!finalVisible.trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
       if (fromVoice && voiceChatRef.current) {
         const tail = finalVisible.slice(spokenOffset).trim();
-        if (tail) enqueueTts(tail, ttsLanguage, chat.id);
+        if (tail) enqueueTts(tail, ttsLanguage, chat.id, ttsModel);
       }
       const assistantMessage = { role: "assistant", text: finalVisible, images, products, sources, elapsedMs, sentAt: new Date().toISOString() };
       const persistedChat = {
@@ -715,18 +716,18 @@ function App() {
     requests.current.get(activeReqKey)?.abort();
   }
 
-  async function drainTtsQueue(language, targetSession) {
+  async function drainTtsQueue(language, targetSession, model) {
     if (ttsDrainingRef.current) return;
     ttsDrainingRef.current = true;
     const gen = ttsGenRef.current;
     try {
       while (voiceChatRef.current && ttsGenRef.current === gen && ttsQueueRef.current.length > 0) {
-        const nextText = ttsQueueRef.current.shift();
-        if (!nextText) continue;
+        const item = ttsQueueRef.current.shift();
+        if (!item?.text) continue;
         const ac = new AbortController();
         ttsAbortRef.current = ac;
         updateSession(targetSession, { status: "Đang tạo giọng nói…" });
-        const blob = await synthesizeSpeech(nextText, { language, signal: ac.signal });
+        const blob = await synthesizeSpeech(item.text, { model: item.model ?? model, language, signal: ac.signal });
         if (!voiceChatRef.current || ttsGenRef.current !== gen) break;
         const url = URL.createObjectURL(blob);
         await new Promise((resolve, reject) => {
@@ -769,11 +770,11 @@ function App() {
     }
   }
 
-  function enqueueTts(text, language, targetSession) {
+  function enqueueTts(text, language, targetSession, model) {
     const clean = stripMarkdownForSpeech(text);
     if (!clean) return;
-    ttsQueueRef.current.push(clean);
-    drainTtsQueue(language, targetSession);
+    ttsQueueRef.current.push({ text: clean, model });
+    drainTtsQueue(language, targetSession, model);
   }
 
   function stopVoiceChat() {

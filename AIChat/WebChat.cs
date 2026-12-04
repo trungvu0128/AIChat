@@ -595,6 +595,7 @@ internal static class WebChat
             sttLanguage = (sttClient as GatewaySpeechToTextClient)?.DefaultLanguage,
             ttsAvailable = ttsClient is not null,
             ttsModel = (ttsClient as GatewayTextToSpeechClient)?.Model,
+            ttsFallbackModel = (ttsClient as GatewayTextToSpeechClient)?.FallbackModel,
             security = new
             {
                 adminAuthEnabled = session.Enabled,

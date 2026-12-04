@@ -12,8 +12,38 @@ import {
   queryCatalogPlayground,
   queryWebSearchPlayground,
   seedDemoShops,
+  synthesizeSpeech,
   transcribeAudio
 } from "./chat-api";
+
+const TTS_VOICE_GROUPS = [
+  {
+    label: "Edge TTS (Free, không cần key)",
+    options: [
+      { value: "edge-tts/vi-VN-HoaiMyNeural", label: "Hoài My — Nữ (Tiếng Việt)" },
+      { value: "edge-tts/vi-VN-NamMinhNeural", label: "Nam Minh — Nam (Tiếng Việt)" },
+      { value: "edge-tts/en-US-AriaNeural", label: "Aria — Nữ (Tiếng Anh)" }
+    ]
+  },
+  {
+    label: "Gemini TTS (30 giọng · tự fallback về Edge TTS)",
+    options: [
+      { value: "gemini/Kore", label: "Gemini Kore — Nữ (Tự nhiên)" },
+      { value: "gemini/Zephyr", label: "Gemini Zephyr — Nữ (Trẻ trung)" },
+      { value: "gemini/Aoede", label: "Gemini Aoede — Nữ (Nhẹ nhàng)" },
+      { value: "gemini/Puck", label: "Gemini Puck — Nam (Hoạt bát)" },
+      { value: "gemini/Charon", label: "Gemini Charon — Nam (Trầm ấm)" },
+      { value: "gemini/Fenrir", label: "Gemini Fenrir — Nam (Rõ ràng)" }
+    ]
+  },
+  {
+    label: "Google Translate TTS (Free)",
+    options: [
+      { value: "google-tts/vi", label: "Chị Google — Tiếng Việt" }
+    ]
+  }
+];
+const TTS_PRESET_VALUES = new Set(TTS_VOICE_GROUPS.flatMap(g => g.options.map(o => o.value)));
 
 const contextPresets = {
   "Bán hàng tư vấn": "Đóng vai tư vấn viên bán hàng thân thiện, xưng 'em' và gọi khách theo tên/xưng hô nếu đã biết (chưa biết tên có thể chào thân thiện rồi hỏi nhẹ tên hoặc cách xưng hô). Nhắn tự nhiên như Messenger/Zalo; KHÔNG kẻ bảng Markdown, KHÔNG tiêu đề lớn (#), KHÔNG viết dồn 1 đoạn dài hay tự báo thiếu ảnh khi khách không hỏi ảnh. Hãy tách **giá**, tình trạng/bảo hành và từng thông số hoặc chi tiết quan trọng thành các gạch đầu dòng ngắn có in đậm — giải thích xong 1 ý thì xuống dòng sang ý tiếp theo cho dễ đọc. Cuối câu hỏi nhẹ 1 câu gợi mở tự nhiên.",
@@ -145,7 +175,11 @@ export default function SettingsPanel({
   const serverVision = capabilities?.visionEnabled !== false;
   const webSearchAvailable = Boolean(capabilities?.webSearchAvailable);
   const sttAvailable = Boolean(capabilities?.sttAvailable);
+  const ttsAvailable = Boolean(capabilities?.ttsAvailable);
   const postgresConnected = Boolean(capabilities?.postgres?.connected);
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [ttsError, setTtsError] = useState("");
+  const ttsPreviewAudioRef = useRef(null);
   const catalogInfo = capabilities?.catalog;
   const selectedShop = shops.find(shop => shop.siteKey === activeSettings.siteKey) ?? null;
   const availableCategories = selectedShop ? (selectedShop.categories ?? []) : (catalogInfo?.categories ?? []);
@@ -435,6 +469,9 @@ export default function SettingsPanel({
           <span className={`cap-badge${sttAvailable ? " ok" : ""}`}>
             STT: {sttAvailable ? `Sẵn sàng (${capabilities?.sttModel ?? "whisper"})` : "Chưa bật"}
           </span>
+          <span className={`cap-badge${ttsAvailable ? " ok" : ""}`}>
+            TTS: {ttsAvailable ? `${capabilities?.ttsModel ?? "edge-tts"}` : "Chưa bật"}
+          </span>
           <span className={`cap-badge${capabilities?.postgres?.connected ? " ok" : ""}`}
             title={capabilities?.postgres?.error ?? undefined}>
             PostgreSQL: {capabilities?.postgres?.connected ? "Đã kết nối (pgvector)"
@@ -636,6 +673,81 @@ export default function SettingsPanel({
           <option value="auto">Tự động phát hiện (auto)</option>
           <option value="en">Tiếng Anh (en)</option>
         </select>
+
+        <label htmlFor="tts-model">Giọng đọc AI (TTS)</label>
+        <select
+          id="tts-model"
+          value={
+            !activeSettings.ttsModel
+              ? ""
+              : TTS_PRESET_VALUES.has(activeSettings.ttsModel)
+                ? activeSettings.ttsModel
+                : "__custom__"
+          }
+          disabled={!ttsAvailable}
+          onChange={event => {
+            const val = event.target.value;
+            setTtsError("");
+            updateSetting({ ttsModel: val === "__custom__" ? (TTS_PRESET_VALUES.has(activeSettings.ttsModel) || !activeSettings.ttsModel ? "el/eleven_flash_v2_5/" : activeSettings.ttsModel) : val });
+          }}
+        >
+          <option value="">Mặc định hệ thống ({capabilities?.ttsModel ?? "edge-tts/vi-VN-HoaiMyNeural"})</option>
+          {TTS_VOICE_GROUPS.map(group => (
+            <optgroup key={group.label} label={group.label}>
+              {group.options.map(opt => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </optgroup>
+          ))}
+          <option value="__custom__">Tùy chỉnh (Combo 9router / ElevenLabs / Voice ID)</option>
+        </select>
+        {activeSettings.ttsModel && !TTS_PRESET_VALUES.has(activeSettings.ttsModel) && (
+          <input
+            type="text"
+            value={activeSettings.ttsModel}
+            maxLength={120}
+            disabled={!ttsAvailable}
+            placeholder="VD: tts-vi hoặc el/eleven_flash_v2_5/voice_id"
+            onChange={event => updateSetting({ ttsModel: event.target.value })}
+          />
+        )}
+        <div className="panel-actions">
+          <button
+            type="button"
+            className="chip"
+            disabled={!ttsAvailable || ttsBusy}
+            onClick={async () => {
+              setTtsError("");
+              setTtsBusy(true);
+              try {
+                const sample = activeSettings.sttLanguage === "en"
+                  ? "Hello, I am ready to help you."
+                  : "Xin chào, em là trợ lý AI của shop, rất vui được hỗ trợ anh chị ạ.";
+                const blob = await synthesizeSpeech(sample, {
+                  model: activeSettings.ttsModel || undefined,
+                  language: activeSettings.sttLanguage
+                });
+                const url = URL.createObjectURL(blob);
+                const audio = ttsPreviewAudioRef.current ?? new Audio();
+                ttsPreviewAudioRef.current = audio;
+                audio.pause();
+                audio.src = url;
+                audio.onended = () => URL.revokeObjectURL(url);
+                await audio.play();
+              } catch (err) {
+                setTtsError(err?.message || "Không phát thử được giọng đọc.");
+              } finally {
+                setTtsBusy(false);
+              }
+            }}
+          >
+            {ttsBusy ? "Đang tạo giọng…" : "Nghe thử giọng"}
+          </button>
+        </div>
+        {ttsError && <p className="panel-error" role="alert">{ttsError}</p>}
+        <p className="panel-muted">
+          Nếu giọng chính lỗi hoặc hết quota, hệ thống tự fallback về <code>{capabilities?.ttsFallbackModel ?? "edge-tts/vi-VN-HoaiMyNeural"}</code>.
+        </p>
       </fieldset>
 
       <div className="panel-actions">

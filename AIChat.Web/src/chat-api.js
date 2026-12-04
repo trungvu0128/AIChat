@@ -8,6 +8,7 @@ export const defaultChatSettings = {
   catalogKinds: [...allCatalogKinds],
   useWebSearch: false,
   sttLanguage: "vi",
+  ttsModel: "",
   visionEnabled: true,
   addOns: []
 };
@@ -20,6 +21,7 @@ export function normalizeSettings(raw) {
   const useCatalog = typeof source.useCatalog === "boolean" ? source.useCatalog : true;
   const useWebSearch = typeof source.useWebSearch === "boolean" ? source.useWebSearch : false;
   const sttLanguage = source.sttLanguage === "auto" || source.sttLanguage === "en" ? source.sttLanguage : "vi";
+  const ttsModel = typeof source.ttsModel === "string" ? source.ttsModel.trim().slice(0, 120) : "";
   const visionEnabled = typeof source.visionEnabled === "boolean" ? source.visionEnabled : true;
   const validKinds = Array.isArray(source.catalogKinds)
     ? source.catalogKinds.filter(kind => allCatalogKinds.includes(kind))
@@ -34,7 +36,7 @@ export function normalizeSettings(raw) {
       enabled: item?.enabled !== false
     }))
     : [];
-  return { channel, domain, siteKey, useCatalog, catalogKinds, useWebSearch, sttLanguage, visionEnabled, addOns };
+  return { channel, domain, siteKey, useCatalog, catalogKinds, useWebSearch, sttLanguage, ttsModel, visionEnabled, addOns };
 }
 
 export function activeAddOns(addOns) {

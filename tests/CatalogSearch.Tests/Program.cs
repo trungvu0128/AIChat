@@ -269,6 +269,11 @@ Check(ttsRes.AudioBytes.SequenceEqual(new byte[] { 73, 68, 51 })
     && ttsHandler.LastBody.Contains("edge-tts/vi-VN-HoaiMyNeural")
     && ttsHandler.LastBody.Contains("Hello voice"),
     "GatewayTextToSpeechClient must post JSON model/input and return audio bytes.");
+ttsHandler.FailFirst = true;
+var ttsFallbackRes = await ttsClient.SynthesizeAsync(new SpeechSynthesisRequest("Fallback test", Model: "gemini/Kore"), default);
+Check(ttsFallbackRes.Model == "edge-tts/vi-VN-HoaiMyNeural"
+    && ttsHandler.LastBody.Contains("edge-tts/vi-VN-HoaiMyNeural"),
+    "GatewayTextToSpeechClient must fall back to fallbackModel when primary model fails.");
 Console.WriteLine("Text-to-speech client passed.");
 
 string ddl = PostgresSchema.BuildDdl();
@@ -478,10 +483,16 @@ sealed class FakeWebSearchClient : IWebSearchClient
 sealed class FakeTtsHandler : HttpMessageHandler
 {
     public string LastBody { get; private set; } = "";
+    public bool FailFirst { get; set; }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         LastBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+        if (FailFirst)
+        {
+            FailFirst = false;
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway);
+        }
         var content = new ByteArrayContent([73, 68, 51]);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("audio/mpeg");
         return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content };

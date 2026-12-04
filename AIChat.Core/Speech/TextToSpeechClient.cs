@@ -24,11 +24,13 @@ public sealed class GatewayTextToSpeechClient(
     Uri endpoint,
     string apiKey,
     string model = "edge-tts/vi-VN-HoaiMyNeural",
-    TimeSpan? timeout = null) : ITextToSpeechClient
+    TimeSpan? timeout = null,
+    string? fallbackModel = "edge-tts/vi-VN-HoaiMyNeural") : ITextToSpeechClient
 {
     private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(30);
 
     public string Model => model;
+    public string? FallbackModel => fallbackModel;
     public Uri Endpoint => endpoint;
 
     public async Task<SpeechSynthesisResult> SynthesizeAsync(
@@ -39,6 +41,22 @@ public sealed class GatewayTextToSpeechClient(
             ?? throw new ArgumentException("Input text is required.", nameof(request));
         string effectiveModel = CatalogData.Clean(request.Model) ?? model;
 
+        try
+        {
+            return await SendSynthesizeAsync(input, effectiveModel, request.Language, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+            && (ex is HttpRequestException or InvalidDataException)
+            && CatalogData.Clean(fallbackModel) is { } fallback
+            && !string.Equals(fallback, effectiveModel, StringComparison.OrdinalIgnoreCase))
+        {
+            return await SendSynthesizeAsync(input, fallback, request.Language, cancellationToken);
+        }
+    }
+
+    private async Task<SpeechSynthesisResult> SendSynthesizeAsync(
+        string input, string effectiveModel, string? language, CancellationToken cancellationToken)
+    {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(requestTimeout);
 
@@ -47,7 +65,7 @@ public sealed class GatewayTextToSpeechClient(
             Content = JsonContent.Create(new SpeechPayload(
                 effectiveModel,
                 input,
-                CatalogData.Clean(request.Language)))
+                CatalogData.Clean(language)))
         };
         if (!string.IsNullOrWhiteSpace(apiKey))
             httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
@@ -74,6 +92,10 @@ public sealed class GatewayTextToSpeechClient(
             : new Uri(ChatClientFactory.Endpoint.ToString().TrimEnd('/') + "/audio/speech");
 
         string model = CatalogData.Clean(AppSettings.Get("Tts:Model", "AICHAT_TTS_MODEL")) ?? "edge-tts/vi-VN-HoaiMyNeural";
+        string? rawFallback = AppSettings.Get("Tts:FallbackModel", "AICHAT_TTS_FALLBACK_MODEL");
+        string? fallbackModel = string.Equals(rawFallback?.Trim(), "none", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : CatalogData.Clean(rawFallback) ?? "edge-tts/vi-VN-HoaiMyNeural";
         string apiKey = AppSettings.Get("Tts:ApiKey", "AICHAT_TTS_API_KEY")
             ?? AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY")
             ?? AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey")
@@ -88,7 +110,8 @@ public sealed class GatewayTextToSpeechClient(
             endpoint,
             apiKey.Trim(),
             model,
-            TimeSpan.FromSeconds(timeoutSeconds));
+            TimeSpan.FromSeconds(timeoutSeconds),
+            fallbackModel);
     }
 
     private sealed record SpeechPayload(
