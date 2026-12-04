@@ -818,6 +818,7 @@ function App() {
       let isCapturing = false;
       let speechStartAt = 0;
       let lastVoiceAt = 0;
+      let activeTicksInTurn = 0;
       let transcribingTurn = false;
 
       const startTurnCapture = () => {
@@ -825,17 +826,22 @@ function App() {
         isCapturing = true;
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
+        activeTicksInTurn = speechTicks;
         const chunks = [];
         const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
         voiceRecorderRef.current = rec;
         rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
         rec.onstop = async () => {
+          const hadEnoughSpeech = activeTicksInTurn >= 4;
           isCapturing = false;
           if (!voiceChatRef.current) return;
           const type = rec.mimeType || "audio/webm";
           const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const blob = new Blob(chunks, { type });
-          if (blob.size < 800) return;
+          if (!hadEnoughSpeech || blob.size < 3500) {
+            updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+            return;
+          }
           transcribingTurn = true;
           updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
           try {
@@ -865,12 +871,13 @@ function App() {
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const aiBusy = ttsDrainingRef.current || Boolean(voiceAudioElRef.current) || requests.current.has(voiceSessionRef.current ?? targetSession);
-        const threshold = aiBusy ? 0.045 : 0.022;
+        const threshold = aiBusy ? 0.055 : 0.032;
 
         if (rms > threshold) {
           speechTicks += 1;
           lastVoiceAt = performance.now();
-          if (speechTicks >= 2) {
+          if (isCapturing) activeTicksInTurn += 1;
+          if (speechTicks >= 3) {
             if (aiBusy) interruptVoiceReply();
             if (!isCapturing) startTurnCapture();
           }
@@ -878,7 +885,7 @@ function App() {
           speechTicks = 0;
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 950 && now - speechStartAt >= 300) {
+            if (now - lastVoiceAt >= 950 && now - speechStartAt >= 350) {
               try {
                 if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
               } catch { isCapturing = false; }

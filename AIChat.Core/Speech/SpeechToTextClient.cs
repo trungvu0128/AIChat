@@ -115,10 +115,24 @@ public sealed class GatewaySpeechToTextClient(
         var payload = await response.Content.ReadFromJsonAsync<TranscriptionPayload>(linked.Token)
             ?? throw new InvalidDataException("Gateway returned an empty transcription payload.");
 
+        string text = payload.Text?.Trim() ?? "";
+        if (IsKnownSilenceHallucination(text))
+            text = "";
+
         return new SpeechTranscriptionResult(
-            payload.Text?.Trim() ?? "",
+            text,
             model,
             CatalogData.Clean(payload.Language) ?? language);
+    }
+
+    private static bool IsKnownSilenceHallucination(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        string lower = text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant();
+        return lower.Contains("ghiền mì gõ", StringComparison.Ordinal)
+            || lower.Contains("subscribe cho kênh", StringComparison.Ordinal)
+            || lower.Contains("để không bỏ lỡ những video", StringComparison.Ordinal)
+            || lower is "thank you" or "thank you for watching" or "thanks for watching" or "bye";
     }
 
     private static void AddTextField(MultipartFormDataContent form, string name, string value)
