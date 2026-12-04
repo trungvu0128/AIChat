@@ -26,7 +26,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${APP_PORT:-5074}:5074"
+      - "127.0.0.1:${APP_PORT:-5074}:5074"
     environment:
       AICHAT_POSTGRES_CONNECTION_STRING: Host=postgres;Port=5432;Database=${POSTGRES_DB:-aichat};Username=${POSTGRES_USER:-aichat};Password=${POSTGRES_PASSWORD}
       AICHAT_ENDPOINT: ${AICHAT_ENDPOINT:?AICHAT_ENDPOINT is required}
@@ -42,6 +42,15 @@ services:
       AICHAT_RATE_LIMIT_CHAT_SHOP: ${AICHAT_RATE_LIMIT_CHAT_SHOP:-120}
       AICHAT_SERVE_STATIC: "true"
       AICHAT_TRUST_PROXY_HEADERS: "true"
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    container_name: aichat-cloudflared
+    restart: unless-stopped
+    depends_on:
+      aichat:
+        condition: service_started
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN is required}
 
 volumes:
   aichat_pgdata:
