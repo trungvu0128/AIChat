@@ -77,7 +77,10 @@ public sealed class GatewaySpeechToTextClient(
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(requestTimeout);
 
-        using var form = new MultipartFormDataContent();
+        string boundary = Guid.NewGuid().ToString("N");
+        using var form = new MultipartFormDataContent(boundary);
+        form.Headers.ContentType = MediaTypeHeaderValue.Parse($"multipart/form-data; boundary={boundary}");
+
         var fileContent = new StreamContent(request.AudioStream);
         if (!string.IsNullOrWhiteSpace(request.ContentType))
         {
@@ -85,15 +88,22 @@ public sealed class GatewaySpeechToTextClient(
             if (MediaTypeHeaderValue.TryParse(mime, out var parsedType))
                 fileContent.Headers.ContentType = parsedType;
         }
-        form.Add(fileContent, "file", fileName);
-        form.Add(new StringContent(model), "model");
-        form.Add(new StringContent("json"), "response_format");
+        string safeFileName = fileName.Replace("\"", "", StringComparison.Ordinal);
+        fileContent.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
+        {
+            Name = "\"file\"",
+            FileName = $"\"{safeFileName}\""
+        };
+        form.Add(fileContent);
+
+        AddTextField(form, "model", model);
+        AddTextField(form, "response_format", "json");
 
         if (!string.IsNullOrWhiteSpace(language))
-            form.Add(new StringContent(language), "language");
+            AddTextField(form, "language", language);
 
         if (CatalogData.Clean(request.Prompt) is { } prompt)
-            form.Add(new StringContent(prompt), "prompt");
+            AddTextField(form, "prompt", prompt);
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = form };
         if (!string.IsNullOrWhiteSpace(apiKey))
@@ -109,6 +119,16 @@ public sealed class GatewaySpeechToTextClient(
             payload.Text?.Trim() ?? "",
             model,
             CatalogData.Clean(payload.Language) ?? language);
+    }
+
+    private static void AddTextField(MultipartFormDataContent form, string name, string value)
+    {
+        var content = new StringContent(value);
+        content.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
+        {
+            Name = $"\"{name}\""
+        };
+        form.Add(content);
     }
 
     public static GatewaySpeechToTextClient? TryCreate(HttpClient httpClient)
