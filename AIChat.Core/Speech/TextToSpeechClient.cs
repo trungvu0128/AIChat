@@ -25,12 +25,14 @@ public sealed class GatewayTextToSpeechClient(
     string apiKey,
     string model = "edge-tts/vi-VN-HoaiMyNeural",
     TimeSpan? timeout = null,
-    string? fallbackModel = "edge-tts/vi-VN-HoaiMyNeural") : ITextToSpeechClient
+    string? fallbackModel = "edge-tts/vi-VN-HoaiMyNeural",
+    string? englishModel = null) : ITextToSpeechClient
 {
     private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(30);
 
     public string Model => model;
     public string? FallbackModel => fallbackModel;
+    public string? EnglishModel => englishModel;
     public Uri Endpoint => endpoint;
 
     public async Task<SpeechSynthesisResult> SynthesizeAsync(
@@ -41,17 +43,52 @@ public sealed class GatewayTextToSpeechClient(
             ?? throw new ArgumentException("Input text is required.", nameof(request));
         string effectiveModel = CatalogData.Clean(request.Model) ?? model;
 
+        bool isAutoEnglish = false;
+        if (CatalogData.Clean(englishModel) is { } enModel
+            && !IsEnglishVoiceModel(effectiveModel)
+            && IsLikelyEnglish(input))
+        {
+            effectiveModel = enModel;
+            isAutoEnglish = true;
+        }
+
         try
         {
             return await SendSynthesizeAsync(input, effectiveModel, request.Language, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested
             && (ex is HttpRequestException or InvalidDataException)
-            && CatalogData.Clean(fallbackModel) is { } fallback
-            && !string.Equals(fallback, effectiveModel, StringComparison.OrdinalIgnoreCase))
+            && ResolveFallbackModel(isAutoEnglish, effectiveModel) is { } fallback)
         {
             return await SendSynthesizeAsync(input, fallback, request.Language, cancellationToken);
         }
+    }
+
+    private string? ResolveFallbackModel(bool isAutoEnglish, string failedModel)
+    {
+        if (isAutoEnglish && !string.Equals(failedModel, "edge-tts/en-US-AriaNeural", StringComparison.OrdinalIgnoreCase))
+            return "edge-tts/en-US-AriaNeural";
+        if (CatalogData.Clean(fallbackModel) is { } fallback
+            && !string.Equals(fallback, failedModel, StringComparison.OrdinalIgnoreCase))
+            return fallback;
+        return null;
+    }
+
+    private static bool IsEnglishVoiceModel(string voiceModel) =>
+        voiceModel.Contains("kokoro", StringComparison.OrdinalIgnoreCase)
+        || voiceModel.Contains("/en-", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsLikelyEnglish(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        int asciiLetters = 0;
+        foreach (char c in text)
+        {
+            // Any Vietnamese diacritic or non-ASCII letter immediately means non-pure-English.
+            if (c > 127 && char.IsLetter(c)) return false;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) asciiLetters++;
+        }
+        return asciiLetters >= 3;
     }
 
     private async Task<SpeechSynthesisResult> SendSynthesizeAsync(
@@ -105,13 +142,20 @@ public sealed class GatewayTextToSpeechClient(
         if (!int.TryParse(timeoutRaw, out int timeoutSeconds) || timeoutSeconds is < 1 or > 120)
             throw new InvalidOperationException("Tts:TimeoutSeconds must be between 1 and 120.");
 
+        string? rawEnglish = AppSettings.Get("Tts:EnglishModel", "AICHAT_TTS_ENGLISH_MODEL");
+        string? englishModel = string.Equals(rawEnglish?.Trim(), "none", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : CatalogData.Clean(rawEnglish)
+                ?? (model.Contains("vieneu", StringComparison.OrdinalIgnoreCase) ? "edge-tts/en-US-AriaNeural" : null);
+
         return new GatewayTextToSpeechClient(
             httpClient,
             endpoint,
             apiKey.Trim(),
             model,
             TimeSpan.FromSeconds(timeoutSeconds),
-            fallbackModel);
+            fallbackModel,
+            englishModel);
     }
 
     private sealed record SpeechPayload(

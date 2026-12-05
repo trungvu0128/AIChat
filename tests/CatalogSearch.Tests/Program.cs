@@ -274,6 +274,12 @@ var ttsFallbackRes = await ttsClient.SynthesizeAsync(new SpeechSynthesisRequest(
 Check(ttsFallbackRes.Model == "edge-tts/vi-VN-HoaiMyNeural"
     && ttsHandler.LastBody.Contains("edge-tts/vi-VN-HoaiMyNeural"),
     "GatewayTextToSpeechClient must fall back to fallbackModel when primary model fails.");
+var bilingualTts = new GatewayTextToSpeechClient(ttsHttp, new Uri("http://localhost/v1/audio/speech"), "secret",
+    "selfhosted-tts/vieneu-tts/NgocHuyen", fallbackModel: "edge-tts/vi-VN-HoaiMyNeural", englishModel: "selfhosted-tts/kokoro/af_heart");
+var enSwitchRes = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("Good morning, how are you?"), default);
+var viStayRes = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("Chào buổi sáng nhé"), default);
+Check(enSwitchRes.Model == "selfhosted-tts/kokoro/af_heart" && viStayRes.Model == "selfhosted-tts/vieneu-tts/NgocHuyen",
+    "GatewayTextToSpeechClient must auto-switch English sentences to englishModel and keep Vietnamese on primary model.");
 Console.WriteLine("Text-to-speech client passed.");
 
 string ddl = PostgresSchema.BuildDdl();

@@ -13,9 +13,11 @@ CLONE_DIR = "/cache/hf/cloned_voices"
 
 image = (
     modal.Image.from_registry("nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", add_python="3.11")
-    .apt_install("ffmpeg", "git", "build-essential")
+    .apt_install("ffmpeg", "git", "build-essential", "espeak-ng")
     .pip_install(
         "vieneu",
+        "kokoro>=0.9.4",
+        "soundfile",
         "faster-whisper",
         "fastapi[standard]",
         "pydantic",
@@ -50,6 +52,19 @@ class VieNeuService:
         self.stt_model_id = os.environ.get("WHISPER_MODEL", "large-v3")
         self.stt = WhisperModel(self.stt_model_id, device="cuda", compute_type="float16")
         self.stt_lock = threading.Lock()
+
+        from kokoro import KPipeline
+        self.kokoro_en = KPipeline(lang_code="a")
+        self.kokoro_lock = threading.Lock()
+        self.kokoro_voices = [
+            ("af_heart", "Kokoro Heart — Nữ (Tiếng Anh Mỹ)"),
+            ("af_bella", "Kokoro Bella — Nữ (Tiếng Anh Mỹ)"),
+            ("af_sarah", "Kokoro Sarah — Nữ (Tiếng Anh Mỹ)"),
+            ("am_adam", "Kokoro Adam — Nam (Tiếng Anh Mỹ)"),
+            ("am_michael", "Kokoro Michael — Nam (Tiếng Anh Mỹ)"),
+            ("bf_emma", "Kokoro Emma — Nữ (Tiếng Anh Anh)"),
+            ("bm_george", "Kokoro George — Nam (Tiếng Anh Anh)"),
+        ]
 
         hf_cache.commit()
 
@@ -105,9 +120,9 @@ class VieNeuService:
             return {
                 "ok": True,
                 "model": "vieneu-tts",
-                "tts": "vieneu-tts",
+                "tts": "vieneu-tts + kokoro-82m",
                 "stt": f"faster-whisper/{self.stt_model_id}",
-                "voices": len(self.preset_voices) + len(self.cloned_voices),
+                "voices": len(self.preset_voices) + len(self.cloned_voices) + len(self.kokoro_voices),
             }
 
         @api.get("/v1/audio/voices")
@@ -129,7 +144,15 @@ class VieNeuService:
                 }
                 for desc, vid in self.preset_voices
             ]
-            return {"voices": cloned_list + preset_list}
+            kokoro_list = [
+                {
+                    "id": vid,
+                    "description": desc,
+                    "model": f"selfhosted-tts/kokoro/{vid}",
+                }
+                for vid, desc in self.kokoro_voices
+            ]
+            return {"voices": cloned_list + preset_list + kokoro_list}
 
         @api.post("/v1/audio/voices/clone")
         async def clone_voice(
@@ -191,32 +214,49 @@ class VieNeuService:
             if not text:
                 raise HTTPException(status_code=400, detail="Missing input")
             fmt = (req.response_format or "mp3").lower()
+            model_name = (req.model or "").strip().lower()
             voice_id = (req.voice or "").strip()
-            cloned_meta = self.cloned_voices.get(voice_id)
-            voice_data = self._get_preset_voice(voice_id) if cloned_meta is None else None
+            is_kokoro = "kokoro" in model_name or voice_id in {vid for vid, _ in self.kokoro_voices}
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 wav_path = os.path.join(tmpdir, "out.wav")
-                with self.tts_lock:
-                    if cloned_meta is not None:
-                        cache_key = f"clone:{voice_id}"
-                        ref_codes = self.voice_cache.get(cache_key)
-                        if ref_codes is not None:
-                            audio = self.tts.infer(text=text, voice=ref_codes)
+                if is_kokoro:
+                    import numpy as np
+                    import soundfile as sf
+
+                    k_voice = voice_id if voice_id and voice_id != "default" else "af_heart"
+                    chunks = []
+                    with self.kokoro_lock:
+                        for _, _, audio_chunk in self.kokoro_en(text, voice=k_voice):
+                            if audio_chunk is not None and len(audio_chunk) > 0:
+                                chunks.append(audio_chunk)
+                    if not chunks:
+                        raise HTTPException(status_code=500, detail="Kokoro returned empty audio")
+                    combined = np.concatenate(chunks)
+                    sf.write(wav_path, combined, 24000)
+                else:
+                    cloned_meta = self.cloned_voices.get(voice_id)
+                    voice_data = self._get_preset_voice(voice_id) if cloned_meta is None else None
+                    with self.tts_lock:
+                        if cloned_meta is not None:
+                            cache_key = f"clone:{voice_id}"
+                            ref_codes = self.voice_cache.get(cache_key)
+                            if ref_codes is not None:
+                                audio = self.tts.infer(text=text, voice=ref_codes)
+                            else:
+                                try:
+                                    audio = self.tts.infer(
+                                        text=text,
+                                        ref_audio=cloned_meta["wav_path"],
+                                        ref_text=cloned_meta.get("ref_text") or None,
+                                    )
+                                except TypeError:
+                                    audio = self.tts.infer(text=text, ref_audio=cloned_meta["wav_path"])
+                        elif voice_data is not None:
+                            audio = self.tts.infer(text=text, voice=voice_data)
                         else:
-                            try:
-                                audio = self.tts.infer(
-                                    text=text,
-                                    ref_audio=cloned_meta["wav_path"],
-                                    ref_text=cloned_meta.get("ref_text") or None,
-                                )
-                            except TypeError:
-                                audio = self.tts.infer(text=text, ref_audio=cloned_meta["wav_path"])
-                    elif voice_data is not None:
-                        audio = self.tts.infer(text=text, voice=voice_data)
-                    else:
-                        audio = self.tts.infer(text=text)
-                    self.tts.save(audio, wav_path)
+                            audio = self.tts.infer(text=text)
+                        self.tts.save(audio, wav_path)
 
                 if fmt == "wav":
                     with open(wav_path, "rb") as f:
