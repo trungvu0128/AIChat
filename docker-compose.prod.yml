@@ -35,8 +35,8 @@ services:
       ARK_API_KEY: ${ARK_API_KEY:-}
       AICHAT_WEB_SEARCH_KEY: ${AICHAT_WEB_SEARCH_KEY:-}
       AICHAT_STT_KEY: ${AICHAT_STT_KEY:-}
-      AICHAT_STT_ENDPOINT: ${AICHAT_STT_ENDPOINT:-}
-      AICHAT_STT_MODEL: ${AICHAT_STT_MODEL:-groq/whisper-large-v3-turbo}
+      AICHAT_STT_ENDPOINT: ${AICHAT_STT_ENDPOINT:-https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/transcriptions}
+      AICHAT_STT_MODEL: ${AICHAT_STT_MODEL:-faster-whisper/large-v3}
       AICHAT_ADMIN_KEY: ${AICHAT_ADMIN_KEY:-}
       AICHAT_ALLOWED_ORIGINS: ${AICHAT_ALLOWED_ORIGINS:-http://localhost:5074}
       AICHAT_RATE_LIMIT_ENABLED: ${AICHAT_RATE_LIMIT_ENABLED:-true}
