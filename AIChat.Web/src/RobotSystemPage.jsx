@@ -83,6 +83,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotVoiceCaption, setRobotVoiceCaption] = useState({ user: "", assistant: "" });
   const [robotMusic, setRobotMusic] = useState(null);
   const [robotMusicMode, setRobotMusicMode] = useState("audio");
+  const [robotMusicNote, setRobotMusicNote] = useState("");
   const [robotReminders, setRobotReminders] = useState([]);
   const [reminderNow, setReminderNow] = useState(() => Date.now());
   const [reminderAlert, setReminderAlert] = useState(null);
@@ -288,6 +289,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   function flushPendingMusic() {
     if (pendingMusicRef.current) {
       setRobotMusicMode("audio");
+      setRobotMusicNote("");
       setRobotMusic(pendingMusicRef.current);
       pendingMusicRef.current = null;
     }
@@ -319,6 +321,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           pendingMusicRef.current = track;
         } else {
           setRobotMusicMode("audio");
+          setRobotMusicNote("");
           setRobotMusic(track);
         }
       } else if (act.type === "stop_media") {
@@ -841,7 +844,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                       <button
                         type="button"
                         className="chip"
-                        onClick={() => setRobotMusicMode(m => m === "audio" ? "video" : "audio")}
+                        onClick={() => {
+                          setRobotMusicNote("");
+                          setRobotMusicMode(m => m === "audio" ? "video" : "audio");
+                        }}
                       >
                         {robotMusicMode === "audio" ? "Xem video" : "Nghe audio"}
                       </button>
@@ -860,17 +866,23 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                       controls
                       autoPlay
                       src={`/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`}
-                      onError={() => setRobotMusicMode("video")}
+                      onError={() => {
+                        setRobotMusicNote("Audio VPS chưa lấy được luồng — tự chuyển sang YouTube Video.");
+                        setRobotMusicMode("video");
+                      }}
                     />
                   ) : (
-                    <iframe
-                      key={`vid-${robotMusic.videoId}`}
-                      className="robot-yt-frame"
-                      src={`https://www.youtube.com/embed/${robotMusic.videoId}?autoplay=1&rel=0`}
-                      title={robotMusic.title}
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                      allowFullScreen
-                    />
+                    <>
+                      {robotMusicNote && <p className="panel-muted">{robotMusicNote}</p>}
+                      <iframe
+                        key={`vid-${robotMusic.videoId}`}
+                        className="robot-yt-frame"
+                        src={`https://www.youtube.com/embed/${robotMusic.videoId}?autoplay=1&rel=0`}
+                        title={robotMusic.title}
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                        allowFullScreen
+                      />
+                    </>
                   )
                 ) : (
                   <p className="panel-muted">Chưa nhúng trực tiếp được video; bấm “Mở YouTube” để phát ngay.</p>

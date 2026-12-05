@@ -248,6 +248,7 @@ function App() {
   const voiceLevelRef = useRef(0);
   const [chatMusic, setChatMusic] = useState(null);
   const [chatMusicMode, setChatMusicMode] = useState("audio");
+  const [chatMusicNote, setChatMusicNote] = useState("");
   const pendingChatMusicRef = useRef(null);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceCaption, setVoiceCaption] = useState({ user: "", assistant: "" });
@@ -607,6 +608,7 @@ function App() {
               pendingChatMusicRef.current = track;
             } else {
               setChatMusicMode("audio");
+              setChatMusicNote("");
               setChatMusic(track);
             }
           } else if (act.type === "stop_media") {
@@ -813,6 +815,7 @@ function App() {
         }
         if (pendingChatMusicRef.current) {
           setChatMusicMode("audio");
+          setChatMusicNote("");
           setChatMusic(pendingChatMusicRef.current);
           pendingChatMusicRef.current = null;
         }
@@ -1249,7 +1252,10 @@ function App() {
                   <button
                     type="button"
                     className="chip"
-                    onClick={() => setChatMusicMode(m => m === "audio" ? "video" : "audio")}
+                    onClick={() => {
+                      setChatMusicNote("");
+                      setChatMusicMode(m => m === "audio" ? "video" : "audio");
+                    }}
                   >
                     {chatMusicMode === "audio" ? "Video" : "Audio"}
                   </button>
@@ -1268,17 +1274,23 @@ function App() {
                   controls
                   autoPlay
                   src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
-                  onError={() => setChatMusicMode("video")}
+                  onError={() => {
+                    setChatMusicNote("Audio VPS chưa lấy được luồng — tự chuyển sang YouTube Video.");
+                    setChatMusicMode("video");
+                  }}
                 />
               ) : (
-                <iframe
-                  key={`chat-vid-${chatMusic.videoId}`}
-                  className="chat-yt-frame"
-                  src={`https://www.youtube.com/embed/${chatMusic.videoId}?autoplay=1&rel=0`}
-                  title={chatMusic.title}
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                  allowFullScreen
-                />
+                <>
+                  {chatMusicNote && <p className="panel-muted">{chatMusicNote}</p>}
+                  <iframe
+                    key={`chat-vid-${chatMusic.videoId}`}
+                    className="chat-yt-frame"
+                    src={`https://www.youtube.com/embed/${chatMusic.videoId}?autoplay=1&rel=0`}
+                    title={chatMusic.title}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
+                </>
               )
             )}
           </div>

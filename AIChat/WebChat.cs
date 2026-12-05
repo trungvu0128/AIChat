@@ -117,7 +117,9 @@ internal static class WebChat
             MaximumIterationsPerRequest = 8, AllowConcurrentInvocation = false
         });
         builder.Services.TryAddSingleton<HttpClient>();
-        builder.Services.AddSingleton<IYouTubeSearchClient>(sp => new YouTubeSearchClient(sp.GetRequiredService<HttpClient>()));
+        builder.Services.AddSingleton<IYouTubeSearchClient>(sp => new YouTubeSearchClient(
+            sp.GetRequiredService<HttpClient>(),
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger<YouTubeSearchClient>()));
         builder.Services.AddSingleton<ChatContext>();
         builder.Services.AddSingleton(_ => PromptComposer.CreateDefault());
         builder.Services.AddTransient<ChatReplyService>();
@@ -1190,7 +1192,7 @@ internal static class WebChat
     }
 
     private static async Task<IResult> RobotYouTubeAudioAsync(string videoId, HttpContext http,
-        IYouTubeSearchClient youtube, HttpClient httpClient, CancellationToken token)
+        IYouTubeSearchClient youtube, HttpClient httpClient, ILoggerFactory loggers, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(videoId) || videoId.Length != 11
             || videoId.Any(c => !(char.IsLetterOrDigit(c) || c == '-' || c == '_')))
@@ -1198,22 +1200,24 @@ internal static class WebChat
             return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
         }
 
-        string? streamUrl = await youtube.ResolveAudioUrlAsync(videoId, token);
-        if (string.IsNullOrWhiteSpace(streamUrl))
+        YouTubeAudioStreamInfo? streamInfo = await youtube.ResolveAudioStreamAsync(videoId, token);
+        if (streamInfo is null || string.IsNullOrWhiteSpace(streamInfo.Url))
         {
             return Results.Json(new { error = "yt-dlp chưa lấy được luồng âm thanh cho video này." },
                 statusCode: StatusCodes.Status502BadGateway);
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
+        using var request = new HttpRequestMessage(HttpMethod.Get, streamInfo.Url);
         request.Headers.TryAddWithoutValidation("User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            streamInfo.UserAgent ?? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         if (http.Request.Headers.TryGetValue("Range", out var rangeVal) && !string.IsNullOrWhiteSpace(rangeVal.ToString()))
             request.Headers.TryAddWithoutValidation("Range", rangeVal.ToString());
 
         using var upstream = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (!upstream.IsSuccessStatusCode)
         {
+            loggers.CreateLogger("AIChat.YouTubeAudio").LogWarning(
+                "YouTube audio upstream failed for {VideoId}: HTTP {Status}", videoId, (int)upstream.StatusCode);
             youtube.InvalidateAudioUrl(videoId);
             return Results.Json(new { error = "Không tải được luồng âm thanh YouTube." },
                 statusCode: StatusCodes.Status502BadGateway);

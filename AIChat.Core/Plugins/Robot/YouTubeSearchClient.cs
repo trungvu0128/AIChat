@@ -2,26 +2,28 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Logging;
 
 namespace AIChat;
 
 public sealed record YouTubeVideoMatch(string VideoId, string Title, string WatchUrl, string EmbedUrl);
+public sealed record YouTubeAudioStreamInfo(string Url, string? UserAgent);
 
 public interface IYouTubeSearchClient
 {
     Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default);
-    Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken cancellationToken = default);
+    Task<YouTubeAudioStreamInfo?> ResolveAudioStreamAsync(string videoId, CancellationToken cancellationToken = default);
     void InvalidateAudioUrl(string videoId);
 }
 
-public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTubeSearchClient
+public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<YouTubeSearchClient>? logger = null) : IYouTubeSearchClient
 {
     private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan YtDlpTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan AudioUrlCacheTtl = TimeSpan.FromMinutes(20);
 
-    private readonly ConcurrentDictionary<string, (string Url, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Task<string?>> inflightResolutions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (YouTubeAudioStreamInfo Info, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task<YouTubeAudioStreamInfo?>> inflightResolutions = new(StringComparer.Ordinal);
 
     public async Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default)
     {
@@ -76,19 +78,19 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
         }
     }
 
-    public Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken cancellationToken = default)
+    public Task<YouTubeAudioStreamInfo?> ResolveAudioStreamAsync(string videoId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(videoId) || !VideoIdExactRegex().IsMatch(videoId))
-            return Task.FromResult<string?>(null);
+            return Task.FromResult<YouTubeAudioStreamInfo?>(null);
 
         var now = DateTimeOffset.UtcNow;
         if (audioUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > now)
-            return Task.FromResult<string?>(cached.Url);
+            return Task.FromResult<YouTubeAudioStreamInfo?>(cached.Info);
 
         return inflightResolutions.GetOrAdd(videoId, id => ResolveCoreAsync(id, cancellationToken));
     }
 
-    private async Task<string?> ResolveCoreAsync(string videoId, CancellationToken cancellationToken)
+    private async Task<YouTubeAudioStreamInfo?> ResolveCoreAsync(string videoId, CancellationToken cancellationToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(YtDlpTimeout);
@@ -106,32 +108,51 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
             psi.ArgumentList.Add("--no-warnings");
             psi.ArgumentList.Add("--socket-timeout");
             psi.ArgumentList.Add("5");
-            psi.ArgumentList.Add("--extractor-args");
-            psi.ArgumentList.Add("youtube:player_client=android,web");
             psi.ArgumentList.Add("-f");
             psi.ArgumentList.Add("bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio");
-            psi.ArgumentList.Add("--get-url");
+            psi.ArgumentList.Add("--print");
+            psi.ArgumentList.Add("%(http_headers.User-Agent)s");
+            psi.ArgumentList.Add("--print");
+            psi.ArgumentList.Add("%(url)s");
             psi.ArgumentList.Add($"https://www.youtube.com/watch?v={videoId}");
 
             using var process = Process.Start(psi);
             if (process is null) return null;
 
-            string stdout = await process.StandardOutput.ReadToEndAsync(linked.Token);
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(linked.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(linked.Token);
             await process.WaitForExitAsync(linked.Token);
-            if (process.ExitCode != 0) return null;
 
-            string? resolved = stdout
-                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .FirstOrDefault(line => line.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-                    || line.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+            string stdout = await stdoutTask;
+            string stderr = await stderrTask;
+            if (process.ExitCode != 0)
+            {
+                logger?.LogWarning("yt-dlp failed for {VideoId} (exit {Code}): {Error}",
+                    videoId, process.ExitCode, stderr.Trim());
+                return null;
+            }
 
-            if (string.IsNullOrWhiteSpace(resolved)) return null;
+            string[] lines = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            string? resolvedUrl = lines.FirstOrDefault(line => line.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
 
-            audioUrlCache[videoId] = (resolved, DateTimeOffset.UtcNow.Add(AudioUrlCacheTtl));
-            return resolved;
+            if (string.IsNullOrWhiteSpace(resolvedUrl))
+            {
+                logger?.LogWarning("yt-dlp returned no stream URL for {VideoId}. stderr={Error}", videoId, stderr.Trim());
+                return null;
+            }
+
+            string? userAgent = lines.Length >= 2 && !lines[0].StartsWith("http", StringComparison.OrdinalIgnoreCase) && lines[0] != "NA"
+                ? lines[0]
+                : null;
+
+            var info = new YouTubeAudioStreamInfo(resolvedUrl, userAgent);
+            audioUrlCache[videoId] = (info, DateTimeOffset.UtcNow.Add(AudioUrlCacheTtl));
+            return info;
         }
-        catch
+        catch (Exception ex)
         {
+            logger?.LogWarning("yt-dlp exception for {VideoId}: {Message}", videoId, ex.Message);
             return null;
         }
         finally
