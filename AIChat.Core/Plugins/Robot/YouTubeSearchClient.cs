@@ -12,6 +12,7 @@ public sealed record YouTubeAudioStreamInfo(string Url, string? UserAgent);
 public interface IYouTubeSearchClient
 {
     Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<YouTubeVideoMatch>> SearchMatchesAsync(string query, int limit = 5, CancellationToken cancellationToken = default);
     Task<YouTubeAudioStreamInfo?> ResolveAudioStreamAsync(string videoId, CancellationToken cancellationToken = default);
     void InvalidateAudioUrl(string videoId);
 }
@@ -27,8 +28,15 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
 
     public async Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default)
     {
+        var matches = await SearchMatchesAsync(query, 1, cancellationToken);
+        return matches.Count > 0 ? matches[0] : null;
+    }
+
+    public async Task<IReadOnlyList<YouTubeVideoMatch>> SearchMatchesAsync(string query, int limit = 5, CancellationToken cancellationToken = default)
+    {
         string cleanQuery = CatalogData.Clean(query) ?? "";
-        if (cleanQuery.Length == 0) return null;
+        if (cleanQuery.Length == 0) return [];
+        int maxCount = Math.Clamp(limit, 1, 8);
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(SearchTimeout);
@@ -42,39 +50,46 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
             request.Headers.TryAddWithoutValidation("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7");
 
             using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, linked.Token);
-            if (!response.IsSuccessStatusCode) return null;
+            if (!response.IsSuccessStatusCode) return [];
 
             string html = await response.Content.ReadAsStringAsync(linked.Token);
-            if (string.IsNullOrWhiteSpace(html)) return null;
+            if (string.IsNullOrWhiteSpace(html)) return [];
 
-            string? videoId = null;
-            string? title = null;
+            var results = new List<YouTubeVideoMatch>(maxCount);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
 
-            var rendererMatch = VideoRendererRegex().Match(html);
-            if (rendererMatch.Success)
+            foreach (Match match in VideoRendererRegex().Matches(html))
             {
-                videoId = rendererMatch.Groups[1].Value;
-                title = DecodeJsonString(rendererMatch.Groups[2].Value);
+                string vid = match.Groups[1].Value;
+                if (!seen.Add(vid)) continue;
+                string title = CatalogData.Clean(DecodeJsonString(match.Groups[2].Value)) ?? cleanQuery;
+                results.Add(new YouTubeVideoMatch(
+                    vid,
+                    title,
+                    $"https://www.youtube.com/watch?v={vid}",
+                    $"https://www.youtube.com/embed/{vid}?autoplay=1&rel=0&enablejsapi=1"));
+                if (results.Count >= maxCount) break;
             }
-            else
+
+            if (results.Count == 0)
             {
                 var fallbackMatch = VideoIdFallbackRegex().Match(html);
                 if (fallbackMatch.Success)
-                    videoId = fallbackMatch.Groups[1].Value;
+                {
+                    string vid = fallbackMatch.Groups[1].Value;
+                    results.Add(new YouTubeVideoMatch(
+                        vid,
+                        cleanQuery,
+                        $"https://www.youtube.com/watch?v={vid}",
+                        $"https://www.youtube.com/embed/{vid}?autoplay=1&rel=0&enablejsapi=1"));
+                }
             }
 
-            if (string.IsNullOrWhiteSpace(videoId)) return null;
-
-            string resolvedTitle = CatalogData.Clean(title) ?? cleanQuery;
-            return new YouTubeVideoMatch(
-                videoId,
-                resolvedTitle,
-                $"https://www.youtube.com/watch?v={videoId}",
-                $"https://www.youtube.com/embed/{videoId}?autoplay=1&rel=0&enablejsapi=1");
+            return results;
         }
         catch
         {
-            return null;
+            return [];
         }
     }
 

@@ -22,11 +22,17 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
     public IList<AITool> Tools() => mediaOnly
         ? [
             AIFunctionFactory.Create(PlayMusicAsync, "Robot-PlayMusic"),
+            AIFunctionFactory.Create(PauseMusicAsync, "Robot-PauseMusic"),
+            AIFunctionFactory.Create(ResumeMusicAsync, "Robot-ResumeMusic"),
+            AIFunctionFactory.Create(NextTrackAsync, "Robot-NextTrack"),
             AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
             AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
         ]
         : [
             AIFunctionFactory.Create(PlayMusicAsync, "Robot-PlayMusic"),
+            AIFunctionFactory.Create(PauseMusicAsync, "Robot-PauseMusic"),
+            AIFunctionFactory.Create(ResumeMusicAsync, "Robot-ResumeMusic"),
+            AIFunctionFactory.Create(NextTrackAsync, "Robot-NextTrack"),
             AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
             AIFunctionFactory.Create(SetExpression, "Robot-SetExpression"),
             AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
@@ -58,15 +64,25 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
         if (onStatus is not null)
             await onStatus($"Đang tìm trên YouTube “{cleanQuery}”…");
 
-        YouTubeVideoMatch? video = youtube is not null
-            ? await youtube.SearchFirstAsync(searchQuery, cancellationToken)
-            : null;
+        IReadOnlyList<YouTubeVideoMatch> matches = youtube is not null
+            ? await youtube.SearchMatchesAsync(searchQuery, 5, cancellationToken)
+            : [];
+        YouTubeVideoMatch? video = matches.Count > 0 ? matches[0] : null;
 
         if (video?.VideoId is { } vid && youtube is not null)
         {
             // Warm up yt-dlp audio URL resolution in background while the LLM/TTS response finishes.
             _ = Task.Run(() => youtube.ResolveAudioStreamAsync(vid, CancellationToken.None), CancellationToken.None);
         }
+
+        string? queueJson = matches.Count > 1
+            ? JsonSerializer.Serialize(matches.Select(m => new
+            {
+                videoId = m.VideoId,
+                title = m.Title,
+                youtubeUrl = m.WatchUrl
+            }), JsonSerializerOptions.Web)
+            : null;
 
         var parameters = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
@@ -76,7 +92,8 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
             ["videoId"] = video?.VideoId,
             ["title"] = video?.Title ?? cleanQuery,
             ["youtubeUrl"] = video?.WatchUrl ?? $"https://www.youtube.com/results?search_query={Uri.EscapeDataString(searchQuery)}",
-            ["embedUrl"] = video?.EmbedUrl
+            ["embedUrl"] = video?.EmbedUrl,
+            ["queue"] = queueJson
         };
         actions.Add(new RobotAction("play_music", parameters));
         logger.LogInformation("Robot action queued: play_music Query={Query} VideoId={VideoId}", cleanQuery, video?.VideoId ?? "none");
@@ -92,6 +109,36 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
             title = video?.Title ?? cleanQuery,
             youtubeUrl = parameters["youtubeUrl"]
         }, JsonSerializerOptions.Web);
+    }
+
+    [Description("Pause currently playing music.")]
+    public async Task<JsonElement> PauseMusicAsync()
+    {
+        if (onStatus is not null)
+            await onStatus("Đang tạm dừng nhạc…");
+
+        actions.Add(new RobotAction("pause_music", new Dictionary<string, string?>(StringComparer.Ordinal)));
+        return JsonSerializer.SerializeToElement(new { status = "queued", action = "pause_music" }, JsonSerializerOptions.Web);
+    }
+
+    [Description("Resume paused music playback.")]
+    public async Task<JsonElement> ResumeMusicAsync()
+    {
+        if (onStatus is not null)
+            await onStatus("Đang phát tiếp nhạc…");
+
+        actions.Add(new RobotAction("resume_music", new Dictionary<string, string?>(StringComparer.Ordinal)));
+        return JsonSerializer.SerializeToElement(new { status = "queued", action = "resume_music" }, JsonSerializerOptions.Web);
+    }
+
+    [Description("Skip to the next song in the current music queue.")]
+    public async Task<JsonElement> NextTrackAsync()
+    {
+        if (onStatus is not null)
+            await onStatus("Đang chuyển sang bài tiếp theo…");
+
+        actions.Add(new RobotAction("next_track", new Dictionary<string, string?>(StringComparer.Ordinal)));
+        return JsonSerializer.SerializeToElement(new { status = "queued", action = "next_track" }, JsonSerializerOptions.Web);
     }
 
     [Description("Stop or pause currently playing music or media on the robot.")]

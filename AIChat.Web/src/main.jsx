@@ -27,6 +27,14 @@ import RobotSystemPage from "./RobotSystemPage";
 import SettingsPanel from "./SettingsPanel";
 import ShopsPage from "./ShopsPage";
 import VoiceOrbOverlay from "./VoiceOrbOverlay";
+import {
+  formatCountdown,
+  isTypingTarget,
+  loadSavedReminders,
+  parseMusicAction,
+  playChimeBell,
+  saveReminders
+} from "./robot-helpers";
 import { ProductCards, QuoteDialog } from "./ProductCards";
 import { isSupportedImage, readImage } from "./image-file";
 import { quoteDraftFromMessage } from "./quote-draft";
@@ -247,12 +255,19 @@ function App() {
   const [voicePhase, setVoicePhase] = useState("listening");
   const voiceLevelRef = useRef(0);
   const [chatMusic, setChatMusic] = useState(null);
-  const [chatMusicMode, setChatMusicMode] = useState("audio");
+  const [chatMusicQueue, setChatMusicQueue] = useState([]);
+  const [chatMusicIndex, setChatMusicIndex] = useState(0);
   const [chatMusicNote, setChatMusicNote] = useState("");
+  const [chatReminders, setChatReminders] = useState(() => loadSavedReminders());
+  const [chatReminderNow, setChatReminderNow] = useState(() => Date.now());
+  const [chatReminderAlert, setChatReminderAlert] = useState(null);
   const pendingChatMusicRef = useRef(null);
   const chatAudioPlayerRef = useRef(null);
   const chatMusicBaseVolRef = useRef(1);
   const chatMusicDuckedRef = useRef(false);
+  const chatPttActiveRef = useRef(false);
+  const chatPttTempUnmuteRef = useRef(false);
+  const chatPttSendRef = useRef(false);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceCaption, setVoiceCaption] = useState({ user: "", assistant: "" });
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -364,13 +379,90 @@ function App() {
   }, [postgresConnected]);
 
   useEffect(() => {
+    saveReminders(chatReminders);
+  }, [chatReminders]);
+
+  useEffect(() => {
+    const hasPending = chatReminders.some(item => !item.fired);
+    if (!hasPending) return undefined;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setChatReminderNow(now);
+      setChatReminders(prev => {
+        let changed = false;
+        const firedLabels = [];
+        const next = prev.map(item => {
+          if (!item.fired && item.dueAt <= now) {
+            changed = true;
+            firedLabels.push({ id: item.id, label: item.label });
+            return { ...item, fired: true };
+          }
+          return item;
+        });
+        if (changed && firedLabels.length > 0) {
+          const latest = firedLabels[firedLabels.length - 1];
+          setChatReminderAlert(latest);
+          playChimeBell();
+          if (voiceChatRef.current) {
+            enqueueTts(`Đã đến giờ nhắc nhở: ${latest.label}`, currentSettings.sttLanguage, voiceSessionRef.current ?? sessionKey, currentSettings.ttsModel || undefined);
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [chatReminders]);
+
+  useEffect(() => {
     const el = chatAudioPlayerRef.current;
-    if (!el || !chatMusic || chatMusicMode !== "audio") return;
+    if (!el || !chatMusic) return;
     const shouldDuck = voiceChatActive && voicePhase !== "listening";
     chatMusicDuckedRef.current = shouldDuck;
     const base = chatMusicBaseVolRef.current;
     el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.5)) : base;
-  }, [voiceChatActive, voicePhase, chatMusic, chatMusicMode]);
+  }, [voiceChatActive, voicePhase, chatMusic]);
+
+  useEffect(() => {
+    if (view !== "playground") return undefined;
+    const onKeyDown = e => {
+      if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isTypingTarget(e.target)) return;
+      e.preventDefault();
+      if (voiceChatActive) {
+        if (voiceMutedRef.current) {
+          chatPttTempUnmuteRef.current = true;
+          voiceMutedRef.current = false;
+          setVoiceMuted(false);
+        }
+        return;
+      }
+      if (!recording && !transcribing && !requests.current.has(sessionKey) && !chatPttActiveRef.current) {
+        chatPttActiveRef.current = true;
+        chatPttSendRef.current = true;
+        toggleRecording();
+      }
+    };
+    const onKeyUp = e => {
+      if (e.code !== "Space") return;
+      if (chatPttTempUnmuteRef.current) {
+        chatPttTempUnmuteRef.current = false;
+        voiceMutedRef.current = true;
+        setVoiceMuted(true);
+      }
+      if (chatPttActiveRef.current) {
+        chatPttActiveRef.current = false;
+        if (recorderRef.current?.state === "recording") {
+          recorderRef.current.stop();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [view, voiceChatActive, recording, transcribing, sessionKey]);
 
   useEffect(() => {
     return () => {
@@ -611,21 +703,34 @@ function App() {
         for (const act of actions) {
           const p = act?.parameters ?? {};
           if (act.type === "play_music") {
-            const track = {
-              videoId: p.videoId || "",
-              title: p.title || p.query || "Nhạc YouTube",
-              youtubeUrl: p.youtubeUrl || (p.query ? `https://www.youtube.com/results?search_query=${encodeURIComponent(p.query)}` : "https://www.youtube.com")
-            };
+            const parsed = parseMusicAction(p);
             if (deferMusic) {
-              pendingChatMusicRef.current = track;
+              pendingChatMusicRef.current = parsed;
             } else {
-              setChatMusicMode("audio");
+              setChatMusicQueue(parsed.queue);
+              setChatMusicIndex(0);
               setChatMusicNote("");
-              setChatMusic(track);
+              setChatMusic(parsed.track);
             }
+          } else if (act.type === "pause_music") {
+            chatAudioPlayerRef.current?.pause();
+          } else if (act.type === "resume_music") {
+            chatAudioPlayerRef.current?.play()?.catch(() => {});
+          } else if (act.type === "next_track") {
+            playNextChatTrack();
           } else if (act.type === "stop_media") {
             pendingChatMusicRef.current = null;
             setChatMusic(null);
+            setChatMusicQueue([]);
+            setChatMusicIndex(0);
+            setChatMusicNote("");
+          } else if (act.type === "set_reminder") {
+            const sec = Math.max(5, Math.min(86400, Number(p.afterSeconds) || (Number(p.afterMinutes) || 1) * 60));
+            const id = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `rem-${Date.now()}-${Math.random()}`;
+            setChatReminders(prev => [
+              ...prev,
+              { id, label: p.label || "Nhắc nhở", totalSeconds: sec, dueAt: Date.now() + sec * 1000, fired: false }
+            ]);
           }
         }
       }
@@ -678,6 +783,18 @@ function App() {
     attachImageFile(image);
   }
 
+  function playNextChatTrack() {
+    if (chatMusicQueue.length === 0) return;
+    const nextIdx = chatMusicIndex + 1;
+    if (nextIdx >= chatMusicQueue.length) {
+      setChatMusicNote("Đã phát hết danh sách nhạc.");
+      return;
+    }
+    setChatMusicIndex(nextIdx);
+    setChatMusicNote("");
+    setChatMusic(chatMusicQueue[nextIdx]);
+  }
+
   async function toggleRecording() {
     if (requests.current.has(sessionKey) || transcribing) return;
     if (recording) {
@@ -721,8 +838,14 @@ function App() {
           const file = new File([blob], `voice-${Date.now()}.${ext}`, { type });
           const result = await transcribeAudio(file, { language: targetLanguage });
           const spoken = (result.text ?? "").trim();
+          const shouldAutoSend = chatPttSendRef.current;
+          chatPttSendRef.current = false;
           if (!spoken) {
             updateSession(targetSession, { status: "Không nghe rõ nội dung. Hãy thử nói lại." });
+            return;
+          }
+          if (shouldAutoSend) {
+            await sendMessageRef.current?.(spoken);
             return;
           }
           setSessions(previous => {
@@ -826,9 +949,11 @@ function App() {
           updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
         }
         if (pendingChatMusicRef.current) {
-          setChatMusicMode("audio");
+          const { track, queue } = pendingChatMusicRef.current;
+          setChatMusicQueue(queue);
+          setChatMusicIndex(0);
           setChatMusicNote("");
-          setChatMusic(pendingChatMusicRef.current);
+          setChatMusic(track);
           pendingChatMusicRef.current = null;
         }
       }
@@ -1252,64 +1377,88 @@ function App() {
         </div>}
       </div>
       <footer className="composer-wrap">
+        {chatReminderAlert && (
+          <div className="chat-music-bar">
+            <div className="robot-reminder-alert" role="status">
+              <span>🔔 <strong>Hết giờ nhắc nhở:</strong> {chatReminderAlert.label}</span>
+              <button type="button" className="chip" onClick={() => setChatReminderAlert(null)}>Đã hiểu</button>
+            </div>
+          </div>
+        )}
+        {chatReminders.length > 0 && (
+          <div className="chat-music-bar">
+            <div className="robot-reminders-list">
+              {chatReminders.map(rem => {
+                const leftSec = Math.max(0, Math.ceil((rem.dueAt - chatReminderNow) / 1000));
+                return (
+                  <span key={rem.id} className={`robot-reminder-chip${rem.fired ? " fired" : ""}`}>
+                    <span>{rem.fired ? "✅" : "⏳"} <strong>{rem.label}</strong></span>
+                    <span className="robot-reminder-time">{rem.fired ? "Đã nhắc" : formatCountdown(leftSec)}</span>
+                    <button
+                      type="button"
+                      className="robot-reminder-del"
+                      title="Xóa"
+                      onClick={() => setChatReminders(prev => prev.filter(x => x.id !== rem.id))}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
         {chatMusic && (
           <div className="chat-music-bar">
             <div className="chat-music-head">
               <span className="robot-music-badge">
-                {chatMusicMode === "audio" ? "🎵 Đang phát" : "▶ YouTube"}
+                🎵 Đang phát ({chatMusicIndex + 1}/{Math.max(1, chatMusicQueue.length)})
               </span>
               <strong className="chat-music-title">{chatMusic.title}</strong>
               <div className="chat-music-actions">
-                {chatMusic.videoId && (
-                  <button
-                    type="button"
-                    className="chip"
-                    onClick={() => {
-                      setChatMusicNote("");
-                      setChatMusicMode(m => m === "audio" ? "video" : "audio");
-                    }}
-                  >
-                    {chatMusicMode === "audio" ? "Video" : "Audio"}
+                {chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length && (
+                  <button type="button" className="chip" onClick={playNextChatTrack}>
+                    Bài sau ⏭
                   </button>
                 )}
                 {chatMusic.youtubeUrl && (
                   <a className="chip" href={chatMusic.youtubeUrl} target="_blank" rel="noreferrer">YouTube</a>
                 )}
-                <button type="button" className="chip danger" onClick={() => setChatMusic(null)}>Dừng</button>
+                <button
+                  type="button"
+                  className="chip danger"
+                  onClick={() => {
+                    setChatMusic(null);
+                    setChatMusicQueue([]);
+                    setChatMusicIndex(0);
+                    setChatMusicNote("");
+                  }}
+                >
+                  Dừng
+                </button>
               </div>
             </div>
-            {chatMusic.videoId && (
-              chatMusicMode === "audio" ? (
-                <audio
-                  ref={chatAudioPlayerRef}
-                  key={`chat-aud-${chatMusic.videoId}`}
-                  className="robot-audio-player"
-                  controls
-                  autoPlay
-                  src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
-                  onVolumeChange={e => {
-                    if (!chatMusicDuckedRef.current) {
-                      chatMusicBaseVolRef.current = e.currentTarget.volume;
-                    }
-                  }}
-                  onError={() => {
-                    setChatMusicNote("Audio VPS chưa lấy được luồng — tự chuyển sang YouTube Video.");
-                    setChatMusicMode("video");
-                  }}
-                />
-              ) : (
-                <>
-                  {chatMusicNote && <p className="panel-muted">{chatMusicNote}</p>}
-                  <iframe
-                    key={`chat-vid-${chatMusic.videoId}`}
-                    className="chat-yt-frame"
-                    src={`https://www.youtube.com/embed/${chatMusic.videoId}?autoplay=1&rel=0`}
-                    title={chatMusic.title}
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                  />
-                </>
-              )
+            {chatMusicNote && <p className="panel-muted">{chatMusicNote}</p>}
+            {chatMusic.videoId ? (
+              <audio
+                ref={chatAudioPlayerRef}
+                key={`chat-aud-${chatMusic.videoId}`}
+                className="robot-audio-player"
+                controls
+                autoPlay
+                src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
+                onEnded={playNextChatTrack}
+                onVolumeChange={e => {
+                  if (!chatMusicDuckedRef.current) {
+                    chatMusicBaseVolRef.current = e.currentTarget.volume;
+                  }
+                }}
+                onError={() => {
+                  setChatMusicNote("Không tải được audio từ VPS cho bài này — bấm “YouTube” hoặc “Bài sau”.");
+                }}
+              />
+            ) : (
+              <p className="panel-muted">Chưa lấy được luồng audio trực tiếp; bấm “YouTube” để nghe ngay.</p>
             )}
           </div>
         )}
