@@ -260,6 +260,8 @@ internal static class WebChat
             .AddEndpointFilter(RequireWidgetOriginAsync);
         var ttsEndpoint = app.MapPost("/api/chat/tts", SynthesizeSpeechAsync)
             .AddEndpointFilter(RequireWidgetOriginAsync);
+        app.MapGet("/api/chat/tts/voices", ListTtsVoicesAsync)
+            .AddEndpointFilter(RequireWidgetOriginAsync);
         var chatEndpoint = app.MapPost("/api/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
                 ReplyAsync(request, http, replies, robotProfile: false))
             .AddEndpointFilter(RequireWidgetOriginAsync);
@@ -1276,6 +1278,42 @@ internal static class WebChat
     }
 
     public sealed record TtsRequest(string? Input, string? Model = null, string? Language = null);
+
+    private static async Task<IResult> ListTtsVoicesAsync(HttpContext http, CancellationToken token)
+    {
+        string? voicesUrl = CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
+            ?? "https://colab.trungvudev.xyz/v1/audio/voices";
+        if (string.IsNullOrWhiteSpace(voicesUrl))
+            return Results.Ok(new { voices = Array.Empty<object>() });
+
+        try
+        {
+            var client = http.RequestServices.GetRequiredService<HttpClient>();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
+            linked.CancelAfter(TimeSpan.FromSeconds(3));
+            using var res = await client.GetAsync(voicesUrl, linked.Token);
+            if (!res.IsSuccessStatusCode)
+                return Results.Ok(new { voices = Array.Empty<object>() });
+
+            using var doc = await JsonDocument.ParseAsync(await res.Content.ReadAsStreamAsync(linked.Token), cancellationToken: linked.Token);
+            if (doc.RootElement.TryGetProperty("voices", out var voicesEl) && voicesEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<object>();
+                foreach (var item in voicesEl.EnumerateArray())
+                {
+                    string? id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                    string? desc = item.TryGetProperty("description", out var descEl) ? descEl.GetString() : null;
+                    string? model = item.TryGetProperty("model", out var modelEl) ? modelEl.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(model))
+                        list.Add(new { id = id ?? model, description = desc ?? id ?? model, model });
+                }
+                return Results.Ok(new { voices = list });
+            }
+        }
+        catch { /* Return empty when Colab tunnel is offline. */ }
+
+        return Results.Ok(new { voices = Array.Empty<object>() });
+    }
 
     private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies, bool robotProfile)
     {

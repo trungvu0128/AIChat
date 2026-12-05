@@ -442,6 +442,13 @@ export async function synthesizeSpeech(input, { model, language, signal } = {}) 
   return await response.blob();
 }
 
+export async function fetchTtsVoices(signal) {
+  const response = await fetch("/api/chat/tts/voices", { signal: signal ?? AbortSignal.timeout(4000) });
+  if (!response.ok) return [];
+  const data = await response.json().catch(() => null);
+  return Array.isArray(data?.voices) ? data.voices : [];
+}
+
 export function stripMarkdownForSpeech(text) {
   return String(text ?? "")
     .replace(/```[\s\S]*?```/g, " ")

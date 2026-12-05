@@ -7,6 +7,7 @@ import {
   defaultChatSettings,
   deleteShop,
   fetchShops,
+  fetchTtsVoices,
   importShopCatalog,
   previewPrompt,
   queryCatalogPlayground,
@@ -179,7 +180,42 @@ export default function SettingsPanel({
   const postgresConnected = Boolean(capabilities?.postgres?.connected);
   const [ttsBusy, setTtsBusy] = useState(false);
   const [ttsError, setTtsError] = useState("");
+  const [colabVoices, setColabVoices] = useState([]);
+  const [voicesBusy, setVoicesBusy] = useState(false);
   const ttsPreviewAudioRef = useRef(null);
+
+  async function refreshColabVoices(signal) {
+    if (!ttsAvailable) return;
+    setVoicesBusy(true);
+    try {
+      const list = await fetchTtsVoices(signal);
+      setColabVoices(list);
+    } catch { /* Ignore when Colab is offline. */ }
+    finally {
+      setVoicesBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!ttsAvailable) return;
+    const controller = new AbortController();
+    refreshColabVoices(controller.signal);
+    return () => controller.abort();
+  }, [ttsAvailable]);
+
+  const colabOptions = [
+    { value: "selfhosted-tts/vieneu-tts", label: "VieNeu-TTS — Mặc định (Google Colab)" },
+    ...colabVoices
+      .filter(v => v?.model && v.model !== "selfhosted-tts/vieneu-tts")
+      .map(v => ({
+        value: v.model,
+        label: v.description && v.description !== v.id ? `${v.id} — ${v.description}` : v.id
+      }))
+  ];
+  const allPresetValues = new Set([
+    ...TTS_PRESET_VALUES,
+    ...colabOptions.map(o => o.value)
+  ]);
   const catalogInfo = capabilities?.catalog;
   const selectedShop = shops.find(shop => shop.siteKey === activeSettings.siteKey) ?? null;
   const availableCategories = selectedShop ? (selectedShop.categories ?? []) : (catalogInfo?.categories ?? []);
@@ -680,7 +716,7 @@ export default function SettingsPanel({
           value={
             !activeSettings.ttsModel
               ? ""
-              : TTS_PRESET_VALUES.has(activeSettings.ttsModel)
+              : allPresetValues.has(activeSettings.ttsModel)
                 ? activeSettings.ttsModel
                 : "__custom__"
           }
@@ -688,10 +724,15 @@ export default function SettingsPanel({
           onChange={event => {
             const val = event.target.value;
             setTtsError("");
-            updateSetting({ ttsModel: val === "__custom__" ? (TTS_PRESET_VALUES.has(activeSettings.ttsModel) || !activeSettings.ttsModel ? "el/eleven_flash_v2_5/" : activeSettings.ttsModel) : val });
+            updateSetting({ ttsModel: val === "__custom__" ? (allPresetValues.has(activeSettings.ttsModel) || !activeSettings.ttsModel ? "el/eleven_flash_v2_5/" : activeSettings.ttsModel) : val });
           }}
         >
           <option value="">Mặc định hệ thống ({capabilities?.ttsModel ?? "edge-tts/vi-VN-HoaiMyNeural"})</option>
+          <optgroup label="VieNeu-TTS (Google Colab Pro · tự fallback về Edge TTS)">
+            {colabOptions.map(opt => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </optgroup>
           {TTS_VOICE_GROUPS.map(group => (
             <optgroup key={group.label} label={group.label}>
               {group.options.map(opt => (
@@ -701,7 +742,7 @@ export default function SettingsPanel({
           ))}
           <option value="__custom__">Tùy chỉnh (Combo 9router / ElevenLabs / Voice ID)</option>
         </select>
-        {activeSettings.ttsModel && !TTS_PRESET_VALUES.has(activeSettings.ttsModel) && (
+        {activeSettings.ttsModel && !allPresetValues.has(activeSettings.ttsModel) && (
           <input
             type="text"
             value={activeSettings.ttsModel}
@@ -742,6 +783,14 @@ export default function SettingsPanel({
             }}
           >
             {ttsBusy ? "Đang tạo giọng…" : "Nghe thử giọng"}
+          </button>
+          <button
+            type="button"
+            className="chip"
+            disabled={!ttsAvailable || voicesBusy}
+            onClick={() => refreshColabVoices()}
+          >
+            {voicesBusy ? "Đang tải giọng…" : "Làm mới giọng Colab"}
           </button>
         </div>
         {ttsError && <p className="panel-error" role="alert">{ttsError}</p>}
