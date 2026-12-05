@@ -73,9 +73,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [error, setError] = useState("");
   const [robotSpeak, setRobotSpeak] = useState(true);
   const [robotRecording, setRobotRecording] = useState(false);
+  const [robotTranscribing, setRobotTranscribing] = useState(false);
   const [robotSpeaking, setRobotSpeaking] = useState(false);
   const [robotVoiceOpen, setRobotVoiceOpen] = useState(false);
   const [robotVoicePhase, setRobotVoicePhase] = useState("listening");
+  const [robotVoiceStatus, setRobotVoiceStatus] = useState("");
   const robotVoiceLevelRef = useRef(0);
   const [robotVoiceMuted, setRobotVoiceMuted] = useState(false);
   const [robotVoiceCaption, setRobotVoiceCaption] = useState({ user: "", assistant: "" });
@@ -91,6 +93,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const pendingMusicRef = useRef(null);
   const robotRecorderRef = useRef(null);
   const robotAudioRef = useRef(null);
+  const robotSpeakingRef = useRef(false);
   const ttsAbortRef = useRef(null);
   const robotVoiceRef = useRef(false);
   const robotVoiceMutedRef = useRef(false);
@@ -335,11 +338,14 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     ttsAbortRef.current = null;
     if (robotAudioRef.current) {
       try {
+        robotAudioRef.current.onended = null;
+        robotAudioRef.current.onerror = null;
         robotAudioRef.current.pause();
+        robotAudioRef.current.currentTime = 0;
         if (robotAudioRef.current.src?.startsWith("blob:")) URL.revokeObjectURL(robotAudioRef.current.src);
-        robotAudioRef.current.removeAttribute("src");
       } catch { /* Ignore audio stop errors. */ }
     }
+    robotSpeakingRef.current = false;
     setRobotSpeaking(false);
   }
 
@@ -349,6 +355,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     stopRobotSpeech();
     const ac = new AbortController();
     ttsAbortRef.current = ac;
+    robotSpeakingRef.current = true;
     setRobotSpeaking(true);
     if (robotVoiceRef.current) setRobotVoicePhase("speaking");
     try {
@@ -359,12 +366,14 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       audio.src = url;
       audio.onended = () => {
         URL.revokeObjectURL(url);
+        robotSpeakingRef.current = false;
         setRobotSpeaking(false);
         if (robotVoiceRef.current) setRobotVoicePhase("listening");
         onDone?.();
       };
       audio.onerror = () => {
         URL.revokeObjectURL(url);
+        robotSpeakingRef.current = false;
         setRobotSpeaking(false);
         if (robotVoiceRef.current) setRobotVoicePhase("listening");
         onDone?.();
@@ -372,6 +381,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       await audio.play();
     } catch (err) {
       if (err?.name !== "AbortError") setError(err?.message || "Không phát được giọng nói Robot.");
+      robotSpeakingRef.current = false;
       setRobotSpeaking(false);
       if (robotVoiceRef.current) setRobotVoicePhase("listening");
       onDone?.();
@@ -482,6 +492,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotVoiceMutedRef.current = false;
       setRobotVoiceMuted(false);
       setRobotVoicePhase("listening");
+      setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
       setRobotVoiceCaption({ user: "", assistant: "" });
       setRobotVoiceOpen(true);
 
@@ -490,7 +501,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
       src.connect(analyser);
+      analyser.connect(silentGain);
+      silentGain.connect(ctx.destination);
       const samples = new Float32Array(analyser.fftSize);
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
 
@@ -524,21 +539,28 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           const blob = new Blob(chunks, { type });
           if (!okTicks || blob.size < 800) {
             setRobotVoicePhase("listening");
+            setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
             return;
           }
           const sttAc = new AbortController();
           robotVoiceSttAbortRef.current = sttAc;
           setRobotVoicePhase("thinking");
+          setRobotVoiceStatus("Đang nhận diện giọng nói…");
           try {
             const file = new File([blob], `robot-voice-${Date.now()}.${ext}`, { type });
             const res = await transcribeAudio(file, { language: "vi", signal: sttAc.signal });
             if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
             const spoken = (res.text ?? "").trim();
-            if (spoken) await runRobotVoiceTurn(spoken);
-            else setRobotVoicePhase("listening");
+            if (spoken) {
+              await runRobotVoiceTurn(spoken);
+            } else {
+              setRobotVoicePhase("listening");
+              setRobotVoiceStatus("Không nghe rõ chữ — mời bạn nói lại…");
+            }
           } catch (err) {
             if (err?.name !== "AbortError" && robotVoiceRef.current) {
               setRobotVoicePhase("listening");
+              setRobotVoiceStatus(err?.message || "Lỗi nhận diện giọng nói.");
             }
           } finally {
             if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
@@ -546,6 +568,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         };
         rec.start(100);
         setRobotVoicePhase("recording");
+        setRobotVoiceStatus("Đang nghe bạn nói…");
       };
 
       robotVoiceVadRef.current = setInterval(() => {
@@ -561,7 +584,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
-        const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
+        const playing = robotSpeakingRef.current;
         const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
         robotVoiceLevelRef.current = playing ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !playing && !aiBusy && rms < 0.03) {
@@ -641,10 +664,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   }, [robotReminders, robotSpeak]);
 
   async function toggleRobotMic() {
+    if (robotTranscribing) return;
     if (robotRecording) {
       robotRecorderRef.current?.stop();
       return;
     }
+    setError("");
     stopRobotSpeech();
     warmupVoiceEngine();
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
@@ -652,7 +677,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
       const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       const chunks = [];
@@ -665,18 +690,28 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         const type = rec.mimeType || "audio/webm";
         const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
         const blob = new Blob(chunks, { type });
-        if (blob.size < 1500) return;
+        if (blob.size < 400) {
+          setError("Chưa thu được âm thanh. Hãy giữ nút nói lâu hơn một chút.");
+          return;
+        }
+        setRobotTranscribing(true);
         setPendingStatus("Đang nhận diện giọng nói…");
         try {
           const file = new File([blob], `robot-${Date.now()}.${ext}`, { type });
           const res = await transcribeAudio(file, { language: "vi" });
           const spoken = (res.text ?? "").trim();
-          if (spoken) await sendRobotCommand(spoken);
+          if (spoken) {
+            await sendRobotCommand(spoken);
+          } else {
+            setError("Không nghe rõ nội dung. Hãy thử nói lại.");
+          }
         } catch (err) {
           setError(err?.message || "Lỗi nhận diện giọng nói.");
+        } finally {
+          setRobotTranscribing(false);
         }
       };
-      rec.start();
+      rec.start(100);
       setRobotRecording(true);
     } catch {
       setError("Không mở được micro.");
@@ -919,7 +954,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   )}
                 </div>
               ))}
-              {busy && (
+              {(busy || robotTranscribing) && (
                 <div className="robot-turn assistant">
                   <div className="robot-turn-role">Robot TTS</div>
                   <div className="robot-turn-text">{pendingText || pendingStatus || "Đang xử lý…"}</div>
@@ -939,10 +974,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
               <button
                 type="button"
                 className={`chip${robotRecording ? " danger" : ""}`}
-                disabled={busy || (capabilities !== null && !capabilities.sttAvailable)}
+                disabled={busy || robotTranscribing || (capabilities !== null && !capabilities.sttAvailable)}
                 onClick={toggleRobotMic}
               >
-                {robotRecording ? "Dừng mic" : "Nói mic"}
+                {robotTranscribing ? "Đang nhận…" : robotRecording ? "Dừng mic" : "Nói mic"}
               </button>
               {busy ? (
                 <button type="button" className="chip" onClick={() => abortRef.current?.abort()}>Dừng</button>
@@ -1113,6 +1148,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         levelRef={robotVoiceLevelRef}
         muted={robotVoiceMuted}
         title="Robot Voice"
+        statusText={robotVoiceStatus}
         userText={robotVoiceCaption.user}
         assistantText={robotVoiceCaption.assistant}
         onToggleMute={() => {
