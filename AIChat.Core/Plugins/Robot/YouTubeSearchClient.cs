@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -8,11 +10,17 @@ public sealed record YouTubeVideoMatch(string VideoId, string Title, string Watc
 public interface IYouTubeSearchClient
 {
     Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default);
+    Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken cancellationToken = default);
+    void InvalidateAudioUrl(string videoId);
 }
 
 public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTubeSearchClient
 {
     private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan YtDlpTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan AudioUrlCacheTtl = TimeSpan.FromMinutes(20);
+
+    private readonly ConcurrentDictionary<string, (string Url, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
 
     public async Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default)
     {
@@ -67,6 +75,63 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
         }
     }
 
+    public async Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(videoId) || !VideoIdExactRegex().IsMatch(videoId))
+            return null;
+
+        var now = DateTimeOffset.UtcNow;
+        if (audioUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > now)
+            return cached.Url;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(YtDlpTimeout);
+
+        try
+        {
+            var psi = new ProcessStartInfo("yt-dlp")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("--no-playlist");
+            psi.ArgumentList.Add("--no-warnings");
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
+            psi.ArgumentList.Add("--get-url");
+            psi.ArgumentList.Add($"https://www.youtube.com/watch?v={videoId}");
+
+            using var process = Process.Start(psi);
+            if (process is null) return null;
+
+            string stdout = await process.StandardOutput.ReadToEndAsync(linked.Token);
+            await process.WaitForExitAsync(linked.Token);
+            if (process.ExitCode != 0) return null;
+
+            string? resolved = stdout
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .FirstOrDefault(line => line.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                    || line.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+
+            if (string.IsNullOrWhiteSpace(resolved)) return null;
+
+            audioUrlCache[videoId] = (resolved, now.Add(AudioUrlCacheTtl));
+            return resolved;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void InvalidateAudioUrl(string videoId)
+    {
+        if (!string.IsNullOrWhiteSpace(videoId))
+            audioUrlCache.TryRemove(videoId, out _);
+    }
+
     private static string? DecodeJsonString(string raw)
     {
         try
@@ -84,4 +149,7 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
 
     [GeneratedRegex("\"videoId\":\"([a-zA-Z0-9_-]{11})\"")]
     private static partial Regex VideoIdFallbackRegex();
+
+    [GeneratedRegex("^[a-zA-Z0-9_-]{11}$")]
+    private static partial Regex VideoIdExactRegex();
 }

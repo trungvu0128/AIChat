@@ -19,6 +19,22 @@ RUN dotnet publish AIChat/AIChat.csproj -c Release -o /app/publish --no-restore
 # Stage 3: Lean runtime image serving both API and static frontend on port 5074
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl ffmpeg unzip \
+    && arch="$(uname -m)" \
+    && if [ "$arch" = "aarch64" ]; then \
+         yt_bin="yt-dlp_linux_aarch64"; deno_zip="deno-aarch64-unknown-linux-gnu.zip"; \
+       else \
+         yt_bin="yt-dlp_linux"; deno_zip="deno-x86_64-unknown-linux-gnu.zip"; \
+       fi \
+    && curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${yt_bin}" -o /usr/local/bin/yt-dlp \
+    && chmod a+rx /usr/local/bin/yt-dlp \
+    && curl -fsSL "https://github.com/denoland/deno/releases/latest/download/${deno_zip}" -o /tmp/deno.zip \
+    && unzip -q /tmp/deno.zip -d /usr/local/bin \
+    && chmod a+rx /usr/local/bin/deno \
+    && rm -rf /tmp/deno.zip /var/lib/apt/lists/*
+
 COPY --from=api-build /app/publish ./
 COPY --from=web-build /src/AIChat.Web/dist ./wwwroot
 

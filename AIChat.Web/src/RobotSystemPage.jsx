@@ -80,6 +80,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotVoiceMuted, setRobotVoiceMuted] = useState(false);
   const [robotVoiceCaption, setRobotVoiceCaption] = useState({ user: "", assistant: "" });
   const [robotMusic, setRobotMusic] = useState(null);
+  const [robotMusicMode, setRobotMusicMode] = useState("audio");
   const [robotReminders, setRobotReminders] = useState([]);
   const [reminderNow, setReminderNow] = useState(() => Date.now());
   const [reminderAlert, setReminderAlert] = useState(null);
@@ -283,6 +284,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
   function flushPendingMusic() {
     if (pendingMusicRef.current) {
+      setRobotMusicMode("audio");
       setRobotMusic(pendingMusicRef.current);
       pendingMusicRef.current = null;
     }
@@ -310,8 +312,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           artist: p.artist || "",
           youtubeUrl: p.youtubeUrl || (p.query ? `https://www.youtube.com/results?search_query=${encodeURIComponent(p.query)}` : "https://www.youtube.com")
         };
-        if (deferMusic) pendingMusicRef.current = track;
-        else setRobotMusic(track);
+        if (deferMusic) {
+          pendingMusicRef.current = track;
+        } else {
+          setRobotMusicMode("audio");
+          setRobotMusic(track);
+        }
       } else if (act.type === "stop_media") {
         pendingMusicRef.current = null;
         setRobotMusic(null);
@@ -787,10 +793,21 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
               <div className="robot-music-card">
                 <div className="robot-music-head">
                   <div className="robot-music-info">
-                    <span className="robot-music-badge">▶ Đang phát YouTube</span>
+                    <span className="robot-music-badge">
+                      {robotMusicMode === "audio" ? "🎵 Audio (yt-dlp)" : "▶ Video YouTube"}
+                    </span>
                     <strong>{robotMusic.title}</strong>
                   </div>
                   <div className="panel-actions">
+                    {robotMusic.videoId && (
+                      <button
+                        type="button"
+                        className="chip"
+                        onClick={() => setRobotMusicMode(m => m === "audio" ? "video" : "audio")}
+                      >
+                        {robotMusicMode === "audio" ? "Xem video" : "Nghe audio"}
+                      </button>
+                    )}
                     {robotMusic.youtubeUrl && (
                       <a className="chip" href={robotMusic.youtubeUrl} target="_blank" rel="noreferrer">Mở YouTube</a>
                     )}
@@ -798,14 +815,25 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   </div>
                 </div>
                 {robotMusic.videoId ? (
-                  <iframe
-                    key={robotMusic.videoId}
-                    className="robot-yt-frame"
-                    src={`https://www.youtube.com/embed/${robotMusic.videoId}?autoplay=1&rel=0`}
-                    title={robotMusic.title}
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                  />
+                  robotMusicMode === "audio" ? (
+                    <audio
+                      key={`aud-${robotMusic.videoId}`}
+                      className="robot-audio-player"
+                      controls
+                      autoPlay
+                      src={`/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`}
+                      onError={() => setRobotMusicMode("video")}
+                    />
+                  ) : (
+                    <iframe
+                      key={`vid-${robotMusic.videoId}`}
+                      className="robot-yt-frame"
+                      src={`https://www.youtube.com/embed/${robotMusic.videoId}?autoplay=1&rel=0`}
+                      title={robotMusic.title}
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                  )
                 ) : (
                   <p className="panel-muted">Chưa nhúng trực tiếp được video; bấm “Mở YouTube” để phát ngay.</p>
                 )}
@@ -1006,6 +1034,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                           const checked = formSiteKeys.includes(shop.siteKey);
                           function flushPendingMusic() {
     if (pendingMusicRef.current) {
+      setRobotMusicMode("audio");
       setRobotMusic(pendingMusicRef.current);
       pendingMusicRef.current = null;
     }
@@ -1033,8 +1062,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           artist: p.artist || "",
           youtubeUrl: p.youtubeUrl || (p.query ? `https://www.youtube.com/results?search_query=${encodeURIComponent(p.query)}` : "https://www.youtube.com")
         };
-        if (deferMusic) pendingMusicRef.current = track;
-        else setRobotMusic(track);
+        if (deferMusic) {
+          pendingMusicRef.current = track;
+        } else {
+          setRobotMusicMode("audio");
+          setRobotMusic(track);
+        }
       } else if (act.type === "stop_media") {
         pendingMusicRef.current = null;
         setRobotMusic(null);

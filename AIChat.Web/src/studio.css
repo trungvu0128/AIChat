@@ -1195,6 +1195,12 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   background: #000;
 }
 
+.robot-audio-player {
+  width: 100%;
+  height: 40px;
+  border-radius: 8px;
+}
+
 .robot-reminders-panel {
   display: grid;
   gap: 8px;

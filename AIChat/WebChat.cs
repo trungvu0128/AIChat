@@ -275,6 +275,8 @@ internal static class WebChat
         var robotEndpoint = app.MapPost("/api/robot/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
                 ReplyAsync(request, http, replies, robotProfile: true))
             .AddEndpointFilter(RequireWidgetOriginAsync);
+        app.MapGet("/api/robot/youtube-audio/{videoId}", RobotYouTubeAudioAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
         if (security.RateLimitEnabled)
         {
             sttEndpoint.RequireRateLimiting("expensive");
@@ -1185,6 +1187,49 @@ internal static class WebChat
             images = plugin.Images,
             sources = plugin.Sources
         });
+    }
+
+    private static async Task<IResult> RobotYouTubeAudioAsync(string videoId, HttpContext http,
+        IYouTubeSearchClient youtube, HttpClient httpClient, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(videoId) || videoId.Length != 11
+            || videoId.Any(c => !(char.IsLetterOrDigit(c) || c == '-' || c == '_')))
+        {
+            return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
+        }
+
+        string? streamUrl = await youtube.ResolveAudioUrlAsync(videoId, token);
+        if (string.IsNullOrWhiteSpace(streamUrl))
+        {
+            return Results.Json(new { error = "yt-dlp chưa lấy được luồng âm thanh cho video này." },
+                statusCode: StatusCodes.Status502BadGateway);
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
+        request.Headers.TryAddWithoutValidation("User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        if (http.Request.Headers.TryGetValue("Range", out var rangeVal) && !string.IsNullOrWhiteSpace(rangeVal.ToString()))
+            request.Headers.TryAddWithoutValidation("Range", rangeVal.ToString());
+
+        using var upstream = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (!upstream.IsSuccessStatusCode)
+        {
+            youtube.InvalidateAudioUrl(videoId);
+            return Results.Json(new { error = "Không tải được luồng âm thanh YouTube." },
+                statusCode: StatusCodes.Status502BadGateway);
+        }
+
+        http.Response.StatusCode = (int)upstream.StatusCode;
+        http.Response.ContentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+        if (upstream.Content.Headers.ContentLength is { } len)
+            http.Response.ContentLength = len;
+        if (upstream.Content.Headers.ContentRange is { } range)
+            http.Response.Headers.ContentRange = range.ToString();
+        http.Response.Headers.AcceptRanges = "bytes";
+
+        await using var stream = await upstream.Content.ReadAsStreamAsync(token);
+        await stream.CopyToAsync(http.Response.Body, token);
+        return Results.Empty;
     }
 
     private static async Task<IResult> TranscribeAsync(HttpContext http, ILoggerFactory loggers, CancellationToken token)
