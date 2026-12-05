@@ -20,12 +20,64 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
     public IReadOnlyList<CatalogImage> Images => images;
     public string? Fallback { get; private set; }
 
-    public IList<AITool> Tools() => [AIFunctionFactory.Create(SearchWeb, "Web-SearchWeb")];
+    public IList<AITool> Tools() =>
+    [
+        AIFunctionFactory.Create(SearchWeb, "Web-SearchWeb"),
+        AIFunctionFactory.Create(GetCryptoPrice, "Web-GetCryptoPrice")
+    ];
+
+    [Description("Get the real-time market price (USD) and 24h change of a cryptocurrency such as BTC, ETH, SOL, BNB, XRP, DOGE.")]
+    public async Task<JsonElement> GetCryptoPrice(
+        string symbol = "BTC",
+        CancellationToken cancellationToken = default)
+    {
+        string cleanSymbol = new string((symbol ?? "BTC").Trim().ToUpperInvariant().Where(char.IsLetterOrDigit).ToArray());
+        if (cleanSymbol.Length is 0 or > 12)
+            return JsonSerializer.SerializeToElement(new { status = "invalid_symbol" }, JsonSerializerOptions.Web);
+
+        string pair = cleanSymbol.EndsWith("USDT", StringComparison.Ordinal) ? cleanSymbol : $"{cleanSymbol}USDT";
+        if (onStatus is not null)
+            await onStatus($"Đang lấy giá {cleanSymbol} trực tiếp…");
+
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            using var res = await http.GetAsync($"https://api.binance.com/api/v3/ticker/24hr?symbol={pair}", cancellationToken);
+            if (!res.IsSuccessStatusCode)
+            {
+                return JsonSerializer.SerializeToElement(new { status = "unavailable", symbol = cleanSymbol }, JsonSerializerOptions.Web);
+            }
+            using var doc = await JsonDocument.ParseAsync(await res.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+            var root = doc.RootElement;
+            string? lastPrice = root.TryGetProperty("lastPrice", out var lp) ? lp.GetString() : null;
+            string? changePct = root.TryGetProperty("priceChangePercent", out var cp) ? cp.GetString() : null;
+            string? high24h = root.TryGetProperty("highPrice", out var hp) ? hp.GetString() : null;
+            string? low24h = root.TryGetProperty("lowPrice", out var lowp) ? lowp.GetString() : null;
+            sources.TryAdd($"crypto:{pair}", new($"crypto:{pair}", "web", $"Binance {pair}", $"https://www.binance.com/en/trade/{cleanSymbol}_USDT"));
+            return JsonSerializer.SerializeToElement(new
+            {
+                status = "ok",
+                source = "Binance Spot (real-time)",
+                symbol = cleanSymbol,
+                pair,
+                priceUsd = decimal.TryParse(lastPrice, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var pDec) ? Math.Round(pDec, 2) : (decimal?)null,
+                change24hPercent = changePct,
+                high24h,
+                low24h,
+                fetchedAtUtc = DateTimeOffset.UtcNow.ToString("O")
+            }, JsonSerializerOptions.Web);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning("Crypto price lookup failed ({Type}).", ex.GetType().Name);
+            return JsonSerializer.SerializeToElement(new { status = "unavailable", symbol = cleanSymbol }, JsonSerializerOptions.Web);
+        }
+    }
 
     [Description("Search the public web for up-to-date news, facts, or external information not in the local catalog. Use a short, clear search query.")]
     public async Task<JsonElement> SearchWeb(
         string query,
-        int maxResults = 2,
+        int maxResults = 3,
         [Description("Search type: web or news.")] string searchType = "web",
         CancellationToken cancellationToken = default)
     {
@@ -39,7 +91,7 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
             }, JsonSerializerOptions.Web);
         }
 
-        int limit = Math.Clamp(maxResults, 1, 2);
+        int limit = Math.Clamp(maxResults, 1, 3);
         string type = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
 
         if (Interlocked.Increment(ref callCount) > MaxCallsPerTurn)
@@ -73,7 +125,7 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
             Fallback = response.Results.Length == 0
                 ? "Không tìm thấy kết quả phù hợp trên web."
                 : $"Kết quả tìm trên web cho “{response.Query}”:\n\n"
-                    + string.Join("\n", response.Results.Take(2).Select(item => $"- **{item.Title}** ({item.Url})"));
+                    + string.Join("\n", response.Results.Take(3).Select(item => $"- **{item.Title}** ({item.Url})"));
 
             return JsonSerializer.SerializeToElement(new
             {

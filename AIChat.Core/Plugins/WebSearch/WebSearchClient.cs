@@ -36,7 +36,7 @@ public sealed class GatewayWebSearchClient(
 
     public async Task<WebSearchResponse> SearchAsync(string query, int maxResults, string searchType, CancellationToken cancellationToken)
     {
-        int clampedMax = Math.Clamp(maxResults, 1, 2);
+        int clampedMax = Math.Clamp(maxResults, 1, 3);
         string effectiveType = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase)
             ? "news"
             : string.Equals(defaultSearchType, "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
