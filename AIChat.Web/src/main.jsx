@@ -875,6 +875,9 @@ function App() {
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const audioCtx = new AudioCtx();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => {});
+      }
       voiceAudioCtxRef.current = audioCtx;
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
@@ -889,6 +892,7 @@ function App() {
       let speechStartAt = 0;
       let lastVoiceAt = 0;
       let activeTicksInTurn = 0;
+      let noiseFloor = 0.008;
 
       const startTurnCapture = () => {
         if (isCapturing || !voiceChatRef.current) return;
@@ -904,13 +908,13 @@ function App() {
         voiceRecorderRef.current = rec;
         rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
         rec.onstop = async () => {
-          const hadEnoughSpeech = activeTicksInTurn >= 3;
+          const hadEnoughSpeech = activeTicksInTurn >= 2;
           isCapturing = false;
           if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
           const type = rec.mimeType || "audio/webm";
           const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const blob = new Blob(chunks, { type });
-          if (!hadEnoughSpeech || blob.size < 2600) {
+          if (!hadEnoughSpeech || blob.size < 800) {
             updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
             return;
           }
@@ -925,7 +929,7 @@ function App() {
             if (spoken) {
               await sendMessageRef.current?.(spoken, { fromVoice: true });
             } else {
-              updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+              updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
             }
           } catch (err) {
             if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
@@ -935,7 +939,7 @@ function App() {
             if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
           }
         };
-        rec.start();
+        rec.start(100);
         setVoicePhase("recording");
         updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
       };
@@ -946,18 +950,32 @@ function App() {
           setVoiceLevel(0);
           return;
         }
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
         analyser.getFloatTimeDomainData(samples);
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const speakerPlaying = Boolean(voiceAudioElRef.current);
         const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current);
-        setVoiceLevel(speakerPlaying ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 9));
-        if (!isCapturing && !speakerPlaying && !aiBusy) setVoicePhase("listening");
-        else if (!isCapturing && !speakerPlaying && aiBusy) setVoicePhase("thinking");
-        const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 350;
-        const threshold = speakerPlaying ? 0.068 : aiBusy ? 0.032 : 0.024;
-        const neededTicks = speakerPlaying ? 4 : 3;
+        setVoiceLevel(speakerPlaying ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 10));
+        if (!isCapturing && !speakerPlaying && !aiBusy) {
+          setVoicePhase("listening");
+          if (rms < 0.03) {
+            noiseFloor = Math.max(0.004, Math.min(0.02, noiseFloor * 0.92 + rms * 0.08));
+          }
+        } else if (!isCapturing && !speakerPlaying && aiBusy) {
+          setVoicePhase("thinking");
+        }
+        const listenThreshold = Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
+        const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 400;
+        const threshold = speakerPlaying
+          ? Math.max(0.072, listenThreshold * 3.2)
+          : aiBusy
+            ? Math.max(0.055, listenThreshold * 2.5)
+            : listenThreshold;
+        const neededTicks = (speakerPlaying || aiBusy) ? 5 : 2;
 
         if (!inEchoGrace && rms > threshold) {
           speechTicks += 1;

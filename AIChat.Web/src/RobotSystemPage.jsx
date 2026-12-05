@@ -376,6 +376,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
       robotVoiceCtxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
@@ -389,6 +392,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       let speechStartAt = 0;
       let lastVoiceAt = 0;
       let activeTicks = 0;
+      let noiseFloor = 0.008;
 
       const startCapture = () => {
         if (isCapturing || !robotVoiceRef.current) return;
@@ -405,13 +409,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         robotVoiceRecRef.current = rec;
         rec.ondataavailable = ev => { if (ev.data?.size > 0) chunks.push(ev.data); };
         rec.onstop = async () => {
-          const okTicks = activeTicks >= 3;
+          const okTicks = activeTicks >= 2;
           isCapturing = false;
           if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
           const type = rec.mimeType || "audio/webm";
           const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const blob = new Blob(chunks, { type });
-          if (!okTicks || blob.size < 2600) {
+          if (!okTicks || blob.size < 800) {
             setRobotVoicePhase("listening");
             return;
           }
@@ -433,7 +437,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
           }
         };
-        rec.start();
+        rec.start(100);
         setRobotVoicePhase("recording");
       };
 
@@ -443,15 +447,26 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoiceLevel(0);
           return;
         }
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
         analyser.getFloatTimeDomainData(samples);
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
         const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
-        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 9));
-        const threshold = playing ? 0.068 : aiBusy ? 0.032 : 0.024;
-        const needed = playing ? 4 : 3;
+        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 10));
+        if (!isCapturing && !playing && !aiBusy && rms < 0.03) {
+          noiseFloor = Math.max(0.004, Math.min(0.02, noiseFloor * 0.92 + rms * 0.08));
+        }
+        const listenThreshold = Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
+        const threshold = playing
+          ? Math.max(0.072, listenThreshold * 3.2)
+          : aiBusy
+            ? Math.max(0.055, listenThreshold * 2.5)
+            : listenThreshold;
+        const needed = (playing || aiBusy) ? 5 : 2;
 
         if (rms > threshold) {
           speechTicks += 1;
@@ -913,6 +928,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
       robotVoiceCtxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
@@ -926,6 +944,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       let speechStartAt = 0;
       let lastVoiceAt = 0;
       let activeTicks = 0;
+      let noiseFloor = 0.008;
 
       const startCapture = () => {
         if (isCapturing || !robotVoiceRef.current) return;
@@ -942,13 +961,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         robotVoiceRecRef.current = rec;
         rec.ondataavailable = ev => { if (ev.data?.size > 0) chunks.push(ev.data); };
         rec.onstop = async () => {
-          const okTicks = activeTicks >= 3;
+          const okTicks = activeTicks >= 2;
           isCapturing = false;
           if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
           const type = rec.mimeType || "audio/webm";
           const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const blob = new Blob(chunks, { type });
-          if (!okTicks || blob.size < 2600) {
+          if (!okTicks || blob.size < 800) {
             setRobotVoicePhase("listening");
             return;
           }
@@ -970,7 +989,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
           }
         };
-        rec.start();
+        rec.start(100);
         setRobotVoicePhase("recording");
       };
 
@@ -980,15 +999,26 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoiceLevel(0);
           return;
         }
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
         analyser.getFloatTimeDomainData(samples);
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
         const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
-        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 9));
-        const threshold = playing ? 0.068 : aiBusy ? 0.032 : 0.024;
-        const needed = playing ? 4 : 3;
+        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 10));
+        if (!isCapturing && !playing && !aiBusy && rms < 0.03) {
+          noiseFloor = Math.max(0.004, Math.min(0.02, noiseFloor * 0.92 + rms * 0.08));
+        }
+        const listenThreshold = Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
+        const threshold = playing
+          ? Math.max(0.072, listenThreshold * 3.2)
+          : aiBusy
+            ? Math.max(0.055, listenThreshold * 2.5)
+            : listenThreshold;
+        const needed = (playing || aiBusy) ? 5 : 2;
 
         if (rms > threshold) {
           speechTicks += 1;

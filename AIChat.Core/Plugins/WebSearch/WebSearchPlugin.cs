@@ -23,7 +23,7 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
     [Description("Search the public web for up-to-date news, facts, or external information not in the local catalog. Use a short, clear search query.")]
     public async Task<JsonElement> SearchWeb(
         string query,
-        int maxResults = 5,
+        int maxResults = 2,
         [Description("Search type: web or news.")] string searchType = "web",
         CancellationToken cancellationToken = default)
     {
@@ -37,7 +37,7 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
             }, JsonSerializerOptions.Web);
         }
 
-        int limit = Math.Clamp(maxResults, 1, 8);
+        int limit = Math.Clamp(maxResults, 1, 2);
         string type = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
 
         if (onStatus is not null)
@@ -62,7 +62,7 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
             Fallback = response.Results.Length == 0
                 ? "Không tìm thấy kết quả phù hợp trên web."
                 : $"Kết quả tìm trên web cho “{response.Query}”:\n\n"
-                    + string.Join("\n", response.Results.Take(5).Select(item => $"- **{item.Title}** ({item.Url})"));
+                    + string.Join("\n", response.Results.Take(2).Select(item => $"- **{item.Title}** ({item.Url})"));
 
             return JsonSerializer.SerializeToElement(new
             {

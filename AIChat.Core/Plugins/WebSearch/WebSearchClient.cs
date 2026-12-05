@@ -36,7 +36,7 @@ public sealed class GatewayWebSearchClient(
 
     public async Task<WebSearchResponse> SearchAsync(string query, int maxResults, string searchType, CancellationToken cancellationToken)
     {
-        int clampedMax = Math.Clamp(maxResults, 1, 8);
+        int clampedMax = Math.Clamp(maxResults, 1, 2);
         string effectiveType = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase)
             ? "news"
             : string.Equals(defaultSearchType, "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
@@ -105,12 +105,12 @@ public sealed class GatewayWebSearchClient(
     private async Task<WebSearchResult[]> EnrichImagesAsync(WebSearchResult[] results, CancellationToken cancellationToken)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        budget.CancelAfter(TimeSpan.FromSeconds(4));
+        budget.CancelAfter(TimeSpan.FromSeconds(2));
 
         var enriched = results.ToArray();
         var tasks = new List<Task>();
         int count = 0;
-        for (int i = 0; i < enriched.Length && count < 6; i++)
+        for (int i = 0; i < enriched.Length && count < 2; i++)
         {
             if (enriched[i].ImageUrl is not null) continue;
             int index = i;

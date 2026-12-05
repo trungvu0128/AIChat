@@ -1661,7 +1661,7 @@ internal sealed record CatalogPlaygroundRequest(string? Query = null, string[]? 
 
 internal sealed record ShopCatalogImportBody(string? Format, string? Content, bool? ReplaceAll = null);
 
-internal sealed record WebSearchPlaygroundRequest(string? Query = null, int MaxResults = 5, string? SearchType = null);
+internal sealed record WebSearchPlaygroundRequest(string? Query = null, int MaxResults = 2, string? SearchType = null);
 
 internal sealed record ImportChatsRequest(ConversationDto[]? Chats);
 
