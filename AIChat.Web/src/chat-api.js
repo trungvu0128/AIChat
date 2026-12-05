@@ -493,6 +493,7 @@ export async function streamReply(chat, userMessage, onDelta, signal, imageData,
   });
   const imageReference = imageData ? undefined : previousImage(chat.messages, covered);
   const body = { context: chat.context, summary: covered ? saved.summary : null, messages, imageData, imageReference };
+  if (!chat.embedOrigin) body.useMusic = true;
   if (chat.settings) {
     const settings = normalizeSettings(chat.settings);
     body.channel = settings.channel;
@@ -552,6 +553,7 @@ export async function streamReply(chat, userMessage, onDelta, signal, imageData,
     images: completion.images ?? [],
     products: completion.products ?? [],
     sources: completion.sources ?? [],
+    actions: completion.actions ?? [],
     elapsedMs: completion.elapsedMs ?? null
   };
 }

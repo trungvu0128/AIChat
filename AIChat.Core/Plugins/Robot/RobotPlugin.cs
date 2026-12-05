@@ -5,7 +5,7 @@ using Microsoft.Extensions.Logging;
 
 namespace AIChat;
 
-public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = null, IYouTubeSearchClient? youtube = null) : IChatPlugin
+public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = null, IYouTubeSearchClient? youtube = null, bool mediaOnly = false) : IChatPlugin
 {
     public const int ContextReserve = 1_024;
     private static readonly HashSet<string> SupportedExpressions = new(StringComparer.OrdinalIgnoreCase)
@@ -19,13 +19,18 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
     int IChatPlugin.ContextReserve => ContextReserve;
     public IReadOnlyList<RobotAction> Actions => actions;
 
-    public IList<AITool> Tools() =>
-    [
-        AIFunctionFactory.Create(PlayMusicAsync, "Robot-PlayMusic"),
-        AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
-        AIFunctionFactory.Create(SetExpression, "Robot-SetExpression"),
-        AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
-    ];
+    public IList<AITool> Tools() => mediaOnly
+        ? [
+            AIFunctionFactory.Create(PlayMusicAsync, "Robot-PlayMusic"),
+            AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
+            AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
+        ]
+        : [
+            AIFunctionFactory.Create(PlayMusicAsync, "Robot-PlayMusic"),
+            AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
+            AIFunctionFactory.Create(SetExpression, "Robot-SetExpression"),
+            AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
+        ];
 
     [Description("Find and play a song, playlist, or background music on YouTube through the robot speaker. Pass the requested track title, artist, or mood.")]
     public async Task<JsonElement> PlayMusicAsync(

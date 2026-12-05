@@ -1206,6 +1206,46 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   border-radius: 8px;
 }
 
+.chat-music-bar {
+  width: min(820px, 100%);
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: grid;
+  gap: 8px;
+}
+
+.chat-music-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chat-music-title {
+  flex: 1 1 180px;
+  font-size: .88rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-music-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-yt-frame {
+  width: 100%;
+  height: 165px;
+  border: 0;
+  border-radius: 8px;
+  background: #000;
+}
+
 .robot-reminders-panel {
   display: grid;
   gap: 8px;

@@ -55,6 +55,8 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             bool useRobot = request.UseRobot == true;
             if (useRobot)
                 plugins.Add(new RobotPlugin(log, onStatus, youtubeSearch));
+            else if (request.UseMusic == true)
+                plugins.Add(new RobotPlugin(log, onStatus, youtubeSearch, mediaOnly: true));
 
             bool useWebSearch = request.UseWebSearch == true;
             bool hasWebSearch = useWebSearch && webSearch is not null;
@@ -392,7 +394,7 @@ public sealed record CatalogSnapshot(CatalogItem[]? Records, bool Versioned, boo
 public sealed record ChatRequest(string? Context, ChatTurn[]? Messages, string? Summary, string? ImageData, ChatImageReference? ImageReference,
     string? Channel = null, string? Domain = null, IReadOnlyList<PromptSection>? AddOns = null,
     bool? UseCatalog = null, bool? VisionEnabled = null, string[]? CatalogKinds = null, bool? UseWebSearch = null,
-    bool? UseRobot = null, string? SiteKey = null);
+    bool? UseRobot = null, string? SiteKey = null, bool? UseMusic = null);
 public sealed record ChatTurn(string Role, string? Text);
 public sealed record ChatCompletion(string? Summary, int Covered, IReadOnlyList<CatalogImage> Images,
     IReadOnlyList<CatalogProduct> Products, IReadOnlyCollection<CatalogSource> Sources, long? ElapsedMs = null,

@@ -466,6 +466,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotAudioRef.current.play().then(() => robotAudioRef.current?.pause()).catch(() => {});
     } catch { /* Ignore unlock errors. */ }
 
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = AudioCtx ? new AudioCtx() : null;
+    if (ctx) {
+      robotVoiceCtxRef.current = ctx;
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -478,12 +485,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       setRobotVoiceCaption({ user: "", assistant: "" });
       setRobotVoiceOpen(true);
 
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      if (ctx.state === "suspended") {
-        await ctx.resume().catch(() => {});
-      }
-      robotVoiceCtxRef.current = ctx;
+      if (!ctx) throw new Error("AudioContext unavailable");
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
@@ -1216,6 +1219,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotAudioRef.current.play().then(() => robotAudioRef.current?.pause()).catch(() => {});
     } catch { /* Ignore unlock errors. */ }
 
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = AudioCtx ? new AudioCtx() : null;
+    if (ctx) {
+      robotVoiceCtxRef.current = ctx;
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -1228,12 +1238,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       setRobotVoiceCaption({ user: "", assistant: "" });
       setRobotVoiceOpen(true);
 
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      if (ctx.state === "suspended") {
-        await ctx.resume().catch(() => {});
-      }
-      robotVoiceCtxRef.current = ctx;
+      if (!ctx) throw new Error("AudioContext unavailable");
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
