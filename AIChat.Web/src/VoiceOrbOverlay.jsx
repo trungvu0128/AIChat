@@ -1,7 +1,10 @@
+import { useEffect, useRef } from "react";
+
 export default function VoiceOrbOverlay({
   open,
   phase = "listening",
   level = 0,
+  levelRef = null,
   muted = false,
   title = "Trò chuyện với AI",
   statusText = "",
@@ -11,9 +14,43 @@ export default function VoiceOrbOverlay({
   onInterrupt,
   onClose
 }) {
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    let rafId = 0;
+    let smoothed = 0;
+    let lastTs = performance.now();
+
+    const tick = now => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+
+      let target = 0;
+      if (!muted) {
+        if (phase === "speaking") {
+          const t = now / 1000;
+          target = 0.44 + 0.24 * Math.sin(t * 6.8) + 0.14 * Math.sin(t * 11.3) + 0.1 * Math.cos(t * 4.1);
+        } else {
+          target = levelRef ? Number(levelRef.current) || 0 : Number(level) || 0;
+        }
+      }
+      target = Math.max(0, Math.min(1, target));
+      const alpha = 1 - Math.exp(-16 * dt);
+      smoothed += (target - smoothed) * alpha;
+
+      if (wrapRef.current) {
+        wrapRef.current.style.setProperty("--orb-level", smoothed.toFixed(4));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [open, phase, muted, level, levelRef]);
+
   if (!open) return null;
 
-  const clampedLevel = Math.max(0, Math.min(1, Number(level) || 0));
   const phaseLabel =
     muted ? "Mic đang tắt"
       : phase === "speaking" ? "AI đang nói · nói chen hoặc chạm quả cầu để ngắt"
@@ -37,9 +74,9 @@ export default function VoiceOrbOverlay({
 
       <div className="voice-orb-stage">
         <button
+          ref={wrapRef}
           type="button"
           className={`voice-orb-wrap phase-${phase}${muted ? " is-muted" : ""}`}
-          style={{ "--orb-level": clampedLevel.toFixed(3) }}
           aria-label={phase === "speaking" ? "Chạm để ngắt giọng AI" : "Quả cầu giọng nói AI"}
           onClick={() => {
             if (phase === "speaking" || phase === "thinking") onInterrupt?.();

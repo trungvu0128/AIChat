@@ -964,8 +964,8 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   display: grid;
   place-items: center;
   cursor: pointer;
-  transform: scale(calc(1 + var(--orb-level, 0) * 0.16));
-  transition: transform 90ms ease-out;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale(calc(1 + var(--orb-level, 0) * 0.16));
 }
 .voice-orb-ring {
   position: absolute;
@@ -974,6 +974,8 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   border: 1.5px solid rgba(147, 197, 253, 0.28);
   opacity: 0;
   pointer-events: none;
+  will-change: transform, opacity;
+  transform: translate3d(0, 0, 0);
 }
 .voice-orb-wrap.phase-speaking .voice-orb-ring {
   border-color: rgba(147, 197, 253, 0.55);
@@ -994,6 +996,8 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   overflow: hidden;
   background: radial-gradient(circle at 34% 26%, #93c5fd 0%, #6366f1 36%, #e0f2fe 74%, #ffffff 100%);
   box-shadow: 0 0 55px rgba(96, 165, 250, 0.35), inset 0 -18px 34px rgba(255, 255, 255, 0.6);
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
   animation: orb-breathe 4.4s ease-in-out infinite;
 }
 .voice-orb-wrap.phase-speaking .voice-orb-sphere {
@@ -1011,6 +1015,7 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   inset: -24%;
   border-radius: 44%;
   pointer-events: none;
+  will-change: transform;
 }
 .voice-orb-cloud.cloud-a {
   background: radial-gradient(circle at 65% 68%, rgba(255, 255, 255, 0.96) 0%, rgba(224, 242, 254, 0.65) 38%, transparent 68%);

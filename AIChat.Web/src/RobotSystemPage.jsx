@@ -76,7 +76,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotSpeaking, setRobotSpeaking] = useState(false);
   const [robotVoiceOpen, setRobotVoiceOpen] = useState(false);
   const [robotVoicePhase, setRobotVoicePhase] = useState("listening");
-  const [robotVoiceLevel, setRobotVoiceLevel] = useState(0);
+  const robotVoiceLevelRef = useRef(0);
   const [robotVoiceMuted, setRobotVoiceMuted] = useState(false);
   const [robotVoiceCaption, setRobotVoiceCaption] = useState({ user: "", assistant: "" });
   const [robotMusic, setRobotMusic] = useState(null);
@@ -384,7 +384,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotVoiceOpen(false);
     setRobotVoiceMuted(false);
     setRobotVoicePhase("listening");
-    setRobotVoiceLevel(0);
+    robotVoiceLevelRef.current = 0;
     setRobotVoiceCaption({ user: "", assistant: "" });
     robotVoiceSeqRef.current += 1;
     robotVoiceSttAbortRef.current?.abort();
@@ -548,7 +548,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotVoiceVadRef.current = setInterval(() => {
         if (!robotVoiceRef.current) return;
         if (robotVoiceMutedRef.current) {
-          setRobotVoiceLevel(0);
+          robotVoiceLevelRef.current = 0;
           return;
         }
         if (ctx.state === "suspended") {
@@ -560,7 +560,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         const rms = Math.sqrt(sum / samples.length);
         const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
         const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
-        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 10));
+        robotVoiceLevelRef.current = playing ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !playing && !aiBusy && rms < 0.03) {
           noiseFloor = Math.max(0.004, Math.min(0.02, noiseFloor * 0.92 + rms * 0.08));
         }
@@ -1134,7 +1134,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotVoiceOpen(false);
     setRobotVoiceMuted(false);
     setRobotVoicePhase("listening");
-    setRobotVoiceLevel(0);
+    robotVoiceLevelRef.current = 0;
     setRobotVoiceCaption({ user: "", assistant: "" });
     robotVoiceSeqRef.current += 1;
     robotVoiceSttAbortRef.current?.abort();
@@ -1298,7 +1298,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotVoiceVadRef.current = setInterval(() => {
         if (!robotVoiceRef.current) return;
         if (robotVoiceMutedRef.current) {
-          setRobotVoiceLevel(0);
+          robotVoiceLevelRef.current = 0;
           return;
         }
         if (ctx.state === "suspended") {
@@ -1310,7 +1310,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         const rms = Math.sqrt(sum / samples.length);
         const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
         const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
-        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 10));
+        robotVoiceLevelRef.current = playing ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !playing && !aiBusy && rms < 0.03) {
           noiseFloor = Math.max(0.004, Math.min(0.02, noiseFloor * 0.92 + rms * 0.08));
         }
@@ -1505,7 +1505,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       <VoiceOrbOverlay
         open={robotVoiceOpen}
         phase={robotVoicePhase}
-        level={robotVoiceLevel}
+        levelRef={robotVoiceLevelRef}
         muted={robotVoiceMuted}
         title="Robot Voice"
         userText={robotVoiceCaption.user}

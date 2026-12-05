@@ -245,7 +245,7 @@ function App() {
   const [transcribing, setTranscribing] = useState(false);
   const [voiceChatActive, setVoiceChatActive] = useState(false);
   const [voicePhase, setVoicePhase] = useState("listening");
-  const [voiceLevel, setVoiceLevel] = useState(0);
+  const voiceLevelRef = useRef(0);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceCaption, setVoiceCaption] = useState({ user: "", assistant: "" });
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -814,7 +814,7 @@ function App() {
     setVoiceChatActive(false);
     setVoiceMuted(false);
     setVoicePhase("listening");
-    setVoiceLevel(0);
+    voiceLevelRef.current = 0;
     setVoiceCaption({ user: "", assistant: "" });
     voiceTurnSeqRef.current += 1;
     sttAbortRef.current?.abort();
@@ -947,7 +947,7 @@ function App() {
       voiceVadTimerRef.current = setInterval(() => {
         if (!voiceChatRef.current) return;
         if (voiceMutedRef.current) {
-          setVoiceLevel(0);
+          voiceLevelRef.current = 0;
           return;
         }
         if (audioCtx.state === "suspended") {
@@ -959,7 +959,7 @@ function App() {
         const rms = Math.sqrt(sum / samples.length);
         const speakerPlaying = Boolean(voiceAudioElRef.current);
         const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current);
-        setVoiceLevel(speakerPlaying ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 10));
+        voiceLevelRef.current = speakerPlaying ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !speakerPlaying && !aiBusy) {
           setVoicePhase("listening");
           if (rms < 0.03) {
@@ -1382,7 +1382,7 @@ function App() {
     <VoiceOrbOverlay
       open={voiceChatActive}
       phase={voicePhase}
-      level={voiceLevel}
+      levelRef={voiceLevelRef}
       muted={voiceMuted}
       title="Trò chuyện với AI"
       statusText={status}
