@@ -10,6 +10,14 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { inferSpeechLanguage, streamReply, streamRobotReply, synthesizeSpeech, visibleAssistantText } from "../AIChat.Web/src/chat-api.js";
 import { quoteDraftFromMessage } from "../AIChat.Web/src/quote-draft.js";
+import {
+  MUSIC_DUCK_LISTENING,
+  MUSIC_DUCK_RECORDING,
+  MUSIC_DUCK_SPEAKING,
+  applyMusicDucking,
+  computeMusicDuckRatio,
+  recordUserMusicVolume
+} from "../AIChat.Web/src/robot-helpers.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const mock = http.createServer();
@@ -744,4 +752,46 @@ test("admin auth, rate limiting, and origin checks protect endpoints when config
   } finally {
     await stopApp(child);
   }
+});
+test("music ducking computes layered ratios, updates element volume directly, and protects baseVolume from programmatic changes", () => {
+  assert.equal(computeMusicDuckRatio(), 1);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "listening", voiceMuted: true }), 1);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "listening", voiceMuted: false }), MUSIC_DUCK_LISTENING);
+
+  assert.equal(computeMusicDuckRatio({ recording: true }), MUSIC_DUCK_RECORDING);
+  assert.equal(computeMusicDuckRatio({ micStarting: true }), MUSIC_DUCK_RECORDING);
+  assert.equal(computeMusicDuckRatio({ pttTempUnmute: true, voiceOpen: true, voiceMuted: false }), MUSIC_DUCK_RECORDING);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "recording", aiSpeaking: true }), MUSIC_DUCK_RECORDING);
+
+  assert.equal(computeMusicDuckRatio({ transcribing: true }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ aiBusy: true }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ aiSpeaking: true }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "thinking" }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "speaking" }), MUSIC_DUCK_SPEAKING);
+
+  const el = { volume: 1 };
+  const baseRef = { current: 0.8 };
+
+  applyMusicDucking(el, MUSIC_DUCK_RECORDING, baseRef.current);
+  assert.ok(Math.abs(el.volume - 0.8 * MUSIC_DUCK_RECORDING) < 1e-9);
+  recordUserMusicVolume(el, baseRef, MUSIC_DUCK_RECORDING);
+  assert.equal(baseRef.current, 0.8, "Programmatic duck volume must not overwrite user baseVolume.");
+
+  applyMusicDucking(el, MUSIC_DUCK_SPEAKING, baseRef.current);
+  assert.ok(Math.abs(el.volume - 0.8 * MUSIC_DUCK_SPEAKING) < 1e-9);
+  recordUserMusicVolume(el, baseRef, MUSIC_DUCK_SPEAKING);
+  assert.equal(baseRef.current, 0.8);
+
+  applyMusicDucking(el, 1, baseRef.current);
+  assert.ok(Math.abs(el.volume - 0.8) < 1e-9);
+  recordUserMusicVolume(el, baseRef, 1);
+  assert.equal(baseRef.current, 0.8);
+
+  // User drags slider manually to 0.5
+  el.volume = 0.5;
+  recordUserMusicVolume(el, baseRef, 1);
+  assert.equal(baseRef.current, 0.5);
+
+  applyMusicDucking(el, MUSIC_DUCK_RECORDING, baseRef.current);
+  assert.ok(Math.abs(el.volume - 0.5 * MUSIC_DUCK_RECORDING) < 1e-9);
 });

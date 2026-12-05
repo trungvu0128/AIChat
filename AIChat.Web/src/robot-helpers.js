@@ -48,10 +48,39 @@ export function saveRobotTtsModel(model) {
   } catch { /* Ignore storage quota errors. */ }
 }
 
+export const MUSIC_DUCK_RECORDING = 0.04;
+export const MUSIC_DUCK_SPEAKING = 0.06;
+export const MUSIC_DUCK_LISTENING = 0.25;
+
+export function computeMusicDuckRatio({
+  recording = false,
+  micStarting = false,
+  transcribing = false,
+  aiBusy = false,
+  aiSpeaking = false,
+  voiceOpen = false,
+  voicePhase = "listening",
+  voiceMuted = false,
+  pttTempUnmute = false
+} = {}) {
+  if (recording || micStarting || pttTempUnmute || (voiceOpen && voicePhase === "recording")) {
+    return MUSIC_DUCK_RECORDING;
+  }
+  if (transcribing || aiBusy || aiSpeaking || (voiceOpen && (voicePhase === "thinking" || voicePhase === "speaking"))) {
+    return MUSIC_DUCK_SPEAKING;
+  }
+  if (voiceOpen && !voiceMuted) {
+    return MUSIC_DUCK_LISTENING;
+  }
+  return 1;
+}
+
 let sharedMusicAudioCtx = null;
 const musicAudioGraphMap = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+const musicDesiredStateMap = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+const musicProgrammaticVolMap = typeof WeakMap !== "undefined" ? new WeakMap() : null;
 
-export function unlockMusicAudioContext(onUnlocked) {
+export function unlockMusicAudioContext() {
   if (typeof window === "undefined") return null;
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtx) return null;
@@ -63,56 +92,89 @@ export function unlockMusicAudioContext(onUnlocked) {
     }
   }
   if (sharedMusicAudioCtx.state === "suspended") {
-    sharedMusicAudioCtx.resume().then(() => {
-      if (sharedMusicAudioCtx?.state === "running") onUnlocked?.();
-    }).catch(() => {});
+    sharedMusicAudioCtx.resume().catch(() => {});
   }
   return sharedMusicAudioCtx;
 }
 
-export function applyMusicDucking(el, shouldDuck, baseVolume, duckedFlagRef) {
+function setGainTarget(entry, ratio) {
+  try {
+    const now = entry.ctx.currentTime;
+    if (typeof entry.gain.gain.cancelAndHoldAtTime === "function") {
+      entry.gain.gain.cancelAndHoldAtTime(now);
+    } else {
+      entry.gain.gain.cancelScheduledValues(now);
+      entry.gain.gain.setValueAtTime(entry.gain.gain.value, now);
+    }
+    entry.gain.gain.linearRampToValueAtTime(ratio, now + 0.025);
+  } catch {
+    entry.gain.gain.value = ratio;
+  }
+}
+
+export function applyMusicDucking(el, ratioOrDuck, baseVolume = 1) {
   if (!el) return;
   const safeBase = Number.isFinite(baseVolume) ? Math.max(0, Math.min(1, baseVolume)) : 1;
-  const targetRatio = shouldDuck ? 0.1 : 1;
+  const rawRatio = typeof ratioOrDuck === "boolean"
+    ? (ratioOrDuck ? MUSIC_DUCK_RECORDING : 1)
+    : Number(ratioOrDuck);
+  const targetRatio = Number.isFinite(rawRatio) ? Math.max(0, Math.min(1, rawRatio)) : 1;
+  const targetVolume = Math.max(0, Math.min(1, safeBase * targetRatio));
 
-  if (musicAudioGraphMap) {
-    let entry = musicAudioGraphMap.get(el);
-    if (!entry) {
-      const ctx = unlockMusicAudioContext(() => applyMusicDucking(el, shouldDuck, safeBase, duckedFlagRef));
-      if (ctx && ctx.state === "running") {
-        try {
-          const source = ctx.createMediaElementSource(el);
-          const gain = ctx.createGain();
-          gain.gain.value = targetRatio;
-          source.connect(gain);
-          gain.connect(ctx.destination);
-          entry = { ctx, gain };
-          musicAudioGraphMap.set(el, entry);
-        } catch {
-          entry = null;
-        }
-      }
+  musicDesiredStateMap?.set(el, { targetRatio, baseVolume: safeBase });
+
+  const existingEntry = musicAudioGraphMap?.get(el);
+  if (existingEntry) {
+    if (existingEntry.ctx.state === "suspended") {
+      existingEntry.ctx.resume().then(() => {
+        const latest = musicDesiredStateMap?.get(el);
+        if (latest) setGainTarget(existingEntry, latest.targetRatio);
+      }).catch(() => {});
     }
-    if (entry) {
-      if (entry.ctx.state === "suspended") entry.ctx.resume().catch(() => {});
-      if (duckedFlagRef) duckedFlagRef.current = false;
-      try {
-        entry.gain.gain.cancelScheduledValues(entry.ctx.currentTime);
-        entry.gain.gain.setTargetAtTime(targetRatio, entry.ctx.currentTime, 0.04);
-      } catch {
-        entry.gain.gain.value = targetRatio;
-      }
-      if (Math.abs(el.volume - safeBase) > 0.01) {
-        try { el.volume = safeBase; } catch { /* Ignore read-only volume on iOS/Safari. */ }
-      }
-      return;
-    }
+    setGainTarget(existingEntry, targetRatio);
+    return;
   }
 
-  if (duckedFlagRef) duckedFlagRef.current = Boolean(shouldDuck);
+  // Prefer native HTMLMediaElement.volume so Chromium's WebRTC AEC keeps the music stream as reference.
+  musicProgrammaticVolMap?.set(el, targetVolume);
   try {
-    el.volume = shouldDuck ? Math.max(0, Math.min(1, safeBase * 0.1)) : safeBase;
+    el.volume = targetVolume;
   } catch { /* Ignore read-only volume on iOS/Safari. */ }
+
+  // Fallback for iOS/iPadOS Safari where HTMLMediaElement.volume is read-only.
+  if (targetRatio < 0.99 && safeBase > 0.05 && Math.abs(el.volume - targetVolume) > 0.02) {
+    const ctx = unlockMusicAudioContext();
+    if (ctx && typeof ctx.createMediaElementSource === "function") {
+      try {
+        const source = ctx.createMediaElementSource(el);
+        const gain = ctx.createGain();
+        const latestInit = musicDesiredStateMap?.get(el);
+        gain.gain.value = latestInit ? latestInit.targetRatio : targetRatio;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        const entry = { ctx, gain };
+        musicAudioGraphMap?.set(el, entry);
+        if (ctx.state === "suspended") {
+          ctx.resume().then(() => {
+            const latest = musicDesiredStateMap?.get(el);
+            if (latest) setGainTarget(entry, latest.targetRatio);
+          }).catch(() => {});
+        }
+      } catch { /* Ignore if Web Audio fallback cannot attach. */ }
+    }
+  }
+}
+
+export function recordUserMusicVolume(el, baseVolumeRef, currentRatio = 1) {
+  if (!el || !baseVolumeRef) return;
+  const vol = Number(el.volume);
+  if (!Number.isFinite(vol)) return;
+  const prog = musicProgrammaticVolMap?.get(el);
+  if (prog !== undefined && Math.abs(vol - prog) <= 0.015) return;
+  const clamped = Math.max(0, Math.min(1, vol));
+  if (clamped === 0 || currentRatio >= 0.99 || prog !== undefined) {
+    baseVolumeRef.current = clamped;
+  }
 }
 
 export function loadSavedReminders() {
