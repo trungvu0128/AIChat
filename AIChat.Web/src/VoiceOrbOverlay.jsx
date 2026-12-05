@@ -1,4 +1,13 @@
 import { useEffect, useRef } from "react";
+import { formatCountdown } from "./robot-helpers";
+
+const MUSIC_STATE_LABELS = {
+  playing: "Đang phát",
+  paused: "Tạm dừng",
+  loading: "Đang tải…",
+  queued: "Sắp phát",
+  error: "Lỗi phát"
+};
 
 export default function VoiceOrbOverlay({
   open,
@@ -10,6 +19,7 @@ export default function VoiceOrbOverlay({
   statusText = "",
   userText = "",
   assistantText = "",
+  music = null,
   onToggleMute,
   onInterrupt,
   onClose
@@ -58,6 +68,15 @@ export default function VoiceOrbOverlay({
       : phase === "recording" ? "Đang nghe bạn nói…"
       : statusText || "Đang lắng nghe… Nói để trò chuyện";
 
+  const musicStatusLabel = music ? (MUSIC_STATE_LABELS[music.state] ?? "Đang phát") : "";
+  const volPct = music
+    ? Math.round(Math.max(0, Math.min(1, (music.baseVolume ?? 1) * (music.duckRatio ?? 1))) * 100)
+    : 100;
+  const isDucked = Boolean(music) && (music.duckRatio ?? 1) < 0.99;
+  const musicPct = music && music.duration > 0
+    ? Math.max(0, Math.min(100, (music.currentTime / music.duration) * 100))
+    : 0;
+
   return (
     <div className="voice-orb-overlay" role="dialog" aria-modal="true" aria-label={title}>
       <header className="voice-orb-top">
@@ -98,6 +117,70 @@ export default function VoiceOrbOverlay({
           {assistantText && <p className="voice-orb-reply">{assistantText}</p>}
         </div>
       </div>
+
+      {music && (
+        <div className="voice-orb-music" role="region" aria-label="Trạng thái trình phát nhạc">
+          <div className="voice-orb-music-row">
+            <span className={`voice-orb-eq state-${music.state || "loading"}`} aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <div className="voice-orb-music-meta">
+              <strong className="voice-orb-music-title" title={music.title}>{music.title}</strong>
+              <div className="voice-orb-music-sub">
+                <span>{musicStatusLabel}</span>
+                {music.queueLength > 1 && <span>· {music.index + 1}/{music.queueLength}</span>}
+                {music.duration > 0 && (
+                  <span>· {formatCountdown(music.currentTime)} / {formatCountdown(music.duration)}</span>
+                )}
+                <span>· {isDucked ? `🔉 ${volPct}%` : `🔊 ${volPct}%`}</span>
+              </div>
+            </div>
+            <div className="voice-orb-music-actions">
+              {music.hasAudio && music.onTogglePlay && (
+                <button
+                  type="button"
+                  className="voice-orb-music-btn"
+                  aria-label={music.state === "playing" ? "Tạm dừng nhạc" : "Tiếp tục phát nhạc"}
+                  title={music.state === "playing" ? "Tạm dừng nhạc" : "Tiếp tục phát nhạc"}
+                  onClick={music.onTogglePlay}
+                >
+                  {music.state === "playing" ? "⏸" : "▶"}
+                </button>
+              )}
+              {music.hasNext && music.onNext && (
+                <button
+                  type="button"
+                  className="voice-orb-music-btn"
+                  aria-label="Bài tiếp theo"
+                  title="Bài tiếp theo"
+                  onClick={music.onNext}
+                >
+                  ⏭
+                </button>
+              )}
+              {music.onStop && (
+                <button
+                  type="button"
+                  className="voice-orb-music-btn danger"
+                  aria-label="Dừng phát nhạc"
+                  title="Dừng phát nhạc"
+                  onClick={music.onStop}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          </div>
+          {music.duration > 0 && (
+            <div className="voice-orb-music-progress" aria-hidden="true">
+              <div className="voice-orb-music-progress-fill" style={{ width: `${musicPct}%` }} />
+            </div>
+          )}
+          {music.note && <p className="voice-orb-music-note">{music.note}</p>}
+        </div>
+      )}
 
       <footer className="voice-orb-controls">
         {onToggleMute && (
