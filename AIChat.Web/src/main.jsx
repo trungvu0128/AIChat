@@ -256,6 +256,8 @@ function App() {
   const voicePlayerRef = useRef(null);
   const voicePlayStartedAtRef = useRef(0);
   const ttsAbortRef = useRef(null);
+  const sttAbortRef = useRef(null);
+  const voiceTurnSeqRef = useRef(0);
   const ttsQueueRef = useRef([]);
   const ttsDrainingRef = useRef(false);
   const ttsGenRef = useRef(0);
@@ -492,7 +494,11 @@ function App() {
   async function sendMessage(rawText, { fromVoice = false } = {}) {
     const text = String(rawText ?? "").trim();
     const activeAttachment = fromVoice ? null : attachment;
-    if ((!text && !activeAttachment) || requests.current.has(sessionKey)) return;
+    if (!text && !activeAttachment) return;
+    if (requests.current.has(sessionKey)) {
+      if (!fromVoice) return;
+      requests.current.get(sessionKey)?.abort();
+    }
     const quoteDraft = !fromVoice && active && quoteDraftFromMessage(text, active.messages);
     if (quoteDraft) {
       const photo = activeAttachment ?? active.messages.findLast(message => message.role === "user" && message.thumbnail)?.thumbnail;
@@ -554,7 +560,7 @@ function App() {
         if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
         if (fromVoice && voiceChatRef.current && isCurrentRequest()) {
           const slice = visible.slice(spokenOffset);
-          const match = slice.match(/^([\s\S]{18,}?[.!?\n:;]+)\s+/);
+          const match = slice.match(/^([\s\S]{8,}?(?:[.!?]+(?=\s|\n|$)|\n+))\s*/);
           if (match) {
             spokenOffset += match[0].length;
             enqueueTts(match[1], ttsLanguage, chat.id, ttsModel);
@@ -716,18 +722,18 @@ function App() {
     requests.current.get(activeReqKey)?.abort();
   }
 
-  async function drainTtsQueue(language, targetSession, model) {
+  async function drainTtsQueue(targetSession) {
     if (ttsDrainingRef.current) return;
     ttsDrainingRef.current = true;
     const gen = ttsGenRef.current;
     try {
       while (voiceChatRef.current && ttsGenRef.current === gen && ttsQueueRef.current.length > 0) {
         const item = ttsQueueRef.current.shift();
-        if (!item?.text) continue;
-        const ac = new AbortController();
-        ttsAbortRef.current = ac;
-        updateSession(targetSession, { status: "Đang tạo giọng nói…" });
-        const blob = await synthesizeSpeech(item.text, { model: item.model ?? model, language, signal: ac.signal });
+        if (!item || item.gen !== gen) continue;
+        if (!voiceAudioElRef.current) {
+          updateSession(targetSession, { status: "Đang tạo giọng nói…" });
+        }
+        const blob = await item.promise;
         if (!voiceChatRef.current || ttsGenRef.current !== gen) break;
         const url = URL.createObjectURL(blob);
         await new Promise((resolve, reject) => {
@@ -762,7 +768,7 @@ function App() {
     } finally {
       if (ttsGenRef.current === gen) {
         ttsDrainingRef.current = false;
-        ttsAbortRef.current = null;
+        if (ttsQueueRef.current.length === 0) ttsAbortRef.current = null;
         if (voiceChatRef.current && !requests.current.has(targetSession)) {
           updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
         }
@@ -773,13 +779,26 @@ function App() {
   function enqueueTts(text, language, targetSession, model) {
     const clean = stripMarkdownForSpeech(text);
     if (!clean) return;
-    ttsQueueRef.current.push({ text: clean, model });
-    drainTtsQueue(language, targetSession, model);
+    if (!ttsAbortRef.current || ttsAbortRef.current.signal.aborted) {
+      ttsAbortRef.current = new AbortController();
+    }
+    const gen = ttsGenRef.current;
+    const promise = synthesizeSpeech(clean, {
+      model,
+      language,
+      signal: ttsAbortRef.current.signal
+    });
+    promise.catch(() => {});
+    ttsQueueRef.current.push({ promise, gen });
+    drainTtsQueue(targetSession);
   }
 
   function stopVoiceChat() {
     voiceChatRef.current = false;
     setVoiceChatActive(false);
+    voiceTurnSeqRef.current += 1;
+    sttAbortRef.current?.abort();
+    sttAbortRef.current = null;
     if (voiceVadTimerRef.current) {
       clearInterval(voiceVadTimerRef.current);
       voiceVadTimerRef.current = null;
@@ -845,7 +864,6 @@ function App() {
       let speechStartAt = 0;
       let lastVoiceAt = 0;
       let activeTicksInTurn = 0;
-      let transcribingTurn = false;
 
       const startTurnCapture = () => {
         if (isCapturing || !voiceChatRef.current) return;
@@ -853,37 +871,43 @@ function App() {
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
         activeTicksInTurn = speechTicks;
+        const turnSeq = ++voiceTurnSeqRef.current;
+        sttAbortRef.current?.abort();
+        interruptVoiceReply();
         const chunks = [];
         const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
         voiceRecorderRef.current = rec;
         rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
         rec.onstop = async () => {
-          const hadEnoughSpeech = activeTicksInTurn >= 2;
+          const hadEnoughSpeech = activeTicksInTurn >= 3;
           isCapturing = false;
-          if (!voiceChatRef.current) return;
+          if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
           const type = rec.mimeType || "audio/webm";
           const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const blob = new Blob(chunks, { type });
-          if (!hadEnoughSpeech || blob.size < 2000) {
+          if (!hadEnoughSpeech || blob.size < 2600) {
             updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
             return;
           }
-          transcribingTurn = true;
+          const sttAc = new AbortController();
+          sttAbortRef.current = sttAc;
           updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
           try {
             const file = new File([blob], `voice-${Date.now()}.${ext}`, { type });
-            const res = await transcribeAudio(file, { language: currentSettings.sttLanguage });
+            const res = await transcribeAudio(file, { language: currentSettings.sttLanguage, signal: sttAc.signal });
+            if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
             const spoken = (res.text ?? "").trim();
-            if (!voiceChatRef.current) return;
             if (spoken) {
               await sendMessageRef.current?.(spoken, { fromVoice: true });
             } else {
               updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
             }
           } catch (err) {
-            if (voiceChatRef.current) updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
+            if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
+              updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
+            }
           } finally {
-            transcribingTurn = false;
+            if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
           }
         };
         rec.start();
@@ -891,16 +915,16 @@ function App() {
       };
 
       voiceVadTimerRef.current = setInterval(() => {
-        if (!voiceChatRef.current || transcribingTurn) return;
+        if (!voiceChatRef.current) return;
         analyser.getFloatTimeDomainData(samples);
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const speakerPlaying = Boolean(voiceAudioElRef.current);
-        const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession);
+        const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current);
         const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 350;
-        const threshold = speakerPlaying ? 0.065 : aiBusy ? 0.025 : 0.014;
-        const neededTicks = speakerPlaying ? 4 : 2;
+        const threshold = speakerPlaying ? 0.068 : aiBusy ? 0.032 : 0.024;
+        const neededTicks = speakerPlaying ? 4 : 3;
 
         if (!inEchoGrace && rms > threshold) {
           speechTicks += 1;
@@ -914,7 +938,7 @@ function App() {
           speechTicks = 0;
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 900 && now - speechStartAt >= 300) {
+            if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
               try {
                 if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
               } catch { isCapturing = false; }
