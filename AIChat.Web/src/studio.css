@@ -772,6 +772,8 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
 .robot-turn-role { font-size: .71rem; font-weight: 700; color: var(--muted); text-transform: uppercase; }
 .robot-turn-text { font-size: .84rem; line-height: 1.45; white-space: pre-wrap; }
 .robot-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.robot-turn .source-pills { margin-top: 6px; }
+.robot-options-box { margin-top: 0; background: var(--surface); }
 .action-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
   border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));

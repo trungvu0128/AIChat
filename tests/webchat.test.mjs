@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { streamReply, visibleAssistantText } from "../AIChat.Web/src/chat-api.js";
+import { inferSpeechLanguage, streamReply, streamRobotReply, synthesizeSpeech, visibleAssistantText } from "../AIChat.Web/src/chat-api.js";
 import { quoteDraftFromMessage } from "../AIChat.Web/src/quote-draft.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -532,6 +532,56 @@ test("/api/robot/chat isolates robot tools from sales catalog and emits structur
   assert.ok(!toolNames.some(name => name?.startsWith("Catalog-")));
   assert.match(firstCall.messages[0].content, /<domain_robot>/);
   assert.doesNotMatch(firstCall.messages[0].content, /<domain_catalog>/);
+});
+test("/api/robot/chat supports optional Web Search and streamRobotReply forwards useWebSearch and sources", async () => {
+  const countBefore = calls.length;
+  const res = await fetch(url + "/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("tin tức AI mới nhất")], useWebSearch: true })
+  });
+  assert.equal(res.status, 200);
+  const events = (await res.text()).trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(events.some(event => typeof event.status === "string" && event.status.includes("trên web")),
+    "Expected live web search status update on /api/robot/chat.");
+  const done = events.at(-1);
+  assert.equal(done.done, true);
+  assert.deepEqual(done.sources.map(source => [source.kind, source.url]),
+    [["web", "https://example.com/ai-news"]]);
+  const firstCall = calls[countBefore];
+  const toolNames = (firstCall.tools ?? []).map(t => t.function?.name);
+  assert.ok(toolNames.includes("Robot-PlayMusic"));
+  assert.ok(toolNames.includes("Web-SearchWeb"));
+  assert.ok(!toolNames.some(name => name?.startsWith("Catalog-")));
+  assert.match(firstCall.messages[0].content, /<domain_robot>/);
+  assert.match(firstCall.messages[0].content, /<domain_web_search>/);
+
+  let sentBody;
+  const original = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    sentBody = JSON.parse(init.body);
+    return new Response('{"delta":"Tin mới"}\n{"done":true,"actions":[],"sources":[{"id":"web:https://example.com/ai-news","kind":"web","title":"AI News Today","url":"https://example.com/ai-news"}]}\n');
+  };
+  try {
+    const reply = await streamRobotReply([user("tin tức AI mới nhất")], () => {}, new AbortController().signal, undefined, { useWebSearch: true });
+    assert.equal(sentBody.useWebSearch, true);
+    assert.equal(reply.text, "Tin mới");
+    assert.equal(reply.sources.length, 1);
+    assert.equal(reply.sources[0].url, "https://example.com/ai-news");
+
+    assert.equal(inferSpeechLanguage("Xin chào bạn", "auto"), "vi");
+    assert.equal(inferSpeechLanguage("Hello friend", "auto"), undefined);
+    assert.equal(inferSpeechLanguage("OK YouTube", "vi"), "vi");
+
+    let ttsBody;
+    globalThis.fetch = async (_url, init) => {
+      ttsBody = JSON.parse(init.body);
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    };
+    await synthesizeSpeech("Chào bạn, mình đã mở nhạc giúp bạn rồi nhé.", { language: "auto", model: "selfhosted-tts/vieneu-tts" });
+    assert.equal(ttsBody.language, "vi");
+    assert.equal(ttsBody.model, "selfhosted-tts/vieneu-tts");
+  } finally { globalThis.fetch = original; }
 });
 test("/api/shops and siteKey overrides behave cleanly when Postgres is unconfigured", async () => {
   const shopsRes = await fetch(url + "/api/shops");

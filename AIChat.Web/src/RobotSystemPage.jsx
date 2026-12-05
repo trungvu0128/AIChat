@@ -1,10 +1,11 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   bootstrapAdmin,
   createAdminUser,
   deleteAdminUser,
   fetchAdminUsers,
   fetchShops,
+  inferSpeechLanguage,
   streamRobotReply,
   stripMarkdownForSpeech,
   synthesizeSpeech,
@@ -13,13 +14,22 @@ import {
   warmupVoiceEngine
 } from "./chat-api";
 import VoiceOrbOverlay from "./VoiceOrbOverlay";
+import VoiceSettingsFields from "./VoiceSettingsFields";
 import {
+  applyMusicDucking,
   formatCountdown,
   isTypingTarget,
+  loadRobotSttLanguage,
+  loadRobotTtsModel,
+  loadRobotWebSearch,
   loadSavedReminders,
   parseMusicAction,
   playChimeBell,
-  saveReminders
+  saveReminders,
+  saveRobotSttLanguage,
+  saveRobotTtsModel,
+  saveRobotWebSearch,
+  unlockMusicAudioContext
 } from "./robot-helpers";
 
 const ROBOT_SAMPLES = [
@@ -28,6 +38,19 @@ const ROBOT_SAMPLES = [
   "Chào khách thân thiện kèm biểu cảm vui vẻ",
   "Dừng phát nhạc giúp mình"
 ];
+
+const ROBOT_WEB_SAMPLES = [
+  "Tin tức công nghệ mới nhất hôm nay",
+  "Thời tiết Hà Nội hôm nay thế nào?"
+];
+
+function sourceHost(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
 
 const EXPRESSION_LABELS = {
   neutral: "🙂 Bình thường",
@@ -47,6 +70,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [robotSpeak, setRobotSpeak] = useState(true);
+  const [robotWebSearch, setRobotWebSearch] = useState(() => loadRobotWebSearch());
+  const [robotSttLanguage, setRobotSttLanguage] = useState(() => loadRobotSttLanguage());
+  const [robotTtsModel, setRobotTtsModel] = useState(() => loadRobotTtsModel());
   const [robotRecording, setRobotRecording] = useState(false);
   const [robotTranscribing, setRobotTranscribing] = useState(false);
   const [robotSpeaking, setRobotSpeaking] = useState(false);
@@ -71,6 +97,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotAudioPlayerRef = useRef(null);
   const robotMusicBaseVolRef = useRef(1);
   const robotMusicDuckedRef = useRef(false);
+  const robotMusicShouldDuckRef = useRef(false);
   const robotMusicPausedRef = useRef(false);
   const pttActiveRef = useRef(false);
   const pttTempUnmuteRef = useRef(false);
@@ -88,6 +115,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVoiceSeqRef = useRef(0);
   const robotMessagesRef = useRef([]);
   robotMessagesRef.current = messages;
+  const webSearchAvailable = Boolean(capabilities?.webSearchAvailable);
+  const robotWebSearchRef = useRef(false);
+  robotWebSearchRef.current = webSearchAvailable && robotWebSearch;
+  const robotSttLanguageRef = useRef(robotSttLanguage);
+  robotSttLanguageRef.current = robotSttLanguage;
+  const robotTtsModelRef = useRef(robotTtsModel);
+  robotTtsModelRef.current = robotTtsModel;
 
   const postgresConnected = Boolean(capabilities?.postgres?.connected);
   const canManageUsers = postgresConnected && (!adminSession?.enabled || adminSession?.user?.role === "super_admin");
@@ -215,9 +249,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
   }
 
-  async function sendRobotCommand(rawText) {
+  async function sendRobotCommand(rawText, { detectedLanguage } = {}) {
     const text = rawText.trim();
     if (!text || busy) return;
+    unlockMusicAudioContext();
     setError("");
     const userTurn = { role: "user", text };
     const nextHistory = [...messages, userTurn];
@@ -240,7 +275,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setPendingStatus("");
         },
         controller.signal,
-        status => setPendingStatus(status)
+        status => setPendingStatus(status),
+        { useWebSearch: robotWebSearchRef.current }
       );
       setMessages([
         ...nextHistory,
@@ -248,6 +284,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           role: "assistant",
           text: res.text,
           actions: res.actions ?? [],
+          sources: res.sources ?? [],
           elapsedMs: res.elapsedMs
         }
       ]);
@@ -256,7 +293,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       const willSpeak = robotSpeak && Boolean(res.text) && capabilities?.ttsAvailable !== false;
       executeRobotActions(res.actions, { deferMusic: willSpeak });
       if (willSpeak) {
-        playRobotSpeech(res.text, { onDone: flushPendingMusic });
+        playRobotSpeech(res.text, { onDone: flushPendingMusic, detectedLanguage });
       }
     } catch (err) {
       if (err?.name !== "AbortError") {
@@ -352,7 +389,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotSpeaking(false);
   }
 
-  async function playRobotSpeech(text, { onDone } = {}) {
+  async function playRobotSpeech(text, { onDone, detectedLanguage } = {}) {
     const clean = stripMarkdownForSpeech(text);
     if (!clean) { onDone?.(); return; }
     stopRobotSpeech();
@@ -362,7 +399,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotSpeaking(true);
     if (robotVoiceRef.current) setRobotVoicePhase("speaking");
     try {
-      const blob = await synthesizeSpeech(clean, { language: "vi", signal: ac.signal });
+      const ttsLanguage = inferSpeechLanguage(clean, robotSttLanguageRef.current)
+        ?? (detectedLanguage && detectedLanguage !== "auto" ? detectedLanguage : undefined);
+      const blob = await synthesizeSpeech(clean, {
+        model: robotTtsModelRef.current || undefined,
+        language: ttsLanguage,
+        signal: ac.signal
+      });
       const url = URL.createObjectURL(blob);
       const audio = robotAudioRef.current ?? new Audio();
       robotAudioRef.current = audio;
@@ -423,8 +466,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     flushPendingMusic();
     const el = robotAudioPlayerRef.current;
     if (el) {
-      robotMusicDuckedRef.current = false;
-      el.volume = robotMusicBaseVolRef.current;
+      applyMusicDucking(el, false, robotMusicBaseVolRef.current, robotMusicDuckedRef);
       if (!robotMusicPausedRef.current) {
         setTimeout(() => {
           if (robotAudioPlayerRef.current && robotAudioPlayerRef.current.paused && !robotMusicPausedRef.current) {
@@ -435,7 +477,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
   }
 
-  async function runRobotVoiceTurn(spokenText) {
+  async function runRobotVoiceTurn(spokenText, detectedLanguage) {
     const trimmed = String(spokenText ?? "").trim();
     if (!trimmed || !robotVoiceRef.current) return;
     abortRef.current?.abort();
@@ -454,18 +496,26 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           streamed += delta;
           setRobotVoiceCaption({ user: trimmed, assistant: streamed });
         },
-        controller.signal
+        controller.signal,
+        status => setRobotVoiceStatus(status),
+        { useWebSearch: robotWebSearchRef.current }
       );
       if (controller.signal.aborted || !robotVoiceRef.current) return;
       setMessages([
         ...nextHistory,
-        { role: "assistant", text: res.text, actions: res.actions ?? [], elapsedMs: res.elapsedMs }
+        {
+          role: "assistant",
+          text: res.text,
+          actions: res.actions ?? [],
+          sources: res.sources ?? [],
+          elapsedMs: res.elapsedMs
+        }
       ]);
       setRobotVoiceCaption({ user: trimmed, assistant: res.text });
       const willSpeak = Boolean(res.text) && capabilities?.ttsAvailable !== false;
       executeRobotActions(res.actions, { deferMusic: willSpeak });
       if (willSpeak) {
-        await playRobotSpeech(res.text, { onDone: flushPendingMusic });
+        await playRobotSpeech(res.text, { onDone: flushPendingMusic, detectedLanguage });
       } else {
         setRobotVoicePhase("listening");
       }
@@ -481,6 +531,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
   async function startRobotVoiceMode() {
     if (robotVoiceRef.current) return;
+    unlockMusicAudioContext();
     warmupVoiceEngine();
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
@@ -564,11 +615,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoiceStatus("Đang nhận diện giọng nói…");
           try {
             const file = new File([blob], `robot-voice-${Date.now()}.${ext}`, { type });
-            const res = await transcribeAudio(file, { language: "vi", signal: sttAc.signal });
+            const res = await transcribeAudio(file, { language: robotSttLanguageRef.current, signal: sttAc.signal });
             if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
             const spoken = (res.text ?? "").trim();
             if (spoken) {
-              await runRobotVoiceTurn(spoken);
+              await runRobotVoiceTurn(spoken, res.language);
             } else {
               setRobotVoicePhase("listening");
               setRobotVoiceStatus("Không nghe rõ chữ — mời bạn nói lại…");
@@ -653,19 +704,37 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   }, [robotReminders]);
 
   useEffect(() => {
+    saveRobotWebSearch(robotWebSearch);
+  }, [robotWebSearch]);
+
+  useEffect(() => {
+    saveRobotSttLanguage(robotSttLanguage);
+  }, [robotSttLanguage]);
+
+  useEffect(() => {
+    saveRobotTtsModel(robotTtsModel);
+  }, [robotTtsModel]);
+
+  const shouldDuckMusic =
+    robotRecording ||
+    robotTranscribing ||
+    busy ||
+    robotSpeaking ||
+    (robotVoiceOpen && robotVoicePhase !== "listening");
+  robotMusicShouldDuckRef.current = shouldDuckMusic;
+
+  useEffect(() => {
     const el = robotAudioPlayerRef.current;
     if (!el || !robotMusic) return;
-    const shouldDuck = (robotVoiceOpen && robotVoicePhase !== "listening") || robotSpeaking;
-    robotMusicDuckedRef.current = shouldDuck;
-    const base = robotMusicBaseVolRef.current;
-    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.1)) : base;
-  }, [robotVoiceOpen, robotVoicePhase, robotSpeaking, robotMusic]);
+    applyMusicDucking(el, shouldDuckMusic, robotMusicBaseVolRef.current, robotMusicDuckedRef);
+  }, [shouldDuckMusic, robotMusic]);
 
   useEffect(() => {
     const onKeyDown = e => {
       if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
       e.preventDefault();
+      unlockMusicAudioContext();
       if (robotVoiceOpen) {
         if (robotVoiceMutedRef.current) {
           pttTempUnmuteRef.current = true;
@@ -738,6 +807,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotRecorderRef.current?.stop();
       return;
     }
+    unlockMusicAudioContext();
     setError("");
     stopRobotSpeech();
     warmupVoiceEngine();
@@ -767,10 +837,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         setPendingStatus("Đang nhận diện giọng nói…");
         try {
           const file = new File([blob], `robot-${Date.now()}.${ext}`, { type });
-          const res = await transcribeAudio(file, { language: "vi" });
+          const res = await transcribeAudio(file, { language: robotSttLanguageRef.current });
           const spoken = (res.text ?? "").trim();
           if (spoken) {
-            await sendRobotCommand(spoken);
+            await sendRobotCommand(spoken, { detectedLanguage: res.language });
           } else {
             setError("Không nghe rõ nội dung. Hãy thử nói lại.");
           }
@@ -805,43 +875,60 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         </div>
 
         <div className="manage-grid-2">
-          <section className="manage-card">
-            <h3>Trạng thái Hệ thống</h3>
-            <div className="cap-model">{capabilities?.model ?? "Đang kiểm tra…"}</div>
-            <div className="cap-badges">
-              <span className={`cap-badge${postgresConnected ? " ok" : ""}`}>
-                Database: {postgresConnected ? "Đã kết nối" : "Chưa bật"}
-              </span>
-              <span className={`cap-badge${capabilities?.sttAvailable ? " ok" : ""}`}>
-                STT: {capabilities?.sttAvailable ? capabilities.sttModel ?? "Sẵn sàng" : "Tắt"}
-              </span>
-              <span className={`cap-badge${capabilities?.ttsAvailable ? " ok" : ""}`}>
-                TTS: {capabilities?.ttsAvailable ? capabilities.ttsModel ?? "Sẵn sàng" : "Tắt"}
-              </span>
-              <span className={`cap-badge${capabilities?.webSearchAvailable ? " ok" : ""}`}>
-                Web Search: {capabilities?.webSearchAvailable ? "Bật" : "Tắt"}
-              </span>
-            </div>
+          <div className="manage-detail-col">
+            <section className="manage-card">
+              <h3>Trạng thái Hệ thống</h3>
+              <div className="cap-model">{capabilities?.model ?? "Đang kiểm tra…"}</div>
+              <div className="cap-badges">
+                <span className={`cap-badge${postgresConnected ? " ok" : ""}`}>
+                  Database: {postgresConnected ? "Đã kết nối" : "Chưa bật"}
+                </span>
+                <span className={`cap-badge${capabilities?.sttAvailable ? " ok" : ""}`}>
+                  STT: {capabilities?.sttAvailable ? capabilities.sttModel ?? "Sẵn sàng" : "Tắt"}
+                </span>
+                <span className={`cap-badge${capabilities?.ttsAvailable ? " ok" : ""}`}>
+                  TTS: {capabilities?.ttsAvailable ? capabilities.ttsModel ?? "Sẵn sàng" : "Tắt"}
+                </span>
+                <span className={`cap-badge${capabilities?.webSearchAvailable ? " ok" : ""}`}>
+                  Web Search: {capabilities?.webSearchAvailable ? "Bật" : "Tắt"}
+                </span>
+              </div>
 
-            <div className="guard-pipeline-list">
-              <div className="guard-pipeline-item">
-                <strong>Bảo mật &amp; Giới hạn truy cập</strong>
-                <p>
-                  Đăng nhập Admin: <strong>{capabilities?.security?.adminAuthEnabled ? "Đã bật" : "Chưa bật"}</strong>
-                  {" · "}
-                  Rate Limit: <strong>
-                    {capabilities?.security?.rateLimitEnabled
-                      ? `${capabilities.security.chatPerMinutePerIp} req/phút/IP`
-                      : "Tắt"}
-                  </strong>
-                </p>
+              <div className="guard-pipeline-list">
+                <div className="guard-pipeline-item">
+                  <strong>Bảo mật &amp; Giới hạn truy cập</strong>
+                  <p>
+                    Đăng nhập Admin: <strong>{capabilities?.security?.adminAuthEnabled ? "Đã bật" : "Chưa bật"}</strong>
+                    {" · "}
+                    Rate Limit: <strong>
+                      {capabilities?.security?.rateLimitEnabled
+                        ? `${capabilities.security.chatPerMinutePerIp} req/phút/IP`
+                        : "Tắt"}
+                    </strong>
+                  </p>
+                </div>
+                <div className="guard-pipeline-item">
+                  <strong>Chế độ Robot (Voice)</strong>
+                  <p>Trả lời ngắn gọn bằng văn nói tự nhiên (tự bỏ Markdown/URL) để đọc qua loa mượt nhất.</p>
+                </div>
               </div>
-              <div className="guard-pipeline-item">
-                <strong>Chế độ Robot (Voice)</strong>
-                <p>Trả lời ngắn gọn bằng văn nói tự nhiên (tự bỏ Markdown/URL) để đọc qua loa mượt nhất.</p>
+            </section>
+
+            <section className="manage-card">
+              <div>
+                <h3>Giọng nói Robot (STT &amp; TTS)</h3>
+                <p className="panel-muted">Chọn ngôn ngữ nhận diện và giọng đọc cho Robot (tự lưu cho các lần sau).</p>
               </div>
-            </div>
-          </section>
+              <VoiceSettingsFields
+                capabilities={capabilities}
+                sttLanguage={robotSttLanguage}
+                ttsModel={robotTtsModel}
+                idPrefix="robot"
+                onChangeSttLanguage={setRobotSttLanguage}
+                onChangeTtsModel={setRobotTtsModel}
+              />
+            </section>
+          </div>
 
           <section className="manage-card">
             <div className="manage-card-head">
@@ -878,8 +965,27 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
               </div>
             </div>
 
+            <div className="setting-box robot-options-box">
+              <label className="setting-toggle">
+                <input
+                  type="checkbox"
+                  checked={webSearchAvailable && robotWebSearch}
+                  disabled={!webSearchAvailable}
+                  onChange={event => setRobotWebSearch(event.target.checked)}
+                />
+                <span>
+                  <strong>Tìm kiếm Web (<code>useWebSearch</code>)</strong>
+                  <small>
+                    {webSearchAvailable
+                      ? "Cho phép Robot tra cứu tin tức, thời tiết và thông tin mới qua Internet."
+                      : "Server đang tắt hoặc chưa cấu hình WebSearch."}
+                  </small>
+                </span>
+              </label>
+            </div>
+
             <div className="presets">
-              {ROBOT_SAMPLES.map(sample => (
+              {[...ROBOT_SAMPLES, ...(webSearchAvailable && robotWebSearch ? ROBOT_WEB_SAMPLES : [])].map(sample => (
                 <button key={sample} type="button" className="chip" disabled={busy} onClick={() => sendRobotCommand(sample)}>
                   {sample}
                 </button>
@@ -936,7 +1042,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                     controls
                     autoPlay
                     src={`/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`}
-                    onPlay={() => { robotMusicPausedRef.current = false; }}
+                    onPlay={e => {
+                      robotMusicPausedRef.current = false;
+                      applyMusicDucking(e.currentTarget, robotMusicShouldDuckRef.current, robotMusicBaseVolRef.current, robotMusicDuckedRef);
+                    }}
+                    onLoadedMetadata={e => {
+                      applyMusicDucking(e.currentTarget, robotMusicShouldDuckRef.current, robotMusicBaseVolRef.current, robotMusicDuckedRef);
+                    }}
                     onPause={e => { if (!e.currentTarget.ended) robotMusicPausedRef.current = true; }}
                     onEnded={playNextRobotTrack}
                     onVolumeChange={e => {
@@ -1026,6 +1138,25 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                           <code>{JSON.stringify(act.parameters)}</code>
                         </span>
                       ))}
+                    </div>
+                  )}
+                  {msg.sources?.length > 0 && (
+                    <div className="source-pills" aria-label="Nguồn tham khảo">
+                      {msg.sources.map(source => {
+                        const isHttp = /^https?:\/\//i.test(source.url ?? "");
+                        const label = (isHttp && sourceHost(source.url)) || source.title;
+                        return isHttp ? (
+                          <a key={source.id ?? source.url} className="source-pill" href={source.url} target="_blank" rel="noreferrer" title={source.title}>
+                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                              <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
+                              <path d="M2 8h12M8 2a8.5 8.5 0 0 1 0 12M8 2a8.5 8.5 0 0 0 0 12" stroke="currentColor" strokeWidth="1.2" />
+                            </svg>
+                            <span>{label}</span>
+                          </a>
+                        ) : (
+                          <span key={source.id ?? label} className="source-pill" title={source.title}><span>{label}</span></span>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

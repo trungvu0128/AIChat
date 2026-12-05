@@ -345,13 +345,18 @@ export async function saveShopWidgetConfig(siteKey, widgetConfig, signal) {
   return data?.shop;
 }
 
-export async function streamRobotReply(messages, onDelta, signal, onStatus) {
+export async function streamRobotReply(messages, onDelta, signal, onStatus, options = {}) {
+  const body = {
+    messages: messages.map(({ role, text }) => ({ role, text }))
+  };
+  if (typeof options?.useWebSearch === "boolean") {
+    body.useWebSearch = options.useWebSearch;
+  }
+
   const response = await fetch("/api/robot/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      messages: messages.map(({ role, text }) => ({ role, text }))
-    }),
+    body: JSON.stringify(body),
     signal: signal ?? AbortSignal.timeout(90000)
   });
   if (!response.ok || !response.body) {
@@ -380,6 +385,8 @@ export async function streamRobotReply(messages, onDelta, signal, onStatus) {
   return {
     text: visibleAssistantText(fullText) || fullText,
     actions: completion.actions ?? [],
+    sources: completion.sources ?? [],
+    images: completion.images ?? [],
     elapsedMs: completion.elapsedMs ?? null
   };
 }
@@ -424,14 +431,22 @@ export async function transcribeAudio(file, { language, prompt, signal } = {}) {
   return data;
 }
 
+export function inferSpeechLanguage(text, preferredLanguage) {
+  const value = String(text ?? "");
+  if (/[\u00C0-\u024F\u1E00-\u1EFF]/u.test(value)) return "vi";
+  if (preferredLanguage && preferredLanguage !== "auto") return preferredLanguage;
+  return undefined;
+}
+
 export async function synthesizeSpeech(input, { model, language, signal } = {}) {
+  const effectiveLanguage = inferSpeechLanguage(input, language);
   const response = await fetch("/api/chat/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       input,
       ...(model ? { model } : {}),
-      ...(language && language !== "auto" ? { language } : {})
+      ...(effectiveLanguage ? { language: effectiveLanguage } : {})
     }),
     signal: signal ?? AbortSignal.timeout(30000)
   });

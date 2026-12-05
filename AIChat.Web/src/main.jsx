@@ -8,6 +8,7 @@ import {
   fetchCapabilities,
   fetchPersistedChats,
   importPersistedChats,
+  inferSpeechLanguage,
   logoutAdmin,
   normalizeSettings,
   patchPersistedChat,
@@ -28,12 +29,14 @@ import SettingsPanel from "./SettingsPanel";
 import ShopsPage from "./ShopsPage";
 import VoiceOrbOverlay from "./VoiceOrbOverlay";
 import {
+  applyMusicDucking,
   formatCountdown,
   isTypingTarget,
   loadSavedReminders,
   parseMusicAction,
   playChimeBell,
-  saveReminders
+  saveReminders,
+  unlockMusicAudioContext
 } from "./robot-helpers";
 import { ProductCards, QuoteDialog } from "./ProductCards";
 import { isSupportedImage, readImage } from "./image-file";
@@ -265,6 +268,7 @@ function App() {
   const chatAudioPlayerRef = useRef(null);
   const chatMusicBaseVolRef = useRef(1);
   const chatMusicDuckedRef = useRef(false);
+  const chatMusicShouldDuckRef = useRef(false);
   const chatMusicPausedRef = useRef(false);
   const chatPttActiveRef = useRef(false);
   const chatPttTempUnmuteRef = useRef(false);
@@ -414,14 +418,18 @@ function App() {
     return () => clearInterval(timer);
   }, [chatReminders]);
 
+  const shouldDuckChatMusic =
+    recording ||
+    transcribing ||
+    Boolean(pending) ||
+    (voiceChatActive && voicePhase !== "listening");
+  chatMusicShouldDuckRef.current = shouldDuckChatMusic;
+
   useEffect(() => {
     const el = chatAudioPlayerRef.current;
     if (!el || !chatMusic) return;
-    const shouldDuck = voiceChatActive && voicePhase !== "listening";
-    chatMusicDuckedRef.current = shouldDuck;
-    const base = chatMusicBaseVolRef.current;
-    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.1)) : base;
-  }, [voiceChatActive, voicePhase, chatMusic]);
+    applyMusicDucking(el, shouldDuckChatMusic, chatMusicBaseVolRef.current, chatMusicDuckedRef);
+  }, [shouldDuckChatMusic, chatMusic]);
 
   useEffect(() => {
     if (activeView !== "playground") return undefined;
@@ -429,6 +437,7 @@ function App() {
       if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
       e.preventDefault();
+      unlockMusicAudioContext();
       if (voiceChatActive) {
         if (voiceMutedRef.current) {
           chatPttTempUnmuteRef.current = true;
@@ -607,10 +616,11 @@ function App() {
     await sendMessage(input);
   }
 
-  async function sendMessage(rawText, { fromVoice = false } = {}) {
+  async function sendMessage(rawText, { fromVoice = false, detectedLanguage } = {}) {
     const text = String(rawText ?? "").trim();
     const activeAttachment = fromVoice ? null : attachment;
     if (!text && !activeAttachment) return;
+    unlockMusicAudioContext();
     if (requests.current.has(sessionKey)) {
       if (!fromVoice) return;
       requests.current.get(sessionKey)?.abort();
@@ -661,8 +671,10 @@ function App() {
     let reply = "";
     let activity = "Đang xử lý yêu cầu…";
     let spokenOffset = 0;
-    const ttsLanguage = currentSettings.sttLanguage;
+    const preferredSttLang = currentSettings.sttLanguage;
     const ttsModel = currentSettings.ttsModel || undefined;
+    const resolveTtsLang = sampleText => inferSpeechLanguage(sampleText, preferredSttLang)
+      ?? (detectedLanguage && detectedLanguage !== "auto" ? detectedLanguage : undefined);
     try {
       const imageData = activeAttachment ? await readImage(activeAttachment) : undefined;
       if (activeAttachment) {
@@ -684,7 +696,7 @@ function App() {
           const match = slice.match(/^([\s\S]{8,}?(?:[.!?]+(?=\s|\n|$)|\n+))\s*/);
           if (match) {
             spokenOffset += match[0].length;
-            enqueueTts(match[1], ttsLanguage, chat.id, ttsModel);
+            enqueueTts(match[1], resolveTtsLang(visible), chat.id, ttsModel);
           }
         }
       }, controller.signal, imageData, statusText => {
@@ -697,7 +709,7 @@ function App() {
       if (!finalVisible.trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
       if (fromVoice && voiceChatRef.current) {
         const tail = finalVisible.slice(spokenOffset).trim();
-        if (tail) enqueueTts(tail, ttsLanguage, chat.id, ttsModel);
+        if (tail) enqueueTts(tail, resolveTtsLang(finalVisible), chat.id, ttsModel);
       }
       if (Array.isArray(actions) && actions.length > 0) {
         const deferMusic = fromVoice && voiceChatRef.current && (ttsDrainingRef.current || ttsQueueRef.current.length > 0);
@@ -809,6 +821,7 @@ function App() {
 
     const targetSession = sessionKey;
     const targetLanguage = currentSettings.sttLanguage;
+    unlockMusicAudioContext();
     warmupVoiceEngine();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1016,8 +1029,7 @@ function App() {
     }
     const el = chatAudioPlayerRef.current;
     if (el) {
-      chatMusicDuckedRef.current = false;
-      el.volume = chatMusicBaseVolRef.current;
+      applyMusicDucking(el, false, chatMusicBaseVolRef.current, chatMusicDuckedRef);
       if (!chatMusicPausedRef.current) {
         setTimeout(() => {
           if (chatAudioPlayerRef.current && chatAudioPlayerRef.current.paused && !chatMusicPausedRef.current) {
@@ -1042,6 +1054,7 @@ function App() {
 
     const targetSession = sessionKey;
     voiceSessionRef.current = targetSession;
+    unlockMusicAudioContext();
     warmupVoiceEngine();
     // Unlock a reusable Audio element synchronously inside the user gesture for mobile/browser autoplay.
     if (!voicePlayerRef.current) voicePlayerRef.current = new Audio();
@@ -1120,7 +1133,7 @@ function App() {
             if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
             const spoken = (res.text ?? "").trim();
             if (spoken) {
-              await sendMessageRef.current?.(spoken, { fromVoice: true });
+              await sendMessageRef.current?.(spoken, { fromVoice: true, detectedLanguage: res.language });
             } else {
               updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
             }
@@ -1468,7 +1481,13 @@ function App() {
                 controls
                 autoPlay
                 src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
-                onPlay={() => { chatMusicPausedRef.current = false; }}
+                onPlay={e => {
+                  chatMusicPausedRef.current = false;
+                  applyMusicDucking(e.currentTarget, chatMusicShouldDuckRef.current, chatMusicBaseVolRef.current, chatMusicDuckedRef);
+                }}
+                onLoadedMetadata={e => {
+                  applyMusicDucking(e.currentTarget, chatMusicShouldDuckRef.current, chatMusicBaseVolRef.current, chatMusicDuckedRef);
+                }}
                 onPause={e => { if (!e.currentTarget.ended) chatMusicPausedRef.current = true; }}
                 onEnded={playNextChatTrack}
                 onVolumeChange={e => {

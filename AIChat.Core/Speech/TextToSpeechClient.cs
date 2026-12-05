@@ -42,41 +42,75 @@ public sealed class GatewayTextToSpeechClient(
         string input = CatalogData.Clean(request.Input)
             ?? throw new ArgumentException("Input text is required.", nameof(request));
         string effectiveModel = CatalogData.Clean(request.Model) ?? model;
+        string? requestLanguage = CatalogData.Clean(request.Language);
+        if (string.Equals(requestLanguage, "auto", StringComparison.OrdinalIgnoreCase))
+            requestLanguage = null;
 
+        string? effectiveLanguage = requestLanguage;
+        bool isVietnamese = ContainsVietnameseDiacritics(input);
         bool isAutoEnglish = false;
-        if (CatalogData.Clean(englishModel) is { } enModel
+
+        if (isVietnamese)
+        {
+            effectiveLanguage = "vi";
+            if (IsEnglishVoiceModel(effectiveModel))
+            {
+                effectiveModel = !IsEnglishVoiceModel(model)
+                    ? model
+                    : (CatalogData.Clean(fallbackModel) is { } fb && !IsEnglishVoiceModel(fb)
+                        ? fb
+                        : "edge-tts/vi-VN-HoaiMyNeural");
+            }
+        }
+        else if (!string.Equals(effectiveLanguage, "vi", StringComparison.OrdinalIgnoreCase)
+            && CatalogData.Clean(englishModel) is { } enModel
             && !IsEnglishVoiceModel(effectiveModel)
             && IsLikelyEnglish(input))
         {
             effectiveModel = enModel;
             isAutoEnglish = true;
+            effectiveLanguage ??= "en";
         }
 
         try
         {
-            return await SendSynthesizeAsync(input, effectiveModel, request.Language, cancellationToken);
+            return await SendSynthesizeAsync(input, effectiveModel, effectiveLanguage, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested
             && (ex is HttpRequestException or InvalidDataException)
-            && ResolveFallbackModel(isAutoEnglish, effectiveModel) is { } fallback)
+            && ResolveFallbackModel(isAutoEnglish, isVietnamese, effectiveModel) is { } fallback)
         {
-            return await SendSynthesizeAsync(input, fallback, request.Language, cancellationToken);
+            return await SendSynthesizeAsync(input, fallback, effectiveLanguage, cancellationToken);
         }
     }
 
-    private string? ResolveFallbackModel(bool isAutoEnglish, string failedModel)
+    private string? ResolveFallbackModel(bool isAutoEnglish, bool isVietnamese, string failedModel)
     {
         if (isAutoEnglish && !string.Equals(failedModel, "edge-tts/en-US-AriaNeural", StringComparison.OrdinalIgnoreCase))
             return "edge-tts/en-US-AriaNeural";
         if (CatalogData.Clean(fallbackModel) is { } fallback
-            && !string.Equals(fallback, failedModel, StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(fallback, failedModel, StringComparison.OrdinalIgnoreCase)
+            && !(isVietnamese && IsEnglishVoiceModel(fallback)))
             return fallback;
+        if (isVietnamese && !string.Equals(failedModel, "edge-tts/vi-VN-HoaiMyNeural", StringComparison.OrdinalIgnoreCase))
+            return "edge-tts/vi-VN-HoaiMyNeural";
         return null;
     }
 
     private static bool IsEnglishVoiceModel(string voiceModel) =>
         voiceModel.Contains("kokoro", StringComparison.OrdinalIgnoreCase)
         || voiceModel.Contains("/en-", StringComparison.OrdinalIgnoreCase);
+
+    public static bool ContainsVietnameseDiacritics(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        foreach (char c in text)
+        {
+            if ((c >= '\u00C0' && c <= '\u024F') || (c >= '\u1E00' && c <= '\u1EFF'))
+                return true;
+        }
+        return false;
+    }
 
     public static bool IsLikelyEnglish(string text)
     {

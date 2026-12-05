@@ -281,9 +281,17 @@ Check(ttsFallbackRes.Model == "edge-tts/vi-VN-HoaiMyNeural"
 var bilingualTts = new GatewayTextToSpeechClient(ttsHttp, new Uri("http://localhost/v1/audio/speech"), "secret",
     "selfhosted-tts/vieneu-tts/NgocHuyen", fallbackModel: "edge-tts/vi-VN-HoaiMyNeural", englishModel: "selfhosted-tts/kokoro/af_heart");
 var enSwitchRes = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("Good morning, how are you?"), default);
-var viStayRes = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("Chào buổi sáng nhé"), default);
-Check(enSwitchRes.Model == "selfhosted-tts/kokoro/af_heart" && viStayRes.Model == "selfhosted-tts/vieneu-tts/NgocHuyen",
-    "GatewayTextToSpeechClient must auto-switch English sentences to englishModel and keep Vietnamese on primary model.");
+var viStayRes = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("Chào buổi sáng nhé", Language: "auto"), default);
+Check(enSwitchRes.Model == "selfhosted-tts/kokoro/af_heart"
+    && viStayRes.Model == "selfhosted-tts/vieneu-tts/NgocHuyen"
+    && ttsHandler.LastBody.Contains("\"language\":\"vi\""),
+    "GatewayTextToSpeechClient must auto-switch English sentences to englishModel and keep Vietnamese on primary model with language=vi.");
+var viFromEnVoice = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("Hôm nay trời rất đẹp", Model: "selfhosted-tts/kokoro/af_heart", Language: "auto"), default);
+Check(viFromEnVoice.Model == "selfhosted-tts/vieneu-tts/NgocHuyen" && ttsHandler.LastBody.Contains("\"language\":\"vi\""),
+    "GatewayTextToSpeechClient must switch Vietnamese text away from English TTS voices.");
+var viAsciiLocked = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("OK YouTube", Language: "vi"), default);
+Check(viAsciiLocked.Model == "selfhosted-tts/vieneu-tts/NgocHuyen",
+    "GatewayTextToSpeechClient must not switch to englishModel when language is explicitly vi.");
 Console.WriteLine("Text-to-speech client passed.");
 
 string ddl = PostgresSchema.BuildDdl();

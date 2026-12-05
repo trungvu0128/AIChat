@@ -1,4 +1,119 @@
 const REMINDERS_STORAGE_KEY = "aichat_reminders_v1";
+const ROBOT_WEB_SEARCH_STORAGE_KEY = "aichat.robot.webSearch.v1";
+const ROBOT_STT_LANGUAGE_STORAGE_KEY = "aichat.robot.sttLanguage.v1";
+const ROBOT_TTS_MODEL_STORAGE_KEY = "aichat.robot.ttsModel.v1";
+
+export function loadRobotWebSearch() {
+  try {
+    return localStorage.getItem(ROBOT_WEB_SEARCH_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveRobotWebSearch(enabled) {
+  try {
+    localStorage.setItem(ROBOT_WEB_SEARCH_STORAGE_KEY, enabled ? "true" : "false");
+  } catch { /* Ignore storage quota errors. */ }
+}
+
+export function loadRobotSttLanguage() {
+  try {
+    const val = localStorage.getItem(ROBOT_STT_LANGUAGE_STORAGE_KEY);
+    return val === "auto" || val === "en" ? val : "vi";
+  } catch {
+    return "vi";
+  }
+}
+
+export function saveRobotSttLanguage(language) {
+  try {
+    const val = language === "auto" || language === "en" ? language : "vi";
+    localStorage.setItem(ROBOT_STT_LANGUAGE_STORAGE_KEY, val);
+  } catch { /* Ignore storage quota errors. */ }
+}
+
+export function loadRobotTtsModel() {
+  try {
+    const val = localStorage.getItem(ROBOT_TTS_MODEL_STORAGE_KEY);
+    return typeof val === "string" ? val.trim().slice(0, 120) : "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveRobotTtsModel(model) {
+  try {
+    localStorage.setItem(ROBOT_TTS_MODEL_STORAGE_KEY, typeof model === "string" ? model.trim().slice(0, 120) : "");
+  } catch { /* Ignore storage quota errors. */ }
+}
+
+let sharedMusicAudioCtx = null;
+const musicAudioGraphMap = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+
+export function unlockMusicAudioContext(onUnlocked) {
+  if (typeof window === "undefined") return null;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedMusicAudioCtx || sharedMusicAudioCtx.state === "closed") {
+    try {
+      sharedMusicAudioCtx = new AudioCtx();
+    } catch {
+      return null;
+    }
+  }
+  if (sharedMusicAudioCtx.state === "suspended") {
+    sharedMusicAudioCtx.resume().then(() => {
+      if (sharedMusicAudioCtx?.state === "running") onUnlocked?.();
+    }).catch(() => {});
+  }
+  return sharedMusicAudioCtx;
+}
+
+export function applyMusicDucking(el, shouldDuck, baseVolume, duckedFlagRef) {
+  if (!el) return;
+  const safeBase = Number.isFinite(baseVolume) ? Math.max(0, Math.min(1, baseVolume)) : 1;
+  const targetRatio = shouldDuck ? 0.1 : 1;
+
+  if (musicAudioGraphMap) {
+    let entry = musicAudioGraphMap.get(el);
+    if (!entry) {
+      const ctx = unlockMusicAudioContext(() => applyMusicDucking(el, shouldDuck, safeBase, duckedFlagRef));
+      if (ctx && ctx.state === "running") {
+        try {
+          const source = ctx.createMediaElementSource(el);
+          const gain = ctx.createGain();
+          gain.gain.value = targetRatio;
+          source.connect(gain);
+          gain.connect(ctx.destination);
+          entry = { ctx, gain };
+          musicAudioGraphMap.set(el, entry);
+        } catch {
+          entry = null;
+        }
+      }
+    }
+    if (entry) {
+      if (entry.ctx.state === "suspended") entry.ctx.resume().catch(() => {});
+      if (duckedFlagRef) duckedFlagRef.current = false;
+      try {
+        entry.gain.gain.cancelScheduledValues(entry.ctx.currentTime);
+        entry.gain.gain.setTargetAtTime(targetRatio, entry.ctx.currentTime, 0.04);
+      } catch {
+        entry.gain.gain.value = targetRatio;
+      }
+      if (Math.abs(el.volume - safeBase) > 0.01) {
+        try { el.volume = safeBase; } catch { /* Ignore read-only volume on iOS/Safari. */ }
+      }
+      return;
+    }
+  }
+
+  if (duckedFlagRef) duckedFlagRef.current = Boolean(shouldDuck);
+  try {
+    el.volume = shouldDuck ? Math.max(0, Math.min(1, safeBase * 0.1)) : safeBase;
+  } catch { /* Ignore read-only volume on iOS/Safari. */ }
+}
 
 export function loadSavedReminders() {
   try {
