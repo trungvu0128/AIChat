@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace AIChat;
@@ -55,7 +56,10 @@ public sealed class GatewaySpeechToTextClient(
     string apiKey,
     string model = "groq/whisper-large-v3-turbo",
     string? defaultLanguage = "vi",
-    TimeSpan? timeout = null) : ISpeechToTextClient
+    TimeSpan? timeout = null,
+    Uri? fallbackEndpoint = null,
+    string? fallbackApiKey = null,
+    string? fallbackModel = null) : ISpeechToTextClient
 {
     private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(45);
 
@@ -74,6 +78,44 @@ public sealed class GatewaySpeechToTextClient(
         if (string.Equals(language, "auto", StringComparison.OrdinalIgnoreCase))
             language = null;
 
+        using var buffer = new MemoryStream();
+        await request.AudioStream.CopyToAsync(buffer, cancellationToken);
+        byte[] audioBytes = buffer.ToArray();
+
+        try
+        {
+            return await SendTranscribeAsync(
+                endpoint, apiKey, model, audioBytes, fileName, request.ContentType, language, request.Prompt, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+            && (ex is HttpRequestException or JsonException or InvalidDataException)
+            && fallbackEndpoint is not null
+            && fallbackEndpoint != endpoint)
+        {
+            return await SendTranscribeAsync(
+                fallbackEndpoint,
+                fallbackApiKey ?? apiKey,
+                CatalogData.Clean(fallbackModel) ?? "groq/whisper-large-v3-turbo",
+                audioBytes,
+                fileName,
+                request.ContentType,
+                language,
+                request.Prompt,
+                cancellationToken);
+        }
+    }
+
+    private async Task<SpeechTranscriptionResult> SendTranscribeAsync(
+        Uri targetEndpoint,
+        string targetApiKey,
+        string targetModel,
+        byte[] audioBytes,
+        string fileName,
+        string? contentType,
+        string? language,
+        string? rawPrompt,
+        CancellationToken cancellationToken)
+    {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(requestTimeout);
 
@@ -81,10 +123,10 @@ public sealed class GatewaySpeechToTextClient(
         using var form = new MultipartFormDataContent(boundary);
         form.Headers.ContentType = MediaTypeHeaderValue.Parse($"multipart/form-data; boundary={boundary}");
 
-        var fileContent = new StreamContent(request.AudioStream);
-        if (!string.IsNullOrWhiteSpace(request.ContentType))
+        var fileContent = new ByteArrayContent(audioBytes);
+        if (!string.IsNullOrWhiteSpace(contentType))
         {
-            string mime = request.ContentType.Split(';', 2)[0].Trim();
+            string mime = contentType.Split(';', 2)[0].Trim();
             if (MediaTypeHeaderValue.TryParse(mime, out var parsedType))
                 fileContent.Headers.ContentType = parsedType;
         }
@@ -96,18 +138,18 @@ public sealed class GatewaySpeechToTextClient(
         };
         form.Add(fileContent);
 
-        AddTextField(form, "model", model);
+        AddTextField(form, "model", targetModel);
         AddTextField(form, "response_format", "json");
 
         if (!string.IsNullOrWhiteSpace(language))
             AddTextField(form, "language", language);
 
-        if (CatalogData.Clean(request.Prompt) is { } prompt)
+        if (CatalogData.Clean(rawPrompt) is { } prompt)
             AddTextField(form, "prompt", prompt);
 
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = form };
-        if (!string.IsNullOrWhiteSpace(apiKey))
-            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetEndpoint) { Content = form };
+        if (!string.IsNullOrWhiteSpace(targetApiKey))
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", targetApiKey);
 
         using var response = await httpClient.SendAsync(httpRequest, linked.Token);
         response.EnsureSuccessStatusCode();
@@ -121,7 +163,7 @@ public sealed class GatewaySpeechToTextClient(
 
         return new SpeechTranscriptionResult(
             text,
-            model,
+            targetModel,
             CatalogData.Clean(payload.Language) ?? language);
     }
 
@@ -151,16 +193,22 @@ public sealed class GatewaySpeechToTextClient(
             return null;
 
         string? configuredEndpoint = AppSettings.Get("Stt:Endpoint", "AICHAT_STT_ENDPOINT");
+        Uri gatewaySttEndpoint = new(ChatClientFactory.Endpoint.ToString().TrimEnd('/') + "/audio/transcriptions");
         Uri endpoint = !string.IsNullOrWhiteSpace(configuredEndpoint)
             ? new Uri(configuredEndpoint.Trim())
-            : new Uri(ChatClientFactory.Endpoint.ToString().TrimEnd('/') + "/audio/transcriptions");
+            : gatewaySttEndpoint;
 
         string model = CatalogData.Clean(AppSettings.Get("Stt:Model", "AICHAT_STT_MODEL")) ?? "groq/whisper-large-v3-turbo";
         string? defaultLanguage = CatalogData.Clean(AppSettings.Get("Stt:Language", "AICHAT_STT_LANGUAGE")) ?? "vi";
+        string gatewayApiKey = AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey") ?? "local";
         string apiKey = AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY")
             ?? AppSettings.Get("WebSearch:ApiKey", "AICHAT_WEB_SEARCH_API_KEY")
-            ?? AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey")
-            ?? "local";
+            ?? gatewayApiKey;
+
+        Uri? fallbackEndpoint = !string.IsNullOrWhiteSpace(configuredEndpoint) && endpoint != gatewaySttEndpoint
+            ? gatewaySttEndpoint
+            : null;
+        string fallbackModel = CatalogData.Clean(AppSettings.Get("Stt:FallbackModel", "AICHAT_STT_FALLBACK_MODEL")) ?? "groq/whisper-large-v3-turbo";
 
         string timeoutRaw = AppSettings.Get("Stt:TimeoutSeconds", "AICHAT_STT_TIMEOUT_SECONDS") ?? "45";
         if (!int.TryParse(timeoutRaw, out int timeoutSeconds) || timeoutSeconds is < 1 or > 120)
@@ -172,7 +220,10 @@ public sealed class GatewaySpeechToTextClient(
             apiKey.Trim(),
             model,
             defaultLanguage,
-            TimeSpan.FromSeconds(timeoutSeconds));
+            TimeSpan.FromSeconds(timeoutSeconds),
+            fallbackEndpoint,
+            gatewayApiKey.Trim(),
+            fallbackModel);
     }
 
     private sealed record TranscriptionPayload(

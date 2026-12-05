@@ -11,7 +11,13 @@ hf_cache = modal.Volume.from_name("vieneu-hf-cache", create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("ffmpeg", "git", "build-essential")
-    .pip_install("vieneu", "fastapi[standard]", "pydantic")
+    .pip_install(
+        "vieneu",
+        "faster-whisper",
+        "fastapi[standard]",
+        "pydantic",
+        "python-multipart",
+    )
     .env({"HF_HOME": "/cache/hf"})
 )
 
@@ -19,7 +25,7 @@ image = (
 @app.cls(
     image=image,
     gpu="T4",
-    scaledown_window=120,
+    scaledown_window=90,
     min_containers=0,
     volumes={"/cache/hf": hf_cache},
 )
@@ -27,13 +33,19 @@ image = (
 class VieNeuService:
     @modal.enter()
     def load(self):
+        from faster_whisper import WhisperModel
         from vieneu import Vieneu
 
         self.tts = Vieneu()
-        self.lock = threading.Lock()
+        self.tts_lock = threading.Lock()
         self.preset_voices = self.tts.list_preset_voices()
         self.preset_voice_ids = {vid for _, vid in self.preset_voices}
         self.voice_cache = {}
+
+        self.stt_model_id = os.environ.get("WHISPER_MODEL", "large-v3")
+        self.stt = WhisperModel(self.stt_model_id, device="cuda", compute_type="float16")
+        self.stt_lock = threading.Lock()
+
         hf_cache.commit()
 
     def _get_voice(self, voice_id: str):
@@ -45,11 +57,11 @@ class VieNeuService:
 
     @modal.asgi_app()
     def web(self):
-        from fastapi import FastAPI, Header, HTTPException
+        from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
         from fastapi.responses import Response
         from pydantic import BaseModel
 
-        api = FastAPI(title="VieNeu-TTS on Modal")
+        api = FastAPI(title="VieNeu-TTS + Faster-Whisper STT on Modal")
         expected_key = (os.environ.get("TTS_API_KEY") or "").strip()
 
         class SpeechRequest(BaseModel):
@@ -67,7 +79,13 @@ class VieNeuService:
 
         @api.get("/health")
         def health():
-            return {"ok": True, "model": "vieneu-tts", "voices": len(self.preset_voices)}
+            return {
+                "ok": True,
+                "model": "vieneu-tts",
+                "tts": "vieneu-tts",
+                "stt": f"faster-whisper/{self.stt_model_id}",
+                "voices": len(self.preset_voices),
+            }
 
         @api.get("/v1/audio/voices")
         def list_voices():
@@ -93,7 +111,7 @@ class VieNeuService:
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 wav_path = os.path.join(tmpdir, "out.wav")
-                with self.lock:
+                with self.tts_lock:
                     audio = (
                         self.tts.infer(text=text, voice=voice_data)
                         if voice_data is not None
@@ -114,5 +132,43 @@ class VieNeuService:
                 )
                 with open(mp3_path, "rb") as f:
                     return Response(content=f.read(), media_type="audio/mpeg")
+
+        @api.post("/v1/audio/transcriptions")
+        async def transcribe(
+            file: UploadFile = File(...),
+            model: str = Form(default="large-v3"),
+            language: str | None = Form(default=None),
+            prompt: str | None = Form(default=None),
+            authorization: str | None = Header(default=None),
+        ):
+            check_auth(authorization)
+            data = await file.read()
+            if not data:
+                raise HTTPException(status_code=400, detail="Empty audio file")
+
+            lang = (language or "").strip().lower() or None
+            if lang == "auto":
+                lang = None
+            suffix = os.path.splitext(file.filename or "audio.webm")[1] or ".webm"
+
+            with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
+                tmp.write(data)
+                tmp.flush()
+                with self.stt_lock:
+                    segments, info = self.stt.transcribe(
+                        tmp.name,
+                        language=lang,
+                        initial_prompt=(prompt or "").strip() or None,
+                        beam_size=5,
+                        vad_filter=True,
+                        vad_parameters={"min_silence_duration_ms": 350},
+                    )
+                    text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+
+            return {
+                "text": text,
+                "language": getattr(info, "language", lang),
+                "model": f"faster-whisper/{self.stt_model_id}",
+            }
 
         return api
