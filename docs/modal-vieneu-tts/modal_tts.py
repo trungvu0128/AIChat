@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -7,6 +9,7 @@ import modal
 app = modal.App("vieneu-tts")
 
 hf_cache = modal.Volume.from_name("vieneu-hf-cache", create_if_missing=True)
+CLONE_DIR = "/cache/hf/cloned_voices"
 
 image = (
     modal.Image.from_registry("nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", add_python="3.11")
@@ -36,11 +39,13 @@ class VieNeuService:
         from faster_whisper import WhisperModel
         from vieneu import Vieneu
 
+        os.makedirs(CLONE_DIR, exist_ok=True)
         self.tts = Vieneu()
         self.tts_lock = threading.Lock()
         self.preset_voices = self.tts.list_preset_voices()
         self.preset_voice_ids = {vid for _, vid in self.preset_voices}
         self.voice_cache = {}
+        self.cloned_voices = self._load_cloned_voices()
 
         self.stt_model_id = os.environ.get("WHISPER_MODEL", "large-v3")
         self.stt = WhisperModel(self.stt_model_id, device="cuda", compute_type="float16")
@@ -48,7 +53,25 @@ class VieNeuService:
 
         hf_cache.commit()
 
-    def _get_voice(self, voice_id: str):
+    def _load_cloned_voices(self):
+        cloned = {}
+        if not os.path.isdir(CLONE_DIR):
+            return cloned
+        for entry in os.listdir(CLONE_DIR):
+            if not entry.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(CLONE_DIR, entry), "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                vid = meta.get("id")
+                wav_path = meta.get("wav_path")
+                if vid and wav_path and os.path.isfile(wav_path):
+                    cloned[vid] = meta
+            except Exception:
+                pass
+        return cloned
+
+    def _get_preset_voice(self, voice_id: str):
         if voice_id not in self.preset_voice_ids:
             return None
         if voice_id not in self.voice_cache:
@@ -84,20 +107,81 @@ class VieNeuService:
                 "model": "vieneu-tts",
                 "tts": "vieneu-tts",
                 "stt": f"faster-whisper/{self.stt_model_id}",
-                "voices": len(self.preset_voices),
+                "voices": len(self.preset_voices) + len(self.cloned_voices),
             }
 
         @api.get("/v1/audio/voices")
         def list_voices():
+            cloned_list = [
+                {
+                    "id": vid,
+                    "description": f"Clone — {vid}",
+                    "model": f"selfhosted-tts/vieneu-tts/{vid}",
+                    "cloned": True,
+                }
+                for vid in sorted(self.cloned_voices.keys())
+            ]
+            preset_list = [
+                {
+                    "id": vid,
+                    "description": desc,
+                    "model": f"selfhosted-tts/vieneu-tts/{vid}",
+                }
+                for desc, vid in self.preset_voices
+            ]
+            return {"voices": cloned_list + preset_list}
+
+        @api.post("/v1/audio/voices/clone")
+        async def clone_voice(
+            name: str = Form(...),
+            file: UploadFile = File(...),
+            ref_text: str = Form(default=""),
+            authorization: str | None = Header(default=None),
+        ):
+            check_auth(authorization)
+            clean_name = re.sub(r"[^a-zA-Z0-9_\-\u00C0-\u1EF9 ]+", "", (name or "").strip())[:48].strip()
+            if not clean_name:
+                raise HTTPException(status_code=400, detail="Invalid voice name")
+            data = await file.read()
+            if not data or len(data) > 15 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="Invalid audio file (max 15MB)")
+
+            slug = re.sub(r"\s+", "_", clean_name)
+            wav_path = os.path.join(CLONE_DIR, f"{slug}.wav")
+            meta_path = os.path.join(CLONE_DIR, f"{slug}.json")
+            suffix = os.path.splitext(file.filename or "ref.wav")[1] or ".wav"
+
+            with tempfile.NamedTemporaryFile(suffix=suffix) as raw_tmp:
+                raw_tmp.write(data)
+                raw_tmp.flush()
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", raw_tmp.name, "-ac", "1", "-ar", "24000", "-t", "15", wav_path],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            ref_txt = (ref_text or "").strip()
+            if not ref_txt:
+                with self.stt_lock:
+                    segments, _ = self.stt.transcribe(wav_path, language="vi", beam_size=5, vad_filter=True)
+                    ref_txt = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+
+            with self.tts_lock:
+                if hasattr(self.tts, "encode_reference"):
+                    self.voice_cache[f"clone:{clean_name}"] = self.tts.encode_reference(wav_path)
+
+            meta = {"id": clean_name, "wav_path": wav_path, "ref_text": ref_txt}
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False)
+            self.cloned_voices[clean_name] = meta
+            hf_cache.commit()
+
             return {
-                "voices": [
-                    {
-                        "id": vid,
-                        "description": desc,
-                        "model": f"selfhosted-tts/vieneu-tts/{vid}",
-                    }
-                    for desc, vid in self.preset_voices
-                ]
+                "ok": True,
+                "id": clean_name,
+                "ref_text": ref_txt,
+                "model": f"selfhosted-tts/vieneu-tts/{clean_name}",
             }
 
         @api.post("/v1/audio/speech")
@@ -107,16 +191,31 @@ class VieNeuService:
             if not text:
                 raise HTTPException(status_code=400, detail="Missing input")
             fmt = (req.response_format or "mp3").lower()
-            voice_data = self._get_voice((req.voice or "").strip())
+            voice_id = (req.voice or "").strip()
+            cloned_meta = self.cloned_voices.get(voice_id)
+            voice_data = self._get_preset_voice(voice_id) if cloned_meta is None else None
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 wav_path = os.path.join(tmpdir, "out.wav")
                 with self.tts_lock:
-                    audio = (
-                        self.tts.infer(text=text, voice=voice_data)
-                        if voice_data is not None
-                        else self.tts.infer(text=text)
-                    )
+                    if cloned_meta is not None:
+                        cache_key = f"clone:{voice_id}"
+                        ref_codes = self.voice_cache.get(cache_key)
+                        if ref_codes is not None:
+                            audio = self.tts.infer(text=text, voice=ref_codes)
+                        else:
+                            try:
+                                audio = self.tts.infer(
+                                    text=text,
+                                    ref_audio=cloned_meta["wav_path"],
+                                    ref_text=cloned_meta.get("ref_text") or None,
+                                )
+                            except TypeError:
+                                audio = self.tts.infer(text=text, ref_audio=cloned_meta["wav_path"])
+                    elif voice_data is not None:
+                        audio = self.tts.infer(text=text, voice=voice_data)
+                    else:
+                        audio = self.tts.infer(text=text)
                     self.tts.save(audio, wav_path)
 
                 if fmt == "wav":

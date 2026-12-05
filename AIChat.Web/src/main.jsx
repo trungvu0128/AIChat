@@ -16,7 +16,8 @@ import {
   stripMarkdownForSpeech,
   synthesizeSpeech,
   transcribeAudio,
-  visibleAssistantText
+  visibleAssistantText,
+  warmupVoiceEngine
 } from "./chat-api";
 import AdminLoginDialog from "./AdminLoginDialog";
 import BrandMark, { AI_NAME } from "./BrandMark";
@@ -640,6 +641,7 @@ function App() {
 
     const targetSession = sessionKey;
     const targetLanguage = currentSettings.sttLanguage;
+    warmupVoiceEngine();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
@@ -832,6 +834,7 @@ function App() {
 
     const targetSession = sessionKey;
     voiceSessionRef.current = targetSession;
+    warmupVoiceEngine();
     // Unlock a reusable Audio element synchronously inside the user gesture for mobile/browser autoplay.
     if (!voicePlayerRef.current) voicePlayerRef.current = new Audio();
     try {

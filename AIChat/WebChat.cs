@@ -262,6 +262,11 @@ internal static class WebChat
             .AddEndpointFilter(RequireWidgetOriginAsync);
         app.MapGet("/api/chat/tts/voices", ListTtsVoicesAsync)
             .AddEndpointFilter(RequireWidgetOriginAsync);
+        app.MapPost("/api/chat/tts/warmup", WarmupVoiceEngineAsync)
+            .AddEndpointFilter(RequireWidgetOriginAsync);
+        app.MapPost("/api/chat/tts/clone", CloneTtsVoiceAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(16 * 1024 * 1024))
+            .AddEndpointFilter(RequireAdminAuthAsync);
         var chatEndpoint = app.MapPost("/api/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
                 ReplyAsync(request, http, replies, robotProfile: false))
             .AddEndpointFilter(RequireWidgetOriginAsync);
@@ -1312,8 +1317,9 @@ internal static class WebChat
                     string? id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
                     string? desc = item.TryGetProperty("description", out var descEl) ? descEl.GetString() : null;
                     string? model = item.TryGetProperty("model", out var modelEl) ? modelEl.GetString() : null;
+                    bool cloned = item.TryGetProperty("cloned", out var clonedEl) && clonedEl.ValueKind == JsonValueKind.True;
                     if (!string.IsNullOrWhiteSpace(model))
-                        list.Add(new { id = id ?? model, description = desc ?? id ?? model, model });
+                        list.Add(new { id = id ?? model, description = desc ?? id ?? model, model, cloned });
                 }
                 if (list.Count > 0)
                 {
@@ -1326,6 +1332,96 @@ internal static class WebChat
         catch { /* Return cached/empty when external TTS endpoint is asleep or unreachable. */ }
 
         return Results.Ok(new { voices = cachedTtsVoices ?? [] });
+    }
+
+    private static string ResolveModalBaseUrl()
+    {
+        string? voicesUrl = CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
+            ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
+            ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
+        return voicesUrl.EndsWith("/v1/audio/voices", StringComparison.OrdinalIgnoreCase)
+            ? voicesUrl[..^"/v1/audio/voices".Length]
+            : voicesUrl.TrimEnd('/');
+    }
+
+    private static IResult WarmupVoiceEngineAsync(HttpContext http)
+    {
+        string healthUrl = ResolveModalBaseUrl() + "/health";
+        var client = http.RequestServices.GetRequiredService<HttpClient>();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                using var _ = await client.GetAsync(healthUrl, cts.Token);
+            }
+            catch { /* Best-effort background warmup. */ }
+        });
+        return Results.Accepted();
+    }
+
+    private static async Task<IResult> CloneTtsVoiceAsync(HttpContext http, CancellationToken token)
+    {
+        if (!http.Request.HasFormContentType)
+            return Results.BadRequest(new { error = "Yêu cầu clone giọng phải gửi dạng multipart/form-data." });
+
+        IFormCollection form;
+        try { form = await http.Request.ReadFormAsync(token); }
+        catch (InvalidDataException) { return Results.BadRequest(new { error = "Dữ liệu tải lên không hợp lệ." }); }
+
+        string? name = CatalogData.Clean(form["name"].ToString());
+        if (string.IsNullOrWhiteSpace(name))
+            return Results.BadRequest(new { error = "Nhập tên giọng đọc muốn tạo." });
+
+        var file = form.Files["file"] ?? form.Files.FirstOrDefault();
+        if (file is null || !SpeechAudioValidation.IsSupported(file.FileName, file.ContentType, file.Length))
+            return Results.BadRequest(new { error = "Chọn tệp âm thanh hợp lệ (MP3, WAV, M4A, WebM, OGG) tối đa 15 MB." });
+
+        string? refText = CatalogData.Clean(form["refText"].ToString());
+        string cloneUrl = ResolveModalBaseUrl() + "/v1/audio/voices/clone";
+        var client = http.RequestServices.GetRequiredService<HttpClient>();
+
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
+            linked.CancelAfter(TimeSpan.FromSeconds(45));
+
+            using var outbound = new MultipartFormDataContent();
+            var nameContent = new StringContent(name);
+            nameContent.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("form-data") { Name = "\"name\"" };
+            outbound.Add(nameContent);
+
+            if (!string.IsNullOrWhiteSpace(refText))
+            {
+                var refContent = new StringContent(refText);
+                refContent.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("form-data") { Name = "\"ref_text\"" };
+                outbound.Add(refContent);
+            }
+
+            await using var stream = file.OpenReadStream();
+            var ms = new MemoryStream();
+            await stream.CopyToAsync(ms, linked.Token);
+            var fileContent = new ByteArrayContent(ms.ToArray());
+            string safeFileName = Path.GetFileName(file.FileName).Replace("\"", "", StringComparison.Ordinal);
+            fileContent.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("form-data")
+            {
+                Name = "\"file\"",
+                FileName = $"\"{safeFileName}\""
+            };
+            outbound.Add(fileContent);
+
+            using var res = await client.PostAsync(cloneUrl, outbound, linked.Token);
+            string body = await res.Content.ReadAsStringAsync(linked.Token);
+            if (!res.IsSuccessStatusCode)
+                return Results.Json(new { error = $"Không clone được giọng (HTTP {(int)res.StatusCode})." }, statusCode: StatusCodes.Status502BadGateway);
+
+            cachedTtsVoices = null;
+            return Results.Content(body, "application/json");
+        }
+        catch
+        {
+            return Results.Json(new { error = "Không kết nối được dịch vụ clone giọng trên Modal." }, statusCode: StatusCodes.Status502BadGateway);
+        }
     }
 
     private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies, bool robotProfile)

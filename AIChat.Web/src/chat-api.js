@@ -442,11 +442,31 @@ export async function synthesizeSpeech(input, { model, language, signal } = {}) 
   return await response.blob();
 }
 
-export async function fetchTtsVoices(signal) {
-  const response = await fetch("/api/chat/tts/voices", { signal: signal ?? AbortSignal.timeout(4000) });
+export async function fetchTtsVoices(signal, refresh = false) {
+  const url = refresh ? "/api/chat/tts/voices?refresh=true" : "/api/chat/tts/voices";
+  const response = await fetch(url, { signal: signal ?? AbortSignal.timeout(16000) });
   if (!response.ok) return [];
   const data = await response.json().catch(() => null);
   return Array.isArray(data?.voices) ? data.voices : [];
+}
+
+export function warmupVoiceEngine() {
+  fetch("/api/chat/tts/warmup", { method: "POST" }).catch(() => {});
+}
+
+export async function cloneTtsVoice({ name, file, refText, signal } = {}) {
+  const form = new FormData();
+  form.append("name", name);
+  form.append("file", file, file.name || "voice.wav");
+  if (refText) form.append("refText", refText);
+  const response = await fetch("/api/chat/tts/clone", {
+    method: "POST",
+    body: form,
+    signal: signal ?? AbortSignal.timeout(45000)
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error ?? `Không clone được giọng (HTTP ${response.status}).`);
+  return data;
 }
 
 export function stripMarkdownForSpeech(text) {

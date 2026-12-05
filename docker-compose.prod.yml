@@ -37,6 +37,8 @@ services:
       AICHAT_STT_KEY: ${AICHAT_STT_KEY:-}
       AICHAT_STT_ENDPOINT: ${AICHAT_STT_ENDPOINT:-https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/transcriptions}
       AICHAT_STT_MODEL: ${AICHAT_STT_MODEL:-faster-whisper/large-v3}
+      AICHAT_TTS_MODEL: ${AICHAT_TTS_MODEL:-selfhosted-tts/vieneu-tts/Ngọc Huyền}
+      AICHAT_TTS_FALLBACK_MODEL: ${AICHAT_TTS_FALLBACK_MODEL:-edge-tts/vi-VN-HoaiMyNeural}
       AICHAT_ADMIN_KEY: ${AICHAT_ADMIN_KEY:-}
       AICHAT_ALLOWED_ORIGINS: ${AICHAT_ALLOWED_ORIGINS:-http://localhost:5074}
       AICHAT_RATE_LIMIT_ENABLED: ${AICHAT_RATE_LIMIT_ENABLED:-true}

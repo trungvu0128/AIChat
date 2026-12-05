@@ -6,7 +6,10 @@ import {
   fetchAdminUsers,
   fetchShops,
   streamRobotReply,
-  updateAdminUser
+  synthesizeSpeech,
+  transcribeAudio,
+  updateAdminUser,
+  warmupVoiceEngine
 } from "./chat-api";
 
 const ROBOT_SAMPLES = [
@@ -23,7 +26,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [pendingStatus, setPendingStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [robotSpeak, setRobotSpeak] = useState(true);
+  const [robotRecording, setRobotRecording] = useState(false);
+  const [robotSpeaking, setRobotSpeaking] = useState(false);
   const abortRef = useRef(null);
+  const robotRecorderRef = useRef(null);
+  const robotAudioRef = useRef(null);
+  const ttsAbortRef = useRef(null);
 
   const postgresConnected = Boolean(capabilities?.postgres?.connected);
   const canManageUsers = postgresConnected && (!adminSession?.enabled || adminSession?.user?.role === "super_admin");
@@ -189,6 +198,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       ]);
       setPendingText("");
       setPendingStatus("");
+      if (robotSpeak && res.text && capabilities?.ttsAvailable !== false) {
+        playRobotSpeech(res.text);
+      }
     } catch (err) {
       if (err?.name !== "AbortError") {
         setError(err?.message || "Không kết nối được Robot endpoint.");
@@ -196,6 +208,84 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     } finally {
       setBusy(false);
       if (abortRef.current === controller) abortRef.current = null;
+    }
+  }
+
+  function stopRobotSpeech() {
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    if (robotAudioRef.current) {
+      try {
+        robotAudioRef.current.pause();
+        if (robotAudioRef.current.src?.startsWith("blob:")) URL.revokeObjectURL(robotAudioRef.current.src);
+        robotAudioRef.current.removeAttribute("src");
+      } catch { /* Ignore audio stop errors. */ }
+    }
+    setRobotSpeaking(false);
+  }
+
+  async function playRobotSpeech(text) {
+    const clean = String(text ?? "").trim();
+    if (!clean) return;
+    stopRobotSpeech();
+    const ac = new AbortController();
+    ttsAbortRef.current = ac;
+    setRobotSpeaking(true);
+    try {
+      const blob = await synthesizeSpeech(clean, { language: "vi", signal: ac.signal });
+      const url = URL.createObjectURL(blob);
+      const audio = robotAudioRef.current ?? new Audio();
+      robotAudioRef.current = audio;
+      audio.src = url;
+      audio.onended = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
+      audio.onerror = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
+      await audio.play();
+    } catch (err) {
+      if (err?.name !== "AbortError") setError(err?.message || "Không phát được giọng nói Robot.");
+      setRobotSpeaking(false);
+    }
+  }
+
+  async function toggleRobotMic() {
+    if (robotRecording) {
+      robotRecorderRef.current?.stop();
+      return;
+    }
+    stopRobotSpeech();
+    warmupVoiceEngine();
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
+      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const chunks = [];
+      robotRecorderRef.current = rec;
+      rec.ondataavailable = ev => { if (ev.data?.size > 0) chunks.push(ev.data); };
+      rec.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        robotRecorderRef.current = null;
+        setRobotRecording(false);
+        const type = rec.mimeType || "audio/webm";
+        const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(chunks, { type });
+        if (blob.size < 1500) return;
+        setPendingStatus("Đang nhận diện giọng nói…");
+        try {
+          const file = new File([blob], `robot-${Date.now()}.${ext}`, { type });
+          const res = await transcribeAudio(file, { language: "vi" });
+          const spoken = (res.text ?? "").trim();
+          if (spoken) await sendRobotCommand(spoken);
+        } catch (err) {
+          setError(err?.message || "Lỗi nhận diện giọng nói.");
+        }
+      };
+      rec.start();
+      setRobotRecording(true);
+    } catch {
+      setError("Không mở được micro.");
     }
   }
 
@@ -277,9 +367,25 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                 <h3>Test trực tiếp Robot (`/api/robot/chat`)</h3>
                 <p className="panel-muted">Xem phản hồi văn nói TTS và danh sách hành động cấu trúc (`actions`) trả về cho phần cứng robot.</p>
               </div>
-              <button type="button" className="chip" disabled={busy || messages.length === 0} onClick={() => setMessages([])}>
-                Xóa phiên test
-              </button>
+              <div className="panel-actions">
+                <button
+                  type="button"
+                  className={`chip${robotSpeak ? " primary" : ""}`}
+                  onClick={() => {
+                    const next = !robotSpeak;
+                    setRobotSpeak(next);
+                    if (!next) stopRobotSpeech();
+                  }}
+                >
+                  {robotSpeak ? "Loa TTS: Bật" : "Loa TTS: Tắt"}
+                </button>
+                {robotSpeaking && (
+                  <button type="button" className="chip danger" onClick={stopRobotSpeech}>Dừng nói</button>
+                )}
+                <button type="button" className="chip" disabled={busy || messages.length === 0} onClick={() => { stopRobotSpeech(); setMessages([]); }}>
+                  Xóa phiên test
+                </button>
+              </div>
             </div>
 
             <div className="presets">
@@ -327,6 +433,14 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                 placeholder="Nhập câu lệnh cho Robot (VD: mở nhạc nhẹ, hẹn giờ 5 phút)…"
                 onChange={e => setInput(e.target.value)}
               />
+              <button
+                type="button"
+                className={`chip${robotRecording ? " danger" : ""}`}
+                disabled={busy || (capabilities !== null && !capabilities.sttAvailable)}
+                onClick={toggleRobotMic}
+              >
+                {robotRecording ? "Dừng mic" : "Nói mic"}
+              </button>
               {busy ? (
                 <button type="button" className="chip" onClick={() => abortRef.current?.abort()}>Dừng</button>
               ) : (
@@ -418,7 +532,85 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                       <div className="shop-attr-chips">
                         {shops.map(shop => {
                           const checked = formSiteKeys.includes(shop.siteKey);
-                          return (
+                          function stopRobotSpeech() {
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    if (robotAudioRef.current) {
+      try {
+        robotAudioRef.current.pause();
+        if (robotAudioRef.current.src?.startsWith("blob:")) URL.revokeObjectURL(robotAudioRef.current.src);
+        robotAudioRef.current.removeAttribute("src");
+      } catch { /* Ignore audio stop errors. */ }
+    }
+    setRobotSpeaking(false);
+  }
+
+  async function playRobotSpeech(text) {
+    const clean = String(text ?? "").trim();
+    if (!clean) return;
+    stopRobotSpeech();
+    const ac = new AbortController();
+    ttsAbortRef.current = ac;
+    setRobotSpeaking(true);
+    try {
+      const blob = await synthesizeSpeech(clean, { language: "vi", signal: ac.signal });
+      const url = URL.createObjectURL(blob);
+      const audio = robotAudioRef.current ?? new Audio();
+      robotAudioRef.current = audio;
+      audio.src = url;
+      audio.onended = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
+      audio.onerror = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
+      await audio.play();
+    } catch (err) {
+      if (err?.name !== "AbortError") setError(err?.message || "Không phát được giọng nói Robot.");
+      setRobotSpeaking(false);
+    }
+  }
+
+  async function toggleRobotMic() {
+    if (robotRecording) {
+      robotRecorderRef.current?.stop();
+      return;
+    }
+    stopRobotSpeech();
+    warmupVoiceEngine();
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
+      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const chunks = [];
+      robotRecorderRef.current = rec;
+      rec.ondataavailable = ev => { if (ev.data?.size > 0) chunks.push(ev.data); };
+      rec.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        robotRecorderRef.current = null;
+        setRobotRecording(false);
+        const type = rec.mimeType || "audio/webm";
+        const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(chunks, { type });
+        if (blob.size < 1500) return;
+        setPendingStatus("Đang nhận diện giọng nói…");
+        try {
+          const file = new File([blob], `robot-${Date.now()}.${ext}`, { type });
+          const res = await transcribeAudio(file, { language: "vi" });
+          const spoken = (res.text ?? "").trim();
+          if (spoken) await sendRobotCommand(spoken);
+        } catch (err) {
+          setError(err?.message || "Lỗi nhận diện giọng nói.");
+        }
+      };
+      rec.start();
+      setRobotRecording(true);
+    } catch {
+      setError("Không mở được micro.");
+    }
+  }
+
+  return (
                             <button key={shop.siteKey} type="button" className="chip" aria-pressed={checked}
                               onClick={() => toggleSiteKey(shop.siteKey)}>
                               {shop.name} ({shop.siteKey})

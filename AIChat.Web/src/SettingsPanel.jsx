@@ -3,6 +3,7 @@ import BrandMark from "./BrandMark";
 import { downloadSampleCsv } from "./csv-sample";
 import {
   buildChatQuery,
+  cloneTtsVoice,
   createShop,
   defaultChatSettings,
   deleteShop,
@@ -182,15 +183,21 @@ export default function SettingsPanel({
   const [ttsError, setTtsError] = useState("");
   const [colabVoices, setColabVoices] = useState([]);
   const [voicesBusy, setVoicesBusy] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneFile, setCloneFile] = useState(null);
+  const [cloneRefText, setCloneRefText] = useState("");
+  const [cloneBusy, setCloneBusy] = useState(false);
+  const [cloneNote, setCloneNote] = useState("");
   const ttsPreviewAudioRef = useRef(null);
 
-  async function refreshColabVoices(signal) {
+  async function refreshColabVoices(signal, forceRefresh = false) {
     if (!ttsAvailable) return;
     setVoicesBusy(true);
     try {
-      const list = await fetchTtsVoices(signal);
+      const list = await fetchTtsVoices(signal, forceRefresh);
       setColabVoices(list);
-    } catch { /* Ignore when Colab is offline. */ }
+    } catch { /* Ignore when Modal is offline. */ }
     finally {
       setVoicesBusy(false);
     }
@@ -788,11 +795,72 @@ export default function SettingsPanel({
             type="button"
             className="chip"
             disabled={!ttsAvailable || voicesBusy}
-            onClick={() => refreshColabVoices()}
+            onClick={() => refreshColabVoices(undefined, true)}
           >
             {voicesBusy ? "Đang tải giọng…" : "Làm mới giọng VieNeu"}
           </button>
+          <button
+            type="button"
+            className="chip"
+            disabled={!ttsAvailable}
+            onClick={() => { setCloneOpen(v => !v); setTtsError(""); setCloneNote(""); }}
+          >
+            {cloneOpen ? "Đóng Clone" : "+ Clone giọng riêng"}
+          </button>
         </div>
+        {cloneOpen && (
+          <div className="shop-inline-form">
+            <input
+              type="text"
+              value={cloneName}
+              maxLength={48}
+              disabled={cloneBusy}
+              placeholder="Tên giọng (VD: Giong Shop)"
+              onChange={e => setCloneName(e.target.value)}
+            />
+            <input
+              type="file"
+              accept=".mp3,.wav,.m4a,.webm,.ogg,audio/*"
+              disabled={cloneBusy}
+              onChange={e => setCloneFile(e.target.files?.[0] ?? null)}
+            />
+            <input
+              type="text"
+              value={cloneRefText}
+              maxLength={300}
+              disabled={cloneBusy}
+              placeholder="Nội dung đọc trong file mẫu (tùy chọn)"
+              onChange={e => setCloneRefText(e.target.value)}
+            />
+            <button
+              type="button"
+              className="chip primary"
+              disabled={cloneBusy || !cloneName.trim() || !cloneFile}
+              onClick={async () => {
+                setTtsError("");
+                setCloneNote("");
+                setCloneBusy(true);
+                try {
+                  const res = await cloneTtsVoice({ name: cloneName.trim(), file: cloneFile, refText: cloneRefText.trim() });
+                  await refreshColabVoices(undefined, true);
+                  if (res?.model) updateSetting({ ttsModel: res.model });
+                  setCloneName("");
+                  setCloneFile(null);
+                  setCloneRefText("");
+                  setCloneNote(`Đã tạo giọng "${res?.id ?? cloneName.trim()}" thành công!`);
+                  setCloneOpen(false);
+                } catch (err) {
+                  setTtsError(err?.message || "Không clone được giọng.");
+                } finally {
+                  setCloneBusy(false);
+                }
+              }}
+            >
+              {cloneBusy ? "Đang clone giọng…" : "Tạo giọng Clone"}
+            </button>
+          </div>
+        )}
+        {cloneNote && <p className="panel-note" role="status">{cloneNote}</p>}
         {ttsError && <p className="panel-error" role="alert">{ttsError}</p>}
         <p className="panel-muted">
           Nếu giọng chính lỗi hoặc hết quota, hệ thống tự fallback về <code>{capabilities?.ttsFallbackModel ?? "edge-tts/vi-VN-HoaiMyNeural"}</code>.
