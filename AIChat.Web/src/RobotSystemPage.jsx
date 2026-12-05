@@ -92,6 +92,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [quickRemMinutes, setQuickRemMinutes] = useState("5");
   const abortRef = useRef(null);
   const pendingMusicRef = useRef(null);
+  const robotAudioPlayerRef = useRef(null);
+  const robotMusicBaseVolRef = useRef(1);
+  const robotMusicDuckedRef = useRef(false);
   const robotRecorderRef = useRef(null);
   const robotAudioRef = useRef(null);
   const robotSpeakingRef = useRef(false);
@@ -636,6 +639,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   useEffect(() => () => stopRobotVoiceMode(), []);
 
   useEffect(() => {
+    const el = robotAudioPlayerRef.current;
+    if (!el || !robotMusic || robotMusicMode !== "audio") return;
+    const shouldDuck = (robotVoiceOpen && robotVoicePhase !== "listening") || robotSpeaking;
+    robotMusicDuckedRef.current = shouldDuck;
+    const base = robotMusicBaseVolRef.current;
+    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.5)) : base;
+  }, [robotVoiceOpen, robotVoicePhase, robotSpeaking, robotMusic, robotMusicMode]);
+
+  useEffect(() => {
     const hasPending = robotReminders.some(item => !item.fired);
     if (!hasPending) return undefined;
     const timer = setInterval(() => {
@@ -861,11 +873,17 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                 {robotMusic.videoId ? (
                   robotMusicMode === "audio" ? (
                     <audio
+                      ref={robotAudioPlayerRef}
                       key={`aud-${robotMusic.videoId}`}
                       className="robot-audio-player"
                       controls
                       autoPlay
                       src={`/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`}
+                      onVolumeChange={e => {
+                        if (!robotMusicDuckedRef.current) {
+                          robotMusicBaseVolRef.current = e.currentTarget.volume;
+                        }
+                      }}
                       onError={() => {
                         setRobotMusicNote("Audio VPS chưa lấy được luồng — tự chuyển sang YouTube Video.");
                         setRobotMusicMode("video");

@@ -250,6 +250,9 @@ function App() {
   const [chatMusicMode, setChatMusicMode] = useState("audio");
   const [chatMusicNote, setChatMusicNote] = useState("");
   const pendingChatMusicRef = useRef(null);
+  const chatAudioPlayerRef = useRef(null);
+  const chatMusicBaseVolRef = useRef(1);
+  const chatMusicDuckedRef = useRef(false);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceCaption, setVoiceCaption] = useState({ user: "", assistant: "" });
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -359,6 +362,15 @@ function App() {
     })();
     return () => controller.abort();
   }, [postgresConnected]);
+
+  useEffect(() => {
+    const el = chatAudioPlayerRef.current;
+    if (!el || !chatMusic || chatMusicMode !== "audio") return;
+    const shouldDuck = voiceChatActive && voicePhase !== "listening";
+    chatMusicDuckedRef.current = shouldDuck;
+    const base = chatMusicBaseVolRef.current;
+    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.5)) : base;
+  }, [voiceChatActive, voicePhase, chatMusic, chatMusicMode]);
 
   useEffect(() => {
     return () => {
@@ -1269,11 +1281,17 @@ function App() {
             {chatMusic.videoId && (
               chatMusicMode === "audio" ? (
                 <audio
+                  ref={chatAudioPlayerRef}
                   key={`chat-aud-${chatMusic.videoId}`}
                   className="robot-audio-player"
                   controls
                   autoPlay
                   src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
+                  onVolumeChange={e => {
+                    if (!chatMusicDuckedRef.current) {
+                      chatMusicBaseVolRef.current = e.currentTarget.volume;
+                    }
+                  }}
                   onError={() => {
                     setChatMusicNote("Audio VPS chưa lấy được luồng — tự chuyển sang YouTube Video.");
                     setChatMusicMode("video");
