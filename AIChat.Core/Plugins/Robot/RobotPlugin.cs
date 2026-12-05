@@ -62,6 +62,12 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
             ? await youtube.SearchFirstAsync(searchQuery, cancellationToken)
             : null;
 
+        if (video?.VideoId is { } vid && youtube is not null)
+        {
+            // Warm up yt-dlp audio URL resolution in background while the LLM/TTS response finishes.
+            _ = Task.Run(() => youtube.ResolveAudioUrlAsync(vid, CancellationToken.None), CancellationToken.None);
+        }
+
         var parameters = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             ["query"] = cleanQuery,

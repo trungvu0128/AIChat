@@ -1219,16 +1219,31 @@ internal static class WebChat
                 statusCode: StatusCodes.Status502BadGateway);
         }
 
+        http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
         http.Response.StatusCode = (int)upstream.StatusCode;
-        http.Response.ContentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+        http.Response.ContentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/webm";
         if (upstream.Content.Headers.ContentLength is { } len)
             http.Response.ContentLength = len;
         if (upstream.Content.Headers.ContentRange is { } range)
             http.Response.Headers.ContentRange = range.ToString();
         http.Response.Headers.AcceptRanges = "bytes";
+        http.Response.Headers.CacheControl = "private, max-age=300";
 
         await using var stream = await upstream.Content.ReadAsStreamAsync(token);
-        await stream.CopyToAsync(http.Response.Body, token);
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
+            {
+                await http.Response.Body.WriteAsync(buffer.AsMemory(0, read), token);
+                await http.Response.Body.FlushAsync(token);
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
         return Results.Empty;
     }
 

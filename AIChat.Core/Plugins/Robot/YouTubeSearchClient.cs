@@ -21,6 +21,7 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
     private static readonly TimeSpan AudioUrlCacheTtl = TimeSpan.FromMinutes(20);
 
     private readonly ConcurrentDictionary<string, (string Url, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task<string?>> inflightResolutions = new(StringComparer.Ordinal);
 
     public async Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default)
     {
@@ -75,15 +76,20 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
         }
     }
 
-    public async Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken cancellationToken = default)
+    public Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(videoId) || !VideoIdExactRegex().IsMatch(videoId))
-            return null;
+            return Task.FromResult<string?>(null);
 
         var now = DateTimeOffset.UtcNow;
         if (audioUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > now)
-            return cached.Url;
+            return Task.FromResult<string?>(cached.Url);
 
+        return inflightResolutions.GetOrAdd(videoId, id => ResolveCoreAsync(id, cancellationToken));
+    }
+
+    private async Task<string?> ResolveCoreAsync(string videoId, CancellationToken cancellationToken)
+    {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(YtDlpTimeout);
 
@@ -98,8 +104,12 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
             };
             psi.ArgumentList.Add("--no-playlist");
             psi.ArgumentList.Add("--no-warnings");
+            psi.ArgumentList.Add("--socket-timeout");
+            psi.ArgumentList.Add("5");
+            psi.ArgumentList.Add("--extractor-args");
+            psi.ArgumentList.Add("youtube:player_client=android,web");
             psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
+            psi.ArgumentList.Add("bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio");
             psi.ArgumentList.Add("--get-url");
             psi.ArgumentList.Add($"https://www.youtube.com/watch?v={videoId}");
 
@@ -117,12 +127,16 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient) : IYouTub
 
             if (string.IsNullOrWhiteSpace(resolved)) return null;
 
-            audioUrlCache[videoId] = (resolved, now.Add(AudioUrlCacheTtl));
+            audioUrlCache[videoId] = (resolved, DateTimeOffset.UtcNow.Add(AudioUrlCacheTtl));
             return resolved;
         }
         catch
         {
             return null;
+        }
+        finally
+        {
+            inflightResolutions.TryRemove(videoId, out _);
         }
     }
 
