@@ -423,7 +423,7 @@ function App() {
   }, [voiceChatActive, voicePhase, chatMusic]);
 
   useEffect(() => {
-    if (view !== "playground") return undefined;
+    if (activeView !== "playground") return undefined;
     const onKeyDown = e => {
       if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
@@ -462,7 +462,7 @@ function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [view, voiceChatActive, recording, transcribing, sessionKey]);
+  }, [activeView, voiceChatActive, recording, transcribing, sessionKey]);
 
   useEffect(() => {
     return () => {
