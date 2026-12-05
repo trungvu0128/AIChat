@@ -265,6 +265,7 @@ function App() {
   const chatAudioPlayerRef = useRef(null);
   const chatMusicBaseVolRef = useRef(1);
   const chatMusicDuckedRef = useRef(false);
+  const chatMusicPausedRef = useRef(false);
   const chatPttActiveRef = useRef(false);
   const chatPttTempUnmuteRef = useRef(false);
   const chatPttSendRef = useRef(false);
@@ -419,7 +420,7 @@ function App() {
     const shouldDuck = voiceChatActive && voicePhase !== "listening";
     chatMusicDuckedRef.current = shouldDuck;
     const base = chatMusicBaseVolRef.current;
-    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.5)) : base;
+    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.1)) : base;
   }, [voiceChatActive, voicePhase, chatMusic]);
 
   useEffect(() => {
@@ -1005,6 +1006,26 @@ function App() {
       voiceAudioCtxRef.current = null;
     }
     interruptVoiceReply();
+    if (pendingChatMusicRef.current) {
+      const { track, queue } = pendingChatMusicRef.current;
+      setChatMusicQueue(queue);
+      setChatMusicIndex(0);
+      setChatMusicNote("");
+      setChatMusic(track);
+      pendingChatMusicRef.current = null;
+    }
+    const el = chatAudioPlayerRef.current;
+    if (el) {
+      chatMusicDuckedRef.current = false;
+      el.volume = chatMusicBaseVolRef.current;
+      if (!chatMusicPausedRef.current) {
+        setTimeout(() => {
+          if (chatAudioPlayerRef.current && chatAudioPlayerRef.current.paused && !chatMusicPausedRef.current) {
+            chatAudioPlayerRef.current.play().catch(() => {});
+          }
+        }, 80);
+      }
+    }
   }
 
   async function toggleVoiceChat() {
@@ -1447,6 +1468,8 @@ function App() {
                 controls
                 autoPlay
                 src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
+                onPlay={() => { chatMusicPausedRef.current = false; }}
+                onPause={e => { if (!e.currentTarget.ended) chatMusicPausedRef.current = true; }}
                 onEnded={playNextChatTrack}
                 onVolumeChange={e => {
                   if (!chatMusicDuckedRef.current) {

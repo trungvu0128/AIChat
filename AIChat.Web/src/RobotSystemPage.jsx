@@ -71,6 +71,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotAudioPlayerRef = useRef(null);
   const robotMusicBaseVolRef = useRef(1);
   const robotMusicDuckedRef = useRef(false);
+  const robotMusicPausedRef = useRef(false);
   const pttActiveRef = useRef(false);
   const pttTempUnmuteRef = useRef(false);
   const robotRecorderRef = useRef(null);
@@ -419,6 +420,19 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
     stopRobotSpeech();
     abortRef.current?.abort();
+    flushPendingMusic();
+    const el = robotAudioPlayerRef.current;
+    if (el) {
+      robotMusicDuckedRef.current = false;
+      el.volume = robotMusicBaseVolRef.current;
+      if (!robotMusicPausedRef.current) {
+        setTimeout(() => {
+          if (robotAudioPlayerRef.current && robotAudioPlayerRef.current.paused && !robotMusicPausedRef.current) {
+            robotAudioPlayerRef.current.play().catch(() => {});
+          }
+        }, 80);
+      }
+    }
   }
 
   async function runRobotVoiceTurn(spokenText) {
@@ -644,7 +658,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     const shouldDuck = (robotVoiceOpen && robotVoicePhase !== "listening") || robotSpeaking;
     robotMusicDuckedRef.current = shouldDuck;
     const base = robotMusicBaseVolRef.current;
-    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.5)) : base;
+    el.volume = shouldDuck ? Math.max(0, Math.min(1, base * 0.1)) : base;
   }, [robotVoiceOpen, robotVoicePhase, robotSpeaking, robotMusic]);
 
   useEffect(() => {
@@ -922,6 +936,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                     controls
                     autoPlay
                     src={`/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`}
+                    onPlay={() => { robotMusicPausedRef.current = false; }}
+                    onPause={e => { if (!e.currentTarget.ended) robotMusicPausedRef.current = true; }}
                     onEnded={playNextRobotTrack}
                     onVolumeChange={e => {
                       if (!robotMusicDuckedRef.current) {
