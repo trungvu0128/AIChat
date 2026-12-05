@@ -28,17 +28,6 @@ const TTS_VOICE_GROUPS = [
     ]
   },
   {
-    label: "Gemini TTS (30 giọng · tự fallback về Edge TTS)",
-    options: [
-      { value: "gemini/Kore", label: "Gemini Kore — Nữ (Tự nhiên)" },
-      { value: "gemini/Zephyr", label: "Gemini Zephyr — Nữ (Trẻ trung)" },
-      { value: "gemini/Aoede", label: "Gemini Aoede — Nữ (Nhẹ nhàng)" },
-      { value: "gemini/Puck", label: "Gemini Puck — Nam (Hoạt bát)" },
-      { value: "gemini/Charon", label: "Gemini Charon — Nam (Trầm ấm)" },
-      { value: "gemini/Fenrir", label: "Gemini Fenrir — Nam (Rõ ràng)" }
-    ]
-  },
-  {
     label: "Google Translate TTS (Free)",
     options: [
       { value: "google-tts/vi", label: "Chị Google — Tiếng Việt" }
