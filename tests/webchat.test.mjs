@@ -520,7 +520,12 @@ test("/api/robot/chat isolates robot tools from sales catalog and emits structur
   const events = (await res.text()).trim().split("\n").map(line => JSON.parse(line));
   const done = events.at(-1);
   assert.equal(done.done, true);
-  assert.deepEqual(done.actions, [{ type: "play_music", parameters: { query: "lofi chill", artist: null, mood: "chill" } }]);
+  assert.equal(done.actions?.length, 1);
+  assert.equal(done.actions[0].type, "play_music");
+  assert.equal(done.actions[0].parameters.query, "lofi chill");
+  assert.equal(done.actions[0].parameters.artist, null);
+  assert.equal(done.actions[0].parameters.mood, "chill");
+  assert.ok(typeof done.actions[0].parameters.youtubeUrl === "string" && done.actions[0].parameters.youtubeUrl.includes("youtube.com"));
   const firstCall = calls[countBefore];
   const toolNames = (firstCall.tools ?? []).map(t => t.function?.name);
   assert.ok(toolNames.includes("Robot-PlayMusic"));
