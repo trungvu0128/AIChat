@@ -204,7 +204,7 @@ export default function SettingsPanel({
   }, [ttsAvailable]);
 
   const colabOptions = [
-    { value: "selfhosted-tts/vieneu-tts", label: "VieNeu-TTS — Mặc định (Google Colab)" },
+    { value: "selfhosted-tts/vieneu-tts", label: "VieNeu-TTS — Mặc định (Modal GPU)" },
     ...colabVoices
       .filter(v => v?.model && v.model !== "selfhosted-tts/vieneu-tts")
       .map(v => ({
@@ -728,7 +728,7 @@ export default function SettingsPanel({
           }}
         >
           <option value="">Mặc định hệ thống ({capabilities?.ttsModel ?? "edge-tts/vi-VN-HoaiMyNeural"})</option>
-          <optgroup label="VieNeu-TTS (Google Colab Pro · tự fallback về Edge TTS)">
+          <optgroup label="VieNeu-TTS (Modal GPU · tự fallback về Edge TTS)">
             {colabOptions.map(opt => (
               <option key={opt.value} value={opt.value}>{opt.label}</option>
             ))}
@@ -790,7 +790,7 @@ export default function SettingsPanel({
             disabled={!ttsAvailable || voicesBusy}
             onClick={() => refreshColabVoices()}
           >
-            {voicesBusy ? "Đang tải giọng…" : "Làm mới giọng Colab"}
+            {voicesBusy ? "Đang tải giọng…" : "Làm mới giọng VieNeu"}
           </button>
         </div>
         {ttsError && <p className="panel-error" role="alert">{ttsError}</p>}

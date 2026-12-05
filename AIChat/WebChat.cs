@@ -1279,10 +1279,18 @@ internal static class WebChat
 
     public sealed record TtsRequest(string? Input, string? Model = null, string? Language = null);
 
+    private static List<object>? cachedTtsVoices;
+    private static DateTimeOffset cachedTtsVoicesAt;
+
     private static async Task<IResult> ListTtsVoicesAsync(HttpContext http, CancellationToken token)
     {
-        string? voicesUrl = CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
-            ?? "https://colab.trungvudev.xyz/v1/audio/voices";
+        bool refresh = string.Equals(http.Request.Query["refresh"], "true", StringComparison.OrdinalIgnoreCase);
+        if (!refresh && cachedTtsVoices is { Count: > 0 } && DateTimeOffset.UtcNow - cachedTtsVoicesAt < TimeSpan.FromHours(6))
+            return Results.Ok(new { voices = cachedTtsVoices });
+
+        string? voicesUrl = CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
+            ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
+            ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
         if (string.IsNullOrWhiteSpace(voicesUrl))
             return Results.Ok(new { voices = Array.Empty<object>() });
 
@@ -1290,10 +1298,10 @@ internal static class WebChat
         {
             var client = http.RequestServices.GetRequiredService<HttpClient>();
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
-            linked.CancelAfter(TimeSpan.FromSeconds(3));
+            linked.CancelAfter(TimeSpan.FromSeconds(15));
             using var res = await client.GetAsync(voicesUrl, linked.Token);
             if (!res.IsSuccessStatusCode)
-                return Results.Ok(new { voices = Array.Empty<object>() });
+                return Results.Ok(new { voices = cachedTtsVoices ?? [] });
 
             using var doc = await JsonDocument.ParseAsync(await res.Content.ReadAsStreamAsync(linked.Token), cancellationToken: linked.Token);
             if (doc.RootElement.TryGetProperty("voices", out var voicesEl) && voicesEl.ValueKind == JsonValueKind.Array)
@@ -1307,12 +1315,17 @@ internal static class WebChat
                     if (!string.IsNullOrWhiteSpace(model))
                         list.Add(new { id = id ?? model, description = desc ?? id ?? model, model });
                 }
+                if (list.Count > 0)
+                {
+                    cachedTtsVoices = list;
+                    cachedTtsVoicesAt = DateTimeOffset.UtcNow;
+                }
                 return Results.Ok(new { voices = list });
             }
         }
-        catch { /* Return empty when Colab tunnel is offline. */ }
+        catch { /* Return cached/empty when external TTS endpoint is asleep or unreachable. */ }
 
-        return Results.Ok(new { voices = Array.Empty<object>() });
+        return Results.Ok(new { voices = cachedTtsVoices ?? [] });
     }
 
     private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies, bool robotProfile)
