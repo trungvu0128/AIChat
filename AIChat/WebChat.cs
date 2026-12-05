@@ -116,6 +116,8 @@ internal static class WebChat
         {
             MaximumIterationsPerRequest = 8, AllowConcurrentInvocation = false
         });
+        builder.Services.TryAddSingleton<HttpClient>();
+        builder.Services.AddSingleton<IYouTubeSearchClient>(sp => new YouTubeSearchClient(sp.GetRequiredService<HttpClient>()));
         builder.Services.AddSingleton<ChatContext>();
         builder.Services.AddSingleton(_ => PromptComposer.CreateDefault());
         builder.Services.AddTransient<ChatReplyService>();

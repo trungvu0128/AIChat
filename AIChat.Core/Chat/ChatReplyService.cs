@@ -10,7 +10,7 @@ namespace AIChat;
 
 public sealed class ChatReplyService(ChatContext context, IChatClient client, ILogger<ChatReplyService> log,
     CatalogStore catalog, CatalogSearch? search = null, PromptComposer? promptComposer = null, IWebSearchClient? webSearch = null,
-    PostgresShopStore? shopStore = null)
+    PostgresShopStore? shopStore = null, IYouTubeSearchClient? youtubeSearch = null)
 {
     private readonly PromptComposer composer = promptComposer ?? PromptComposer.CreateDefault();
     private readonly PipelineGuardRegistry guards = PipelineGuardRegistry.CreateDefault();
@@ -54,7 +54,7 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
 
             bool useRobot = request.UseRobot == true;
             if (useRobot)
-                plugins.Add(new RobotPlugin(log, onStatus));
+                plugins.Add(new RobotPlugin(log, onStatus, youtubeSearch));
 
             bool useWebSearch = request.UseWebSearch == true;
             bool hasWebSearch = useWebSearch && webSearch is not null;

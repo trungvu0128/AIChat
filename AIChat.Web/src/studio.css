@@ -1128,3 +1128,145 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   0% { transform: translate(6%, -4%) rotate(0deg) scale(1.06); }
   100% { transform: translate(-8%, 6%) rotate(-22deg) scale(0.96); }
 }
+
+.robot-expression-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: .82rem;
+  color: var(--text);
+}
+
+.robot-reminder-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--text);
+  font-size: .9rem;
+}
+
+.robot-music-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.robot-music-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.robot-music-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.robot-music-badge {
+  font-size: .76rem;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.robot-yt-frame {
+  width: 100%;
+  height: 190px;
+  border: 0;
+  border-radius: 10px;
+  background: #000;
+}
+
+.robot-reminders-panel {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.robot-reminders-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: .88rem;
+}
+
+.robot-reminder-quick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.robot-reminder-quick input {
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: .84rem;
+}
+
+.robot-reminders-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.robot-reminder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: .82rem;
+}
+
+.robot-reminder-chip.fired {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.robot-reminder-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.robot-reminder-del {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.robot-reminder-del:hover {
+  color: #f87171;
+}

@@ -5,7 +5,7 @@ using Microsoft.Extensions.Logging;
 
 namespace AIChat;
 
-public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = null) : IChatPlugin
+public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = null, IYouTubeSearchClient? youtube = null) : IChatPlugin
 {
     public const int ContextReserve = 1_024;
     private static readonly HashSet<string> SupportedExpressions = new(StringComparer.OrdinalIgnoreCase)
@@ -27,11 +27,12 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
         AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
     ];
 
-    [Description("Play a song, playlist, or background music on the robot speaker. Pass the requested track title, artist, or mood.")]
+    [Description("Find and play a song, playlist, or background music on YouTube through the robot speaker. Pass the requested track title, artist, or mood.")]
     public async Task<JsonElement> PlayMusicAsync(
         string query,
         string? artist = null,
-        string? mood = null)
+        string? mood = null,
+        CancellationToken cancellationToken = default)
     {
         string cleanQuery = CatalogData.Clean(query) ?? "";
         if (cleanQuery.Length is 0 or > 160)
@@ -45,17 +46,29 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
 
         string? cleanArtist = CatalogData.Clean(artist);
         string? cleanMood = CatalogData.Clean(mood);
+        string searchQuery = string.IsNullOrWhiteSpace(cleanArtist)
+            ? cleanQuery
+            : $"{cleanQuery} {cleanArtist}";
+
         if (onStatus is not null)
-            await onStatus($"Đang chuẩn bị phát “{cleanQuery}”…");
+            await onStatus($"Đang tìm trên YouTube “{cleanQuery}”…");
+
+        YouTubeVideoMatch? video = youtube is not null
+            ? await youtube.SearchFirstAsync(searchQuery, cancellationToken)
+            : null;
 
         var parameters = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             ["query"] = cleanQuery,
             ["artist"] = cleanArtist,
-            ["mood"] = cleanMood
+            ["mood"] = cleanMood,
+            ["videoId"] = video?.VideoId,
+            ["title"] = video?.Title ?? cleanQuery,
+            ["youtubeUrl"] = video?.WatchUrl ?? $"https://www.youtube.com/results?search_query={Uri.EscapeDataString(searchQuery)}",
+            ["embedUrl"] = video?.EmbedUrl
         };
         actions.Add(new RobotAction("play_music", parameters));
-        logger.LogInformation("Robot action queued: play_music Query={Query}", cleanQuery);
+        logger.LogInformation("Robot action queued: play_music Query={Query} VideoId={VideoId}", cleanQuery, video?.VideoId ?? "none");
 
         return JsonSerializer.SerializeToElement(new
         {
@@ -63,7 +76,10 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
             action = "play_music",
             query = cleanQuery,
             artist = cleanArtist,
-            mood = cleanMood
+            mood = cleanMood,
+            videoId = video?.VideoId,
+            title = video?.Title ?? cleanQuery,
+            youtubeUrl = parameters["youtubeUrl"]
         }, JsonSerializerOptions.Web);
     }
 
@@ -97,30 +113,43 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
         return JsonSerializer.SerializeToElement(new { status = "queued", action = "set_expression", expression = normalized }, JsonSerializerOptions.Web);
     }
 
-    [Description("Schedule a short spoken reminder on the robot after a number of minutes (1 to 1440).")]
-    public JsonElement SetReminder(string label, int afterMinutes)
+    [Description("Schedule a spoken reminder or timer on the robot after afterMinutes (1 to 1440) and/or afterSeconds (5 to 86400).")]
+    public JsonElement SetReminder(string label, int afterMinutes = 0, int afterSeconds = 0)
     {
         string cleanLabel = CatalogData.Clean(label) ?? "";
-        if (cleanLabel.Length is 0 or > 160 || afterMinutes is < 1 or > 1440)
+        if (afterMinutes < 0 || afterSeconds < 0)
         {
             return JsonSerializer.SerializeToElement(new
             {
                 status = "invalid_reminder",
-                message = "Provide a brief label and afterMinutes between 1 and 1440."
+                message = "Provide a brief label and positive duration (at least 5 seconds, at most 24 hours)."
             }, JsonSerializerOptions.Web);
         }
 
+        long computedSeconds = (long)afterMinutes * 60L + afterSeconds;
+        if (cleanLabel.Length is 0 or > 160 || computedSeconds is < 5 or > 86_400)
+        {
+            return JsonSerializer.SerializeToElement(new
+            {
+                status = "invalid_reminder",
+                message = "Provide a brief label and duration between 5 seconds and 1440 minutes (24 hours)."
+            }, JsonSerializerOptions.Web);
+        }
+
+        int totalSeconds = (int)computedSeconds;
         actions.Add(new RobotAction("set_reminder", new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             ["label"] = cleanLabel,
-            ["afterMinutes"] = afterMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            ["afterMinutes"] = afterMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["afterSeconds"] = totalSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)
         }));
         return JsonSerializer.SerializeToElement(new
         {
             status = "queued",
             action = "set_reminder",
             label = cleanLabel,
-            afterMinutes
+            afterMinutes,
+            afterSeconds = totalSeconds
         }, JsonSerializerOptions.Web);
     }
 }
