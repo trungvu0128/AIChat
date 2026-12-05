@@ -26,6 +26,7 @@ import ChatbotWidgetPage from "./ChatbotWidgetPage";
 import RobotSystemPage from "./RobotSystemPage";
 import SettingsPanel from "./SettingsPanel";
 import ShopsPage from "./ShopsPage";
+import VoiceOrbOverlay from "./VoiceOrbOverlay";
 import { ProductCards, QuoteDialog } from "./ProductCards";
 import { isSupportedImage, readImage } from "./image-file";
 import { quoteDraftFromMessage } from "./quote-draft";
@@ -243,12 +244,17 @@ function App() {
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [voiceChatActive, setVoiceChatActive] = useState(false);
+  const [voicePhase, setVoicePhase] = useState("listening");
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [voiceCaption, setVoiceCaption] = useState({ user: "", assistant: "" });
   const [toolsOpen, setToolsOpen] = useState(false);
   const [historySearchOpen, setHistorySearchOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const requests = useRef(new Map());
   const recorderRef = useRef(null);
   const voiceChatRef = useRef(false);
+  const voiceMutedRef = useRef(false);
   const voiceStreamRef = useRef(null);
   const voiceAudioCtxRef = useRef(null);
   const voiceVadTimerRef = useRef(null);
@@ -302,6 +308,10 @@ function App() {
   }
 
   useEffect(() => {
+    if (fromVoice) {
+      setVoicePhase("thinking");
+      setVoiceCaption({ user: text, assistant: "" });
+    }
     const controller = new AbortController();
     loadAdminAndCapabilities(controller.signal);
     return () => controller.abort();
@@ -332,6 +342,10 @@ function App() {
 
   useEffect(() => {
     if (!postgresConnected) return;
+    if (fromVoice) {
+      setVoicePhase("thinking");
+      setVoiceCaption({ user: text, assistant: "" });
+    }
     const controller = new AbortController();
     (async () => {
       try {
@@ -523,6 +537,10 @@ function App() {
       setDraft(loadDefaults());
     }
     voiceSessionRef.current = chat.id;
+    if (fromVoice) {
+      setVoicePhase("thinking");
+      setVoiceCaption({ user: text, assistant: "" });
+    }
     const controller = new AbortController();
     requests.current.set(chat.id, controller);
     const isCurrentRequest = () => requests.current.get(chat.id) === controller;
@@ -560,6 +578,7 @@ function App() {
         if (visible.trim()) activity = "";
         if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
         if (fromVoice && voiceChatRef.current && isCurrentRequest()) {
+          setVoiceCaption({ user: text, assistant: visible });
           const slice = visible.slice(spokenOffset);
           const match = slice.match(/^([\s\S]{8,}?(?:[.!?]+(?=\s|\n|$)|\n+))\s*/);
           if (match) {
@@ -759,6 +778,7 @@ function App() {
           audio.onpause = () => { if (audio.ended || ttsGenRef.current !== gen) finish(); };
           audio.src = url;
           voicePlayStartedAtRef.current = performance.now();
+          setVoicePhase("speaking");
           updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
           audio.play().catch(err => finish(err));
         });
@@ -772,6 +792,7 @@ function App() {
         ttsDrainingRef.current = false;
         if (ttsQueueRef.current.length === 0) ttsAbortRef.current = null;
         if (voiceChatRef.current && !requests.current.has(targetSession)) {
+          setVoicePhase("listening");
           updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
         }
       }
@@ -797,7 +818,12 @@ function App() {
 
   function stopVoiceChat() {
     voiceChatRef.current = false;
+    voiceMutedRef.current = false;
     setVoiceChatActive(false);
+    setVoiceMuted(false);
+    setVoicePhase("listening");
+    setVoiceLevel(0);
+    setVoiceCaption({ user: "", assistant: "" });
     voiceTurnSeqRef.current += 1;
     sttAbortRef.current?.abort();
     sttAbortRef.current = null;
@@ -848,6 +874,10 @@ function App() {
       });
       voiceStreamRef.current = stream;
       voiceChatRef.current = true;
+      voiceMutedRef.current = false;
+      setVoiceMuted(false);
+      setVoicePhase("listening");
+      setVoiceCaption({ user: "", assistant: "" });
       setVoiceChatActive(true);
       updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
 
@@ -914,17 +944,25 @@ function App() {
           }
         };
         rec.start();
+        setVoicePhase("recording");
         updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
       };
 
       voiceVadTimerRef.current = setInterval(() => {
         if (!voiceChatRef.current) return;
+        if (voiceMutedRef.current) {
+          setVoiceLevel(0);
+          return;
+        }
         analyser.getFloatTimeDomainData(samples);
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const speakerPlaying = Boolean(voiceAudioElRef.current);
         const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current);
+        setVoiceLevel(speakerPlaying ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 9));
+        if (!isCapturing && !speakerPlaying && !aiBusy) setVoicePhase("listening");
+        else if (!isCapturing && !speakerPlaying && aiBusy) setVoicePhase("thinking");
         const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 350;
         const threshold = speakerPlaying ? 0.068 : aiBusy ? 0.032 : 0.024;
         const neededTicks = speakerPlaying ? 4 : 3;
@@ -943,7 +981,10 @@ function App() {
             const now = performance.now();
             if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
               try {
-                if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
+                if (voiceRecorderRef.current?.state === "recording") {
+                  setVoicePhase("thinking");
+                  voiceRecorderRef.current.stop();
+                }
               } catch { isCapturing = false; }
             }
           }
@@ -1328,6 +1369,29 @@ function App() {
       onSaved={() => {
         if (quote.sessionKey) updateSession(quote.sessionKey, { input: "", attachment: null, status: "Đã gửi yêu cầu báo giá." });
       }} onClose={() => setQuote(null)} />}
+    <VoiceOrbOverlay
+      open={voiceChatActive}
+      phase={voicePhase}
+      level={voiceLevel}
+      muted={voiceMuted}
+      title="Trò chuyện với AI"
+      statusText={status}
+      userText={voiceCaption.user}
+      assistantText={voiceCaption.assistant}
+      onToggleMute={() => {
+        const next = !voiceMutedRef.current;
+        voiceMutedRef.current = next;
+        setVoiceMuted(next);
+      }}
+      onInterrupt={() => {
+        interruptVoiceReply();
+        setVoicePhase("listening");
+      }}
+      onClose={() => {
+        stopVoiceChat();
+        updateSession(sessionKey, { status: "Đã tắt chế độ nói chuyện." });
+      }}
+    />
   </div>;
 }
 

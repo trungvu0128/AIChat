@@ -6,11 +6,13 @@ import {
   fetchAdminUsers,
   fetchShops,
   streamRobotReply,
+  stripMarkdownForSpeech,
   synthesizeSpeech,
   transcribeAudio,
   updateAdminUser,
   warmupVoiceEngine
 } from "./chat-api";
+import VoiceOrbOverlay from "./VoiceOrbOverlay";
 
 const ROBOT_SAMPLES = [
   "Mở giúp mình bài nhạc lofi chill nhẹ nhàng",
@@ -29,10 +31,25 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotSpeak, setRobotSpeak] = useState(true);
   const [robotRecording, setRobotRecording] = useState(false);
   const [robotSpeaking, setRobotSpeaking] = useState(false);
+  const [robotVoiceOpen, setRobotVoiceOpen] = useState(false);
+  const [robotVoicePhase, setRobotVoicePhase] = useState("listening");
+  const [robotVoiceLevel, setRobotVoiceLevel] = useState(0);
+  const [robotVoiceMuted, setRobotVoiceMuted] = useState(false);
+  const [robotVoiceCaption, setRobotVoiceCaption] = useState({ user: "", assistant: "" });
   const abortRef = useRef(null);
   const robotRecorderRef = useRef(null);
   const robotAudioRef = useRef(null);
   const ttsAbortRef = useRef(null);
+  const robotVoiceRef = useRef(false);
+  const robotVoiceMutedRef = useRef(false);
+  const robotVoiceStreamRef = useRef(null);
+  const robotVoiceCtxRef = useRef(null);
+  const robotVoiceVadRef = useRef(null);
+  const robotVoiceRecRef = useRef(null);
+  const robotVoiceSttAbortRef = useRef(null);
+  const robotVoiceSeqRef = useRef(0);
+  const robotMessagesRef = useRef([]);
+  robotMessagesRef.current = messages;
 
   const postgresConnected = Boolean(capabilities?.postgres?.connected);
   const canManageUsers = postgresConnected && (!adminSession?.enabled || adminSession?.user?.role === "super_admin");
@@ -224,27 +241,251 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotSpeaking(false);
   }
 
-  async function playRobotSpeech(text) {
-    const clean = String(text ?? "").trim();
-    if (!clean) return;
+  async function playRobotSpeech(text, { onDone } = {}) {
+    const clean = stripMarkdownForSpeech(text);
+    if (!clean) { onDone?.(); return; }
     stopRobotSpeech();
     const ac = new AbortController();
     ttsAbortRef.current = ac;
     setRobotSpeaking(true);
+    if (robotVoiceRef.current) setRobotVoicePhase("speaking");
     try {
       const blob = await synthesizeSpeech(clean, { language: "vi", signal: ac.signal });
       const url = URL.createObjectURL(blob);
       const audio = robotAudioRef.current ?? new Audio();
       robotAudioRef.current = audio;
       audio.src = url;
-      audio.onended = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
-      audio.onerror = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        setRobotSpeaking(false);
+        if (robotVoiceRef.current) setRobotVoicePhase("listening");
+        onDone?.();
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        setRobotSpeaking(false);
+        if (robotVoiceRef.current) setRobotVoicePhase("listening");
+        onDone?.();
+      };
       await audio.play();
     } catch (err) {
       if (err?.name !== "AbortError") setError(err?.message || "Không phát được giọng nói Robot.");
       setRobotSpeaking(false);
+      if (robotVoiceRef.current) setRobotVoicePhase("listening");
+      onDone?.();
     }
   }
+
+  function stopRobotVoiceMode() {
+    robotVoiceRef.current = false;
+    robotVoiceMutedRef.current = false;
+    setRobotVoiceOpen(false);
+    setRobotVoiceMuted(false);
+    setRobotVoicePhase("listening");
+    setRobotVoiceLevel(0);
+    setRobotVoiceCaption({ user: "", assistant: "" });
+    robotVoiceSeqRef.current += 1;
+    robotVoiceSttAbortRef.current?.abort();
+    robotVoiceSttAbortRef.current = null;
+    if (robotVoiceVadRef.current) {
+      clearInterval(robotVoiceVadRef.current);
+      robotVoiceVadRef.current = null;
+    }
+    try {
+      if (robotVoiceRecRef.current?.state === "recording") robotVoiceRecRef.current.stop();
+    } catch { /* Ignore stop errors. */ }
+    robotVoiceRecRef.current = null;
+    if (robotVoiceStreamRef.current) {
+      robotVoiceStreamRef.current.getTracks().forEach(t => t.stop());
+      robotVoiceStreamRef.current = null;
+    }
+    if (robotVoiceCtxRef.current) {
+      robotVoiceCtxRef.current.close().catch(() => {});
+      robotVoiceCtxRef.current = null;
+    }
+    stopRobotSpeech();
+    abortRef.current?.abort();
+  }
+
+  async function runRobotVoiceTurn(spokenText) {
+    const trimmed = String(spokenText ?? "").trim();
+    if (!trimmed || !robotVoiceRef.current) return;
+    abortRef.current?.abort();
+    const nextHistory = [...robotMessagesRef.current, { role: "user", text: trimmed }];
+    setMessages(nextHistory);
+    setRobotVoicePhase("thinking");
+    setRobotVoiceCaption({ user: trimmed, assistant: "" });
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      let streamed = "";
+      const res = await streamRobotReply(
+        nextHistory,
+        delta => {
+          streamed += delta;
+          setRobotVoiceCaption({ user: trimmed, assistant: streamed });
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted || !robotVoiceRef.current) return;
+      setMessages([
+        ...nextHistory,
+        { role: "assistant", text: res.text, actions: res.actions ?? [], elapsedMs: res.elapsedMs }
+      ]);
+      setRobotVoiceCaption({ user: trimmed, assistant: res.text });
+      if (res.text && capabilities?.ttsAvailable !== false) {
+        await playRobotSpeech(res.text);
+      } else {
+        setRobotVoicePhase("listening");
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError" && robotVoiceRef.current) {
+        setError(err?.message || "Không kết nối được Robot endpoint.");
+        setRobotVoicePhase("listening");
+      }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  }
+
+  async function startRobotVoiceMode() {
+    if (robotVoiceRef.current) return;
+    warmupVoiceEngine();
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
+      return;
+    }
+    if (!robotAudioRef.current) robotAudioRef.current = new Audio();
+    try {
+      robotAudioRef.current.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      robotAudioRef.current.play().then(() => robotAudioRef.current?.pause()).catch(() => {});
+    } catch { /* Ignore unlock errors. */ }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      robotVoiceStreamRef.current = stream;
+      robotVoiceRef.current = true;
+      robotVoiceMutedRef.current = false;
+      setRobotVoiceMuted(false);
+      setRobotVoicePhase("listening");
+      setRobotVoiceCaption({ user: "", assistant: "" });
+      setRobotVoiceOpen(true);
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      robotVoiceCtxRef.current = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      src.connect(analyser);
+      const samples = new Float32Array(analyser.fftSize);
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
+
+      let speechTicks = 0;
+      let isCapturing = false;
+      let speechStartAt = 0;
+      let lastVoiceAt = 0;
+      let activeTicks = 0;
+
+      const startCapture = () => {
+        if (isCapturing || !robotVoiceRef.current) return;
+        isCapturing = true;
+        speechStartAt = performance.now();
+        lastVoiceAt = speechStartAt;
+        activeTicks = speechTicks;
+        const turnSeq = ++robotVoiceSeqRef.current;
+        robotVoiceSttAbortRef.current?.abort();
+        stopRobotSpeech();
+        abortRef.current?.abort();
+        const chunks = [];
+        const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        robotVoiceRecRef.current = rec;
+        rec.ondataavailable = ev => { if (ev.data?.size > 0) chunks.push(ev.data); };
+        rec.onstop = async () => {
+          const okTicks = activeTicks >= 3;
+          isCapturing = false;
+          if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
+          const type = rec.mimeType || "audio/webm";
+          const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+          const blob = new Blob(chunks, { type });
+          if (!okTicks || blob.size < 2600) {
+            setRobotVoicePhase("listening");
+            return;
+          }
+          const sttAc = new AbortController();
+          robotVoiceSttAbortRef.current = sttAc;
+          setRobotVoicePhase("thinking");
+          try {
+            const file = new File([blob], `robot-voice-${Date.now()}.${ext}`, { type });
+            const res = await transcribeAudio(file, { language: "vi", signal: sttAc.signal });
+            if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
+            const spoken = (res.text ?? "").trim();
+            if (spoken) await runRobotVoiceTurn(spoken);
+            else setRobotVoicePhase("listening");
+          } catch (err) {
+            if (err?.name !== "AbortError" && robotVoiceRef.current) {
+              setRobotVoicePhase("listening");
+            }
+          } finally {
+            if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
+          }
+        };
+        rec.start();
+        setRobotVoicePhase("recording");
+      };
+
+      robotVoiceVadRef.current = setInterval(() => {
+        if (!robotVoiceRef.current) return;
+        if (robotVoiceMutedRef.current) {
+          setRobotVoiceLevel(0);
+          return;
+        }
+        analyser.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+        const rms = Math.sqrt(sum / samples.length);
+        const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
+        const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
+        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 9));
+        const threshold = playing ? 0.068 : aiBusy ? 0.032 : 0.024;
+        const needed = playing ? 4 : 3;
+
+        if (rms > threshold) {
+          speechTicks += 1;
+          lastVoiceAt = performance.now();
+          if (isCapturing) activeTicks += 1;
+          if (speechTicks >= needed) {
+            if (aiBusy) {
+              stopRobotSpeech();
+              abortRef.current?.abort();
+            }
+            if (!isCapturing) startCapture();
+          }
+        } else {
+          speechTicks = 0;
+          if (isCapturing) {
+            const now = performance.now();
+            if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
+              try {
+                if (robotVoiceRecRef.current?.state === "recording") {
+                  setRobotVoicePhase("thinking");
+                  robotVoiceRecRef.current.stop();
+                }
+              } catch { isCapturing = false; }
+            }
+          }
+        }
+      }, 60);
+    } catch {
+      stopRobotVoiceMode();
+      setError("Không mở được micro cho chế độ trò chuyện.");
+    }
+  }
+
+  useEffect(() => () => stopRobotVoiceMode(), []);
 
   async function toggleRobotMic() {
     if (robotRecording) {
@@ -352,6 +593,14 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                 <p className="panel-muted">Nói hoặc nhập lệnh để nghe Robot phản hồi và xem lệnh điều khiển trả về.</p>
               </div>
               <div className="panel-actions">
+                <button
+                  type="button"
+                  className="chip primary"
+                  disabled={capabilities !== null && (!capabilities.sttAvailable || !capabilities.ttsAvailable)}
+                  onClick={startRobotVoiceMode}
+                >
+                  Chế độ trò chuyện
+                </button>
                 <button
                   type="button"
                   className={`chip${robotSpeak ? " primary" : ""}`}
@@ -529,27 +778,251 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotSpeaking(false);
   }
 
-  async function playRobotSpeech(text) {
-    const clean = String(text ?? "").trim();
-    if (!clean) return;
+  async function playRobotSpeech(text, { onDone } = {}) {
+    const clean = stripMarkdownForSpeech(text);
+    if (!clean) { onDone?.(); return; }
     stopRobotSpeech();
     const ac = new AbortController();
     ttsAbortRef.current = ac;
     setRobotSpeaking(true);
+    if (robotVoiceRef.current) setRobotVoicePhase("speaking");
     try {
       const blob = await synthesizeSpeech(clean, { language: "vi", signal: ac.signal });
       const url = URL.createObjectURL(blob);
       const audio = robotAudioRef.current ?? new Audio();
       robotAudioRef.current = audio;
       audio.src = url;
-      audio.onended = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
-      audio.onerror = () => { URL.revokeObjectURL(url); setRobotSpeaking(false); };
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        setRobotSpeaking(false);
+        if (robotVoiceRef.current) setRobotVoicePhase("listening");
+        onDone?.();
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        setRobotSpeaking(false);
+        if (robotVoiceRef.current) setRobotVoicePhase("listening");
+        onDone?.();
+      };
       await audio.play();
     } catch (err) {
       if (err?.name !== "AbortError") setError(err?.message || "Không phát được giọng nói Robot.");
       setRobotSpeaking(false);
+      if (robotVoiceRef.current) setRobotVoicePhase("listening");
+      onDone?.();
     }
   }
+
+  function stopRobotVoiceMode() {
+    robotVoiceRef.current = false;
+    robotVoiceMutedRef.current = false;
+    setRobotVoiceOpen(false);
+    setRobotVoiceMuted(false);
+    setRobotVoicePhase("listening");
+    setRobotVoiceLevel(0);
+    setRobotVoiceCaption({ user: "", assistant: "" });
+    robotVoiceSeqRef.current += 1;
+    robotVoiceSttAbortRef.current?.abort();
+    robotVoiceSttAbortRef.current = null;
+    if (robotVoiceVadRef.current) {
+      clearInterval(robotVoiceVadRef.current);
+      robotVoiceVadRef.current = null;
+    }
+    try {
+      if (robotVoiceRecRef.current?.state === "recording") robotVoiceRecRef.current.stop();
+    } catch { /* Ignore stop errors. */ }
+    robotVoiceRecRef.current = null;
+    if (robotVoiceStreamRef.current) {
+      robotVoiceStreamRef.current.getTracks().forEach(t => t.stop());
+      robotVoiceStreamRef.current = null;
+    }
+    if (robotVoiceCtxRef.current) {
+      robotVoiceCtxRef.current.close().catch(() => {});
+      robotVoiceCtxRef.current = null;
+    }
+    stopRobotSpeech();
+    abortRef.current?.abort();
+  }
+
+  async function runRobotVoiceTurn(spokenText) {
+    const trimmed = String(spokenText ?? "").trim();
+    if (!trimmed || !robotVoiceRef.current) return;
+    abortRef.current?.abort();
+    const nextHistory = [...robotMessagesRef.current, { role: "user", text: trimmed }];
+    setMessages(nextHistory);
+    setRobotVoicePhase("thinking");
+    setRobotVoiceCaption({ user: trimmed, assistant: "" });
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      let streamed = "";
+      const res = await streamRobotReply(
+        nextHistory,
+        delta => {
+          streamed += delta;
+          setRobotVoiceCaption({ user: trimmed, assistant: streamed });
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted || !robotVoiceRef.current) return;
+      setMessages([
+        ...nextHistory,
+        { role: "assistant", text: res.text, actions: res.actions ?? [], elapsedMs: res.elapsedMs }
+      ]);
+      setRobotVoiceCaption({ user: trimmed, assistant: res.text });
+      if (res.text && capabilities?.ttsAvailable !== false) {
+        await playRobotSpeech(res.text);
+      } else {
+        setRobotVoicePhase("listening");
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError" && robotVoiceRef.current) {
+        setError(err?.message || "Không kết nối được Robot endpoint.");
+        setRobotVoicePhase("listening");
+      }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  }
+
+  async function startRobotVoiceMode() {
+    if (robotVoiceRef.current) return;
+    warmupVoiceEngine();
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
+      return;
+    }
+    if (!robotAudioRef.current) robotAudioRef.current = new Audio();
+    try {
+      robotAudioRef.current.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      robotAudioRef.current.play().then(() => robotAudioRef.current?.pause()).catch(() => {});
+    } catch { /* Ignore unlock errors. */ }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      robotVoiceStreamRef.current = stream;
+      robotVoiceRef.current = true;
+      robotVoiceMutedRef.current = false;
+      setRobotVoiceMuted(false);
+      setRobotVoicePhase("listening");
+      setRobotVoiceCaption({ user: "", assistant: "" });
+      setRobotVoiceOpen(true);
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      robotVoiceCtxRef.current = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      src.connect(analyser);
+      const samples = new Float32Array(analyser.fftSize);
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
+
+      let speechTicks = 0;
+      let isCapturing = false;
+      let speechStartAt = 0;
+      let lastVoiceAt = 0;
+      let activeTicks = 0;
+
+      const startCapture = () => {
+        if (isCapturing || !robotVoiceRef.current) return;
+        isCapturing = true;
+        speechStartAt = performance.now();
+        lastVoiceAt = speechStartAt;
+        activeTicks = speechTicks;
+        const turnSeq = ++robotVoiceSeqRef.current;
+        robotVoiceSttAbortRef.current?.abort();
+        stopRobotSpeech();
+        abortRef.current?.abort();
+        const chunks = [];
+        const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        robotVoiceRecRef.current = rec;
+        rec.ondataavailable = ev => { if (ev.data?.size > 0) chunks.push(ev.data); };
+        rec.onstop = async () => {
+          const okTicks = activeTicks >= 3;
+          isCapturing = false;
+          if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
+          const type = rec.mimeType || "audio/webm";
+          const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+          const blob = new Blob(chunks, { type });
+          if (!okTicks || blob.size < 2600) {
+            setRobotVoicePhase("listening");
+            return;
+          }
+          const sttAc = new AbortController();
+          robotVoiceSttAbortRef.current = sttAc;
+          setRobotVoicePhase("thinking");
+          try {
+            const file = new File([blob], `robot-voice-${Date.now()}.${ext}`, { type });
+            const res = await transcribeAudio(file, { language: "vi", signal: sttAc.signal });
+            if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
+            const spoken = (res.text ?? "").trim();
+            if (spoken) await runRobotVoiceTurn(spoken);
+            else setRobotVoicePhase("listening");
+          } catch (err) {
+            if (err?.name !== "AbortError" && robotVoiceRef.current) {
+              setRobotVoicePhase("listening");
+            }
+          } finally {
+            if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
+          }
+        };
+        rec.start();
+        setRobotVoicePhase("recording");
+      };
+
+      robotVoiceVadRef.current = setInterval(() => {
+        if (!robotVoiceRef.current) return;
+        if (robotVoiceMutedRef.current) {
+          setRobotVoiceLevel(0);
+          return;
+        }
+        analyser.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+        const rms = Math.sqrt(sum / samples.length);
+        const playing = Boolean(robotAudioRef.current && !robotAudioRef.current.paused);
+        const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
+        setRobotVoiceLevel(playing ? 0.35 + Math.random() * 0.45 : Math.min(1, rms * 9));
+        const threshold = playing ? 0.068 : aiBusy ? 0.032 : 0.024;
+        const needed = playing ? 4 : 3;
+
+        if (rms > threshold) {
+          speechTicks += 1;
+          lastVoiceAt = performance.now();
+          if (isCapturing) activeTicks += 1;
+          if (speechTicks >= needed) {
+            if (aiBusy) {
+              stopRobotSpeech();
+              abortRef.current?.abort();
+            }
+            if (!isCapturing) startCapture();
+          }
+        } else {
+          speechTicks = 0;
+          if (isCapturing) {
+            const now = performance.now();
+            if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
+              try {
+                if (robotVoiceRecRef.current?.state === "recording") {
+                  setRobotVoicePhase("thinking");
+                  robotVoiceRecRef.current.stop();
+                }
+              } catch { isCapturing = false; }
+            }
+          }
+        }
+      }, 60);
+    } catch {
+      stopRobotVoiceMode();
+      setError("Không mở được micro cho chế độ trò chuyện.");
+    }
+  }
+
+  useEffect(() => () => stopRobotVoiceMode(), []);
 
   async function toggleRobotMic() {
     if (robotRecording) {
@@ -666,6 +1139,26 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           )}
         </section>
       </div>
+      <VoiceOrbOverlay
+        open={robotVoiceOpen}
+        phase={robotVoicePhase}
+        level={robotVoiceLevel}
+        muted={robotVoiceMuted}
+        title="Robot Voice"
+        userText={robotVoiceCaption.user}
+        assistantText={robotVoiceCaption.assistant}
+        onToggleMute={() => {
+          const next = !robotVoiceMutedRef.current;
+          robotVoiceMutedRef.current = next;
+          setRobotVoiceMuted(next);
+        }}
+        onInterrupt={() => {
+          stopRobotSpeech();
+          abortRef.current?.abort();
+          setRobotVoicePhase("listening");
+        }}
+        onClose={stopRobotVoiceMode}
+      />
     </div>
   );
 }
