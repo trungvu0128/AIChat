@@ -44,15 +44,13 @@ public sealed class GatewayWebSearchClient(
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(requestTimeout);
 
+        object payloadBody = string.Equals(effectiveType, "news", StringComparison.OrdinalIgnoreCase)
+            ? new { model, query, search_type = effectiveType, max_results = clampedMax, days = 7 }
+            : new { model, query, search_type = effectiveType, max_results = clampedMax };
+
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
-            Content = JsonContent.Create(new
-            {
-                model,
-                query,
-                search_type = effectiveType,
-                max_results = clampedMax
-            })
+            Content = JsonContent.Create(payloadBody)
         };
         if (!string.IsNullOrWhiteSpace(apiKey))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);

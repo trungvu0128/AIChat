@@ -92,7 +92,10 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
         }
 
         int limit = Math.Clamp(maxResults, 1, 3);
-        string type = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
+        string type = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase)
+            || IsTimeSensitiveQuery(query)
+            ? "news"
+            : "web";
 
         if (Interlocked.Increment(ref callCount) > MaxCallsPerTurn)
         {
@@ -159,6 +162,17 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
         {
             logger.LogInformation("Web search took {ElapsedMs} ms.", elapsed.ElapsedMilliseconds);
         }
+    }
+
+    private static bool IsTimeSensitiveQuery(string query)
+    {
+        string lower = query.ToLowerInvariant();
+        return lower.Contains("hôm nay") || lower.Contains("hom nay")
+            || lower.Contains("hiện tại") || lower.Contains("hien tai")
+            || lower.Contains("bây giờ") || lower.Contains("bay gio")
+            || lower.Contains("mới nhất") || lower.Contains("moi nhat")
+            || lower.Contains("today") || lower.Contains("latest") || lower.Contains("current")
+            || lower.Contains("news") || lower.Contains("price");
     }
 
     private static string Excerpt(string text, int maxRunes) =>
