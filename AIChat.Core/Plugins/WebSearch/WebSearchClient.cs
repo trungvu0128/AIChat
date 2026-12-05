@@ -29,7 +29,7 @@ public sealed class GatewayWebSearchClient(
     TimeSpan? timeout = null,
     IWebImageExtractor? imageExtractor = null) : IWebSearchClient, IDisposable
 {
-    private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(15);
+    private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(8);
 
     public string Model => model;
     public Uri Endpoint => endpoint;
@@ -105,7 +105,7 @@ public sealed class GatewayWebSearchClient(
     private async Task<WebSearchResult[]> EnrichImagesAsync(WebSearchResult[] results, CancellationToken cancellationToken)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        budget.CancelAfter(TimeSpan.FromSeconds(2));
+        budget.CancelAfter(TimeSpan.FromMilliseconds(1500));
 
         var enriched = results.ToArray();
         var tasks = new List<Task>();
@@ -173,7 +173,7 @@ public sealed class GatewayWebSearchClient(
             ?? AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey")
             ?? "local";
 
-        string timeoutRaw = AppSettings.Get("WebSearch:TimeoutSeconds", "AICHAT_WEB_SEARCH_TIMEOUT_SECONDS") ?? "15";
+        string timeoutRaw = AppSettings.Get("WebSearch:TimeoutSeconds", "AICHAT_WEB_SEARCH_TIMEOUT_SECONDS") ?? "8";
         if (!int.TryParse(timeoutRaw, out int timeoutSeconds) || timeoutSeconds is < 1 or > 60)
             throw new InvalidOperationException("WebSearch:TimeoutSeconds must be between 1 and 60.");
 

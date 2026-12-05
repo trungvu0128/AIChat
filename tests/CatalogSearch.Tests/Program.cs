@@ -205,6 +205,10 @@ var failingPlugin = new WebSearchPlugin(new FakeWebSearchClient { ThrowError = t
 var unavailableJson = (await failingPlugin.SearchWeb("latest AI news", 5, "web", default)).GetRawText();
 Check(unavailableJson.Contains("\"status\":\"unavailable\""),
     "WebSearchPlugin must handle upstream failures gracefully.");
+await failingPlugin.SearchWeb("second try", 2, "web", default);
+var limitJson = (await failingPlugin.SearchWeb("third try", 2, "web", default)).GetRawText();
+Check(limitJson.Contains("\"status\":\"limit_reached\""),
+    "WebSearchPlugin must cap searches per turn to prevent endless loops.");
 
 var webSearchPrompt = composer.Compose(new PromptContext
 {

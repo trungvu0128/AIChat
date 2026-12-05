@@ -9,10 +9,12 @@ namespace AIChat;
 public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Func<string, Task>? onStatus = null) : IChatPlugin
 {
     public const int ContextReserve = 2_048;
+    public const int MaxCallsPerTurn = 2;
     string IChatPlugin.Name => "web_search";
     int IChatPlugin.ContextReserve => ContextReserve;
     private readonly Dictionary<string, CatalogSource> sources = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<CatalogImage> images = [];
+    private int callCount;
 
     public IReadOnlyCollection<CatalogSource> Sources => sources.Values;
     public IReadOnlyList<CatalogImage> Images => images;
@@ -39,6 +41,15 @@ public sealed class WebSearchPlugin(IWebSearchClient client, ILogger logger, Fun
 
         int limit = Math.Clamp(maxResults, 1, 2);
         string type = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
+
+        if (Interlocked.Increment(ref callCount) > MaxCallsPerTurn)
+        {
+            return JsonSerializer.SerializeToElement(new
+            {
+                status = "limit_reached",
+                message = "Web search limit reached for this turn. Answer the user directly using existing information or state that no verified result was found."
+            }, JsonSerializerOptions.Web);
+        }
 
         if (onStatus is not null)
             await onStatus($"Đang tìm trên web “{Excerpt(query, 36)}”…");
