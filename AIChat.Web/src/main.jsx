@@ -308,10 +308,6 @@ function App() {
   }
 
   useEffect(() => {
-    if (fromVoice) {
-      setVoicePhase("thinking");
-      setVoiceCaption({ user: text, assistant: "" });
-    }
     const controller = new AbortController();
     loadAdminAndCapabilities(controller.signal);
     return () => controller.abort();
@@ -342,10 +338,6 @@ function App() {
 
   useEffect(() => {
     if (!postgresConnected) return;
-    if (fromVoice) {
-      setVoicePhase("thinking");
-      setVoiceCaption({ user: text, assistant: "" });
-    }
     const controller = new AbortController();
     (async () => {
       try {
