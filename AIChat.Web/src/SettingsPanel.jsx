@@ -463,7 +463,7 @@ export default function SettingsPanel({
   return <aside className="context-panel" id="context-panel" aria-labelledby="context-heading">
     <header className="context-head">
       <BrandMark size={34} />
-      <div><h2 id="context-heading">Tùy chỉnh &amp; Playground</h2><p>Điều chỉnh prompt, kênh, catalog và thử API.</p></div>
+      <div><h2 id="context-heading">Cài đặt trợ lý</h2><p>Chọn giọng nói, shop và cách AI trả lời.</p></div>
       <div className="context-head-actions">
         {onToggleExpand && (
           <button type="button" className="icon-button" aria-pressed={expanded}
@@ -492,42 +492,11 @@ export default function SettingsPanel({
     </div>
 
     {tab === "config" && <div className="settings-section">
-      <section className="cap-card" aria-label="Trạng thái Backend">
-        <div className="cap-title">Trạng thái Backend</div>
-        <div className="cap-model" title={capabilities?.model}>{capabilities?.model ?? "Đang kiểm tra…"}</div>
-        <div className="cap-badges">
-          <span className={`cap-badge${catalogInfo?.available ? " ok" : ""}`}>
-            {catalogInfo?.available
-              ? `Catalog: ${catalogInfo.total} (${catalogInfo.products} SP · ${catalogInfo.services} DV · ${catalogInfo.knowledge} KT)`
-              : "Catalog: Chưa nạp"}
-          </span>
-          {catalogInfo?.demo && <span className="cap-badge">Showroom Demo</span>}
-          <span className={`cap-badge${serverVision ? " ok" : ""}`}>Vision: {serverVision ? "Bật" : "Tắt"}</span>
-          <span className={`cap-badge${capabilities?.imageSearchAvailable ? " ok" : ""}`}>
-            Tìm ảnh: {capabilities?.imageSearchAvailable ? "Sẵn sàng" : "Chưa có key"}
-          </span>
-          <span className={`cap-badge${webSearchAvailable ? " ok" : ""}`}>
-            Web Search: {webSearchAvailable ? `Sẵn sàng (${capabilities?.webSearchModel ?? "tavily"})` : "Chưa bật"}
-          </span>
-          <span className={`cap-badge${sttAvailable ? " ok" : ""}`}>
-            STT: {sttAvailable ? `Sẵn sàng (${capabilities?.sttModel ?? "whisper"})` : "Chưa bật"}
-          </span>
-          <span className={`cap-badge${ttsAvailable ? " ok" : ""}`}>
-            TTS: {ttsAvailable ? `${capabilities?.ttsModel ?? "edge-tts"}` : "Chưa bật"}
-          </span>
-          <span className={`cap-badge${capabilities?.postgres?.connected ? " ok" : ""}`}
-            title={capabilities?.postgres?.error ?? undefined}>
-            PostgreSQL: {capabilities?.postgres?.connected ? "Đã kết nối (pgvector)"
-              : capabilities?.postgres?.configured ? "Chưa kết nối" : "Chưa bật"}
-          </span>
-        </div>
-      </section>
-
       <fieldset disabled={disabled}>
         <label htmlFor="chat-name">Tên cuộc trò chuyện</label>
         <input id="chat-name" value={name} maxLength={80} onChange={event => onName(event.target.value)} placeholder="Ví dụ: Tư vấn đèn showroom" />
 
-        <label>Kênh phản hồi (`channel`)</label>
+        <label>Chế độ trả lời</label>
         <div className="channel-grid">
           {channelOptions.map(option => (
             <button key={option.value} type="button" className="channel-card"
@@ -539,7 +508,7 @@ export default function SettingsPanel({
           ))}
         </div>
 
-        <label htmlFor="chat-domain">Lĩnh vực (`domain`)</label>
+        <label htmlFor="chat-domain">Lĩnh vực</label>
         <input id="chat-domain" value={activeSettings.domain} maxLength={80}
           onChange={event => updateSetting({ domain: event.target.value })}
           placeholder="Ví dụ: Bán hàng thời trang, Robot để bàn…" />
@@ -574,16 +543,9 @@ export default function SettingsPanel({
               })}
             </div>
 
-            <div className="catalog-shop-panel">
-              <div className="cap-title">Chọn Shop / Ngành hàng (`siteKey`)</div>
-              <p className="panel-muted">
-                {postgresConnected
-                  ? "Mỗi shop có dataset, thuộc tính ngành (JSONB) và vector riêng cho cả khung chat lẫn Playground."
-                  : "Kết nối PostgreSQL để tạo shop và import dataset theo ngành hàng."}
-              </p>
-
-              {postgresConnected ? <>
-                <label htmlFor="config-shop">Shop đang chọn</label>
+            {postgresConnected && (
+              <div className="catalog-shop-panel">
+                <label htmlFor="config-shop">Shop áp dụng</label>
                 <select id="config-shop" value={activeSettings.siteKey} disabled={disabled || shopsBusy}
                   onChange={event => {
                     updateSetting({ siteKey: event.target.value });
@@ -592,99 +554,22 @@ export default function SettingsPanel({
                     setShopError("");
                     setShopNote("");
                   }}>
-                  <option value="">Mặc định (Catalog hệ thống)</option>
+                  <option value="">Mặc định (Hệ thống)</option>
                   {shops.map(shop => (
                     <option key={shop.siteKey} value={shop.siteKey}>
-                      {shop.name} — {shop.industry} ({shop.itemCount} mục)
+                      {shop.name} ({shop.itemCount} mục)
                     </option>
                   ))}
                 </select>
-
-                <div className="panel-actions">
-                  <button type="button" className="chip" disabled={shopsBusy} onClick={handleSeedDemos}>
-                    {shopsBusy ? "Đang nạp…" : "Nạp 2 shop mẫu"}
-                  </button>
-                  <button type="button" className="chip" aria-expanded={newShopOpen}
-                    onClick={() => { setNewShopOpen(open => !open); setShopError(""); }}>
-                    {newShopOpen ? "Đóng form" : "+ Tạo shop mới"}
-                  </button>
-                  <button type="button" className="chip" onClick={() => downloadSampleCsv(selectedShop)}>
-                    Tải file CSV mẫu
-                  </button>
-                  {onNavigate && (
+                {onNavigate && (
+                  <div className="panel-actions">
                     <button type="button" className="chip" onClick={() => onNavigate("shops", activeSettings.siteKey)}>
-                      Mở trang Quản lý Shop →
+                      Quản lý Shop &amp; Sản phẩm →
                     </button>
-                  )}
-                </div>
-
-                {newShopOpen && (
-                  <form className="shop-inline-form" onSubmit={handleCreateShop}>
-                    <input value={newSiteKey} maxLength={63} required placeholder="Mã siteKey (VD: my-spa-01)"
-                      aria-label="Mã siteKey" onChange={event => setNewSiteKey(event.target.value)} />
-                    <input value={newShopName} maxLength={120} required placeholder="Tên shop (VD: Aura Spa)"
-                      aria-label="Tên shop" onChange={event => setNewShopName(event.target.value)} />
-                    <input value={newShopIndustry} maxLength={64} placeholder="Ngành hàng (VD: Thời trang, Điện tử, Spa)"
-                      aria-label="Ngành hàng" onChange={event => setNewShopIndustry(event.target.value)} />
-                    <textarea rows={2} maxLength={2000} value={newShopPrompt}
-                      placeholder="Hướng dẫn riêng cho ngành hàng này…" aria-label="Hướng dẫn ngành"
-                      onChange={event => setNewShopPrompt(event.target.value)} />
-                    <div className="panel-actions">
-                      <button type="submit" className="chip primary" disabled={shopsBusy}>Lưu shop</button>
-                    </div>
-                  </form>
-                )}
-
-                {selectedShop && (
-                  <div className="shop-divider">
-                    <div className="shop-meta-row">
-                      <strong>{selectedShop.industry} · {selectedShop.productCount} SP · {selectedShop.serviceCount} DV · {selectedShop.knowledgeCount} KT</strong>
-                      <button type="button" className="chip" disabled={shopsBusy} onClick={() => handleDeleteShop(selectedShop.siteKey)}>
-                        Xóa shop
-                      </button>
-                    </div>
-                    {selectedShop.attributeKeys?.length > 0 && (
-                      <div className="shop-attr-chips" aria-label="Thuộc tính lọc của shop">
-                        {selectedShop.attributeKeys.map(attr => <span className="cap-badge ok" key={attr}>{attr}</span>)}
-                      </div>
-                    )}
-                    <form className="shop-inline-form" onSubmit={handleImportDataset}>
-                      <label htmlFor="shop-dataset-file">Import dataset (.csv hoặc .json)</label>
-                      <input id="shop-dataset-file" type="file" accept=".csv,.json,text/csv,application/json"
-                        disabled={importBusy}
-                        onChange={event => {
-                          setImportFile(event.target.files?.[0] ?? null);
-                          setShopError("");
-                        }} />
-                      <label className="setting-toggle">
-                        <input type="checkbox" checked={importReplace} onChange={event => setImportReplace(event.target.checked)} />
-                        <span>
-                          <strong>Thay thế catalog cũ</strong>
-                          <small>CSV hỗ trợ cột ngoài chuẩn (size, color, ram…) tự động lưu vào `attributes` JSONB.</small>
-                        </span>
-                      </label>
-                      <div className="panel-actions">
-                        <button type="submit" className="chip primary" disabled={!importFile || importBusy}>
-                          {importBusy ? "Đang import…" : `Import vào ${selectedShop.siteKey}`}
-                        </button>
-                        <button type="button" className="chip" onClick={() => downloadSampleCsv(selectedShop)}>
-                          Tải file CSV mẫu
-                        </button>
-                      </div>
-                    </form>
                   </div>
                 )}
-
-                {shopError && <p className="panel-error" role="alert">{shopError}</p>}
-                {shopNote && <p className="panel-note" role="status">{shopNote}</p>}
-              </> : (
-                <div className="panel-actions">
-                  <button type="button" className="chip" onClick={() => downloadSampleCsv(null)}>
-                    Tải file CSV mẫu
-                  </button>
-                </div>
-              )}
-            </div>
+              </div>
+            )}
           </>}
 
           <label className="setting-toggle">

@@ -1008,7 +1008,7 @@ function App() {
         <BrandMark size={34} />
         <div className="brand-copy">
           <div className="brand-name"><strong>{AI_NAME}</strong><span className="brand-tag">AI</span></div>
-          <span className="brand-sub">Studio &amp; Quản trị Chatbot</span>
+          <span className="brand-sub">Trợ lý AI &amp; Bán hàng</span>
         </div>
       </div>
       <nav className="studio-nav" aria-label="Menu chính">
@@ -1226,7 +1226,7 @@ function App() {
                 </button>
               )}
               {!attachment && !currentSettings.useWebSearch && (
-                <span className="composer-context">Hoặc dán ảnh Ctrl+V</span>
+                <span className="composer-context">Dán ảnh hoặc bật micro để nói chuyện</span>
               )}
             </div>
             <div className="composer-actions">

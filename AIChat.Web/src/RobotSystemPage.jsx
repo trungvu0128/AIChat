@@ -295,12 +295,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         <div className="manage-header-row">
           <div>
             <h2>Robot &amp; Hệ thống</h2>
-            <p className="panel-muted">Quản lý tài khoản Admin (PostgreSQL), giám sát bảo mật / Rate Limit và kiểm thử luồng `RobotPlugin` (`/api/robot/chat`).</p>
+            <p className="panel-muted">Thử nghiệm trợ lý Robot bằng giọng nói và quản lý tài khoản quản trị.</p>
           </div>
           <div className="panel-actions">
             {onOpenPlayground && (
               <button type="button" className="chip" onClick={onOpenPlayground}>
-                ← Quay lại Playground
+                ← Quay lại Chat
               </button>
             )}
           </div>
@@ -308,55 +308,39 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
         <div className="manage-grid-2">
           <section className="manage-card">
-            <h3>Trạng thái Hệ thống &amp; Guardrails</h3>
-            <div className="cap-model">{capabilities?.model ?? "Đang kiểm tra model…"}</div>
+            <h3>Trạng thái Hệ thống</h3>
+            <div className="cap-model">{capabilities?.model ?? "Đang kiểm tra…"}</div>
             <div className="cap-badges">
               <span className={`cap-badge${postgresConnected ? " ok" : ""}`}>
-                PostgreSQL: {postgresConnected ? "Đã kết nối (pgvector)" : "Chưa bật"}
-              </span>
-              <span className={`cap-badge${capabilities?.catalog?.available ? " ok" : ""}`}>
-                Catalog mặc định: {capabilities?.catalog?.available ? `${capabilities.catalog.total} mục` : "Chưa nạp"}
-              </span>
-              <span className={`cap-badge${capabilities?.visionEnabled ? " ok" : ""}`}>
-                Vision: {capabilities?.visionEnabled ? "Bật" : "Tắt"}
-              </span>
-              <span className={`cap-badge${capabilities?.imageSearchAvailable ? " ok" : ""}`}>
-                Tìm ảnh: {capabilities?.imageSearchAvailable ? "Sẵn sàng" : "Chưa bật"}
-              </span>
-              <span className={`cap-badge${capabilities?.webSearchAvailable ? " ok" : ""}`}>
-                Web Search: {capabilities?.webSearchAvailable ? capabilities.webSearchModel ?? "Sẵn sàng" : "Chưa bật"}
+                Database: {postgresConnected ? "Đã kết nối" : "Chưa bật"}
               </span>
               <span className={`cap-badge${capabilities?.sttAvailable ? " ok" : ""}`}>
-                STT: {capabilities?.sttAvailable ? capabilities.sttModel ?? "Sẵn sàng" : "Chưa bật"}
+                STT: {capabilities?.sttAvailable ? capabilities.sttModel ?? "Sẵn sàng" : "Tắt"}
+              </span>
+              <span className={`cap-badge${capabilities?.ttsAvailable ? " ok" : ""}`}>
+                TTS: {capabilities?.ttsAvailable ? capabilities.ttsModel ?? "Sẵn sàng" : "Tắt"}
+              </span>
+              <span className={`cap-badge${capabilities?.webSearchAvailable ? " ok" : ""}`}>
+                Web Search: {capabilities?.webSearchAvailable ? "Bật" : "Tắt"}
               </span>
             </div>
 
             <div className="guard-pipeline-list">
               <div className="guard-pipeline-item">
-                <strong>Bảo mật &amp; Rate Limiting</strong>
+                <strong>Bảo mật &amp; Giới hạn truy cập</strong>
                 <p>
-                  Admin Auth: <strong>{capabilities?.security?.adminAuthEnabled ? "Đã bật (PostgreSQL / HMAC)" : "Dev mode (chưa tạo Admin)"}</strong>
+                  Đăng nhập Admin: <strong>{capabilities?.security?.adminAuthEnabled ? "Đã bật" : "Chưa bật"}</strong>
                   {" · "}
                   Rate Limit: <strong>
                     {capabilities?.security?.rateLimitEnabled
-                      ? `${capabilities.security.chatPerMinutePerIp} req/phút/IP · ${capabilities.security.chatPerMinutePerShop} req/phút/shop`
+                      ? `${capabilities.security.chatPerMinutePerIp} req/phút/IP`
                       : "Tắt"}
                   </strong>
-                  {" · "}
-                  Cache: <strong>IMemoryCache</strong>
                 </p>
               </div>
               <div className="guard-pipeline-item">
-                <strong>1. Sales Pipeline (`useCatalog=true`)</strong>
-                <p>Chống prompt injection + chặn các câu lạc đề rõ rệt trước khi gọi LLM; gắn `&lt;pipeline_guard&gt;` khóa chủ đề cửa hàng.</p>
-              </div>
-              <div className="guard-pipeline-item">
-                <strong>2. Robot Pipeline (`/api/robot/chat`)</strong>
-                <p>Văn nói tự nhiên cho TTS (bỏ Markdown/URL), chỉ nạp `RobotPlugin`, cách ly khỏi catalog bán hàng.</p>
-              </div>
-              <div className="guard-pipeline-item">
-                <strong>3. General Pipeline (`useCatalog=false`)</strong>
-                <p>Mở toàn quyền trợ lý đa năng trong Studio nhưng vẫn chạy bộ lọc chống prompt injection và tách dữ liệu tóm tắt.</p>
+                <strong>Chế độ Robot (Voice)</strong>
+                <p>Trả lời ngắn gọn bằng văn nói tự nhiên (tự bỏ Markdown/URL) để đọc qua loa mượt nhất.</p>
               </div>
             </div>
           </section>
@@ -364,8 +348,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           <section className="manage-card">
             <div className="manage-card-head">
               <div>
-                <h3>Test trực tiếp Robot (`/api/robot/chat`)</h3>
-                <p className="panel-muted">Xem phản hồi văn nói TTS và danh sách hành động cấu trúc (`actions`) trả về cho phần cứng robot.</p>
+                <h3>Thử nghiệm Robot bằng giọng nói</h3>
+                <p className="panel-muted">Nói hoặc nhập lệnh để nghe Robot phản hồi và xem lệnh điều khiển trả về.</p>
               </div>
               <div className="panel-actions">
                 <button
@@ -453,9 +437,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         <section className="manage-card">
           <div className="manage-card-head">
             <div>
-              <h3>Quản lý Tài khoản Admin (PostgreSQL `admin_users`)</h3>
+              <h3>Tài khoản quản trị</h3>
               <p className="panel-muted">
-                Lưu `username`, mật khẩu băm PBKDF2-SHA256 và phân quyền `super_admin` (toàn hệ thống) hoặc `shop_owner` (chỉ quản lý các `siteKey` được cấp).
+                Phân quyền Super Admin (toàn hệ thống) hoặc Shop Owner (chỉ quản lý các shop được cấp).
               </p>
             </div>
             {canManageUsers && users.length > 0 && (
