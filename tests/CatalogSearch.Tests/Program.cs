@@ -269,6 +269,16 @@ using var langSearchHttp = new HttpClient(new StubHttpMessageHandler(async (req,
                           "snippet": "Short snippet",
                           "summary": "Detailed summary from LangSearch",
                           "datePublished": "2026-12-07T00:00:00Z"
+                        },
+                        {
+                          "name": "LangSearch Duplicate Host",
+                          "url": "https://www.example.com/ls-2",
+                          "snippet": "Duplicate host snippet"
+                        },
+                        {
+                          "name": "LangSearch Second Host",
+                          "url": "https://other.example.org/ls-3",
+                          "snippet": "Second host snippet"
                         }
                       ]
                     }
@@ -305,15 +315,17 @@ var lsClient = new GatewayWebSearchClient(
     langSearchEndpoint: new Uri("https://api.langsearch.test/v1/web-search"));
 
 Check(lsClient.Model == "langsearch", "GatewayWebSearchClient.Model must report langsearch when langSearchApiKey is configured.");
-var lsResponse = await lsClient.SearchAsync("giá vàng hôm nay", 3, "web", default);
+var lsResponse = await lsClient.SearchAsync("giá vàng hôm nay", 2, "web", default);
 Check(langSearchCalls == 1 && gatewayCalls == 0
     && lastLangAuth == "Bearer ls-key"
-    && (lastLangBody?.Contains("\"freshness\":\"oneWeek\"") ?? false)
+    && (lastLangBody?.Contains("\"freshness\":\"noLimit\"") ?? false)
     && (lastLangBody?.Contains("\"summary\":true") ?? false)
     && lsResponse.Provider == "langsearch"
-    && lsResponse.Results.Single().Title == "LangSearch Result"
-    && lsResponse.Results.Single().Snippet == "Detailed summary from LangSearch",
-    "GatewayWebSearchClient must query LangSearch with Bearer auth, freshness, and summary when configured.");
+    && lsResponse.Results.Length == 2
+    && lsResponse.Results[0].Title == "LangSearch Result"
+    && lsResponse.Results[0].Snippet == "Detailed summary from LangSearch"
+    && lsResponse.Results[1].Title == "LangSearch Second Host",
+    "GatewayWebSearchClient must query LangSearch with noLimit freshness, dedupe domains, and use Bearer auth.");
 
 failLangSearch = true;
 var fallbackResponse = await lsClient.SearchAsync("fallback query", 3, "web", default);

@@ -182,8 +182,8 @@ public sealed class GatewayWebSearchClient(
         linked.CancelAfter(requestTimeout);
 
         Uri targetEndpoint = langSearchEndpoint ?? DefaultLangSearchEndpoint;
-        string freshness = ResolveLangSearchFreshness(query, effectiveType);
-        var body = new { query, count = clampedMax, freshness, summary = true };
+        int requestCount = Math.Clamp(clampedMax * 3, 5, 10);
+        var body = new { query, count = requestCount, freshness = "noLimit", summary = true };
 
         using var request = new HttpRequestMessage(HttpMethod.Post, targetEndpoint)
         {
@@ -199,15 +199,16 @@ public sealed class GatewayWebSearchClient(
         if (payload.Code is not null and not 200)
             throw new InvalidDataException($"LangSearch returned error code {payload.Code}.");
 
-        var results = (payload.Data?.WebPages?.Value ?? [])
+        var validItems = (payload.Data?.WebPages?.Value ?? [])
             .Where(item => item is not null
                 && !string.IsNullOrWhiteSpace(item.Name)
                 && !string.IsNullOrWhiteSpace(item.Url)
                 && CatalogData.IsHttpUrl(item.Url.Trim()))
-            .Take(clampedMax)
             .Select(item =>
             {
-                string? rawSnippet = CatalogData.Clean(item.Summary) ?? CatalogData.Clean(item.Snippet);
+                string? rawSnippet = CatalogData.Clean(item.Summary)
+                    ?? CatalogData.Clean(item.Text)
+                    ?? CatalogData.Clean(item.Snippet);
                 string? snippet = rawSnippet is null ? null : ClampRunes(rawSnippet, 600);
                 return new WebSearchResult(
                     item.Name!.Trim(),
@@ -217,6 +218,8 @@ public sealed class GatewayWebSearchClient(
             })
             .ToArray();
 
+        var results = DedupeByDomain(validItems, clampedMax);
+
         if (imageExtractor is not null && results.Any(item => item.ImageUrl is null))
         {
             results = await EnrichImagesAsync(results, cancellationToken);
@@ -225,30 +228,44 @@ public sealed class GatewayWebSearchClient(
         return new WebSearchResponse("langsearch", query, results);
     }
 
-    private static string ResolveLangSearchFreshness(string query, string effectiveType)
+    private static WebSearchResult[] DedupeByDomain(WebSearchResult[] items, int maxResults)
     {
-        if (string.Equals(effectiveType, "news", StringComparison.OrdinalIgnoreCase))
-            return "oneWeek";
+        if (items.Length <= 1) return items.Take(maxResults).ToArray();
 
-        if (!string.IsNullOrWhiteSpace(query) && (
-            query.Contains("hôm nay", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("hom nay", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("mới nhất", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("moi nhat", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("hiện tại", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("hien tai", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("today", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("latest", StringComparison.OrdinalIgnoreCase)
-            || query.Contains("2026", StringComparison.OrdinalIgnoreCase)))
+        var selected = new List<WebSearchResult>(maxResults);
+        var seenHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var overflow = new List<WebSearchResult>();
+
+        foreach (var item in items)
         {
-            return "oneWeek";
+            string host = Uri.TryCreate(item.Url, UriKind.Absolute, out var uri)
+                ? (uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.Host[4..] : uri.Host)
+                : item.Url;
+
+            if (seenHosts.Add(host))
+            {
+                selected.Add(item);
+                if (selected.Count >= maxResults)
+                    return selected.ToArray();
+            }
+            else
+            {
+                overflow.Add(item);
+            }
         }
 
-        return "noLimit";
+        foreach (var item in overflow)
+        {
+            selected.Add(item);
+            if (selected.Count >= maxResults)
+                break;
+        }
+
+        return selected.ToArray();
     }
 
     private sealed record LangSearchPayload(
-        [property: JsonPropertyName("code")] int? Code,
+        [property: JsonPropertyName("code"), JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)] int? Code,
         [property: JsonPropertyName("data")] LangSearchData? Data);
 
     private sealed record LangSearchData(
@@ -262,6 +279,7 @@ public sealed class GatewayWebSearchClient(
         [property: JsonPropertyName("url")] string? Url,
         [property: JsonPropertyName("snippet")] string? Snippet,
         [property: JsonPropertyName("summary")] string? Summary,
+        [property: JsonPropertyName("text")] string? Text,
         [property: JsonPropertyName("datePublished")] string? DatePublished);
 
     public static GatewayWebSearchClient? TryCreate(HttpClient httpClient)
