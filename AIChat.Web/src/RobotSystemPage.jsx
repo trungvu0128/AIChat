@@ -60,6 +60,23 @@ function sourceHost(url) {
   }
 }
 
+function formatActionSummary(act) {
+  const p = act?.parameters ?? {};
+  switch (act?.type) {
+    case "play_music":
+      return p.title || p.query || "YouTube";
+    case "set_reminder": {
+      const sec = Number(p.afterSeconds);
+      const timeNote = Number.isFinite(sec) && sec > 0 ? ` (${formatCountdown(sec)})` : "";
+      return `${p.label || "Nhắc nhở"}${timeNote}`;
+    }
+    case "set_expression":
+      return p.expression || "";
+    default:
+      return "";
+  }
+}
+
 const EXPRESSION_LABELS = {
   neutral: "🙂 Bình thường",
   happy: "😊 Vui vẻ",
@@ -1309,12 +1326,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   <div className="robot-turn-text">{msg.text}</div>
                   {msg.actions?.length > 0 && (
                     <div className="robot-actions">
-                      {msg.actions.map((act, aIdx) => (
-                        <span className="action-chip" key={aIdx}>
-                          <strong>{act.type}</strong>
-                          <code>{JSON.stringify(act.parameters)}</code>
-                        </span>
-                      ))}
+                      {msg.actions.map((act, aIdx) => {
+                        const summary = formatActionSummary(act);
+                        return (
+                          <span className="action-chip" key={aIdx}>
+                            <strong>{act.type}</strong>
+                            {summary && <code>{summary}</code>}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   {msg.sources?.length > 0 && (
@@ -1535,6 +1555,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         statusText={robotVoiceStatus}
         userText={robotVoiceCaption.user}
         assistantText={robotVoiceCaption.assistant}
+        sttLanguage={robotSttLanguage}
+        onChangeSttLanguage={lang => {
+          robotSttLanguageRef.current = lang;
+          setRobotSttLanguage(lang);
+        }}
+        reminderAlert={reminderAlert}
+        onDismissReminder={() => setReminderAlert(null)}
         music={(robotMusic ?? robotPendingMusic) ? {
           title: (robotMusic ?? robotPendingMusic).title,
           state: robotMusic ? robotMusicState : "queued",

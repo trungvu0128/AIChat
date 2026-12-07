@@ -386,8 +386,21 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             || replyText.Contains(product.Title, StringComparison.OrdinalIgnoreCase)
             || (CatalogText.Fold(product.Title) is { Length: > 0 } foldedTitle
                 && foldedReply.Contains(foldedTitle, StringComparison.Ordinal))).ToArray();
-        return mentioned.Length > 0 ? mentioned : products;
+        if (mentioned.Length > 0) return mentioned;
+        return IndicatesNoCatalogMatch(foldedReply) ? [] : products;
     }
+
+    private static bool IndicatesNoCatalogMatch(string foldedReply) =>
+        foldedReply.Contains("currently no ", StringComparison.Ordinal)
+        || foldedReply.Contains("no matching ", StringComparison.Ordinal)
+        || foldedReply.Contains("not in the showroom", StringComparison.Ordinal)
+        || foldedReply.Contains("not in the catalog", StringComparison.Ordinal)
+        || foldedReply.Contains("chua tim thay ", StringComparison.Ordinal)
+        || foldedReply.Contains("khong tim thay ", StringComparison.Ordinal)
+        || foldedReply.Contains("khong co san pham", StringComparison.Ordinal)
+        || foldedReply.Contains("chua co san pham", StringComparison.Ordinal)
+        || foldedReply.Contains("hien khong co ", StringComparison.Ordinal)
+        || foldedReply.Contains("hien chua co ", StringComparison.Ordinal);
 }
 
 public sealed record CatalogSnapshot(CatalogItem[]? Records, bool Versioned, bool HasDemoProducts, ShopDto? Shop = null);

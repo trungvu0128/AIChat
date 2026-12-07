@@ -119,6 +119,8 @@ Check(filtered.Select(p => p.Sku).SequenceEqual(["TROUSER-1", "JEAN-1"]),
     "Product cards must be filtered to only products mentioned in the assistant reply.");
 var unfiltered = ChatReplyService.FilterMentionedProducts(browsed, "Đây là các mẫu phù hợp.");
 Check(unfiltered.Count == 3, "Generic replies without explicit product names must preserve looked-up products.");
+var noMatchSuppressed = ChatReplyService.FilterMentionedProducts(browsed, "There are currently no lamps in the showroom catalog.");
+Check(noMatchSuppressed.Count == 0, "Replies stating no matching items exist must suppress unrelated browsed product cards.");
 Console.WriteLine("Product card filtering passed.");
 
 Check(AssistantText.StripLeakedToolMarkup("< | | DSML | | calls>< | | DSML | | invoke name=\"Catalog-ReadCatalog\"></ | | DSML | | calls>") == "",

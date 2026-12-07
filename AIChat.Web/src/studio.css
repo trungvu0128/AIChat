@@ -999,7 +999,7 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
 }
 .voice-orb-pill {
   padding: 7px 14px;
@@ -1009,6 +1009,55 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   font-size: .82rem;
   font-weight: 600;
   color: #e2e8f0;
+}
+.voice-orb-lang {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  gap: 2px;
+  margin-left: auto;
+}
+.voice-orb-lang-btn {
+  border: 0;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: .74rem;
+  font-weight: 650;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.voice-orb-lang-btn.active {
+  background: rgba(147, 197, 253, 0.24);
+  color: #ffffff;
+}
+.voice-orb-reminder {
+  width: min(520px, 100%);
+  margin: 0 auto 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fef3c7;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: .84rem;
+}
+.voice-orb-reminder-btn {
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  background: rgba(251, 191, 36, 0.22);
+  color: #fffbeb;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: .76rem;
+  font-weight: 650;
+  flex-shrink: 0;
+  cursor: pointer;
 }
 .voice-orb-top-btn {
   width: 40px;

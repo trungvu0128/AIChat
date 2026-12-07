@@ -2,12 +2,27 @@ import { useEffect, useRef } from "react";
 import { formatCountdown } from "./robot-helpers";
 
 const MUSIC_STATE_LABELS = {
-  playing: "Đang phát",
-  paused: "Tạm dừng",
-  loading: "Đang tải…",
-  queued: "Sắp phát",
-  error: "Lỗi phát"
+  vi: {
+    playing: "Đang phát",
+    paused: "Tạm dừng",
+    loading: "Đang tải…",
+    queued: "Sắp phát",
+    error: "Lỗi phát"
+  },
+  en: {
+    playing: "Playing",
+    paused: "Paused",
+    loading: "Loading…",
+    queued: "Queued",
+    error: "Playback error"
+  }
 };
+
+const STT_LANG_OPTIONS = [
+  { value: "auto", label: "Auto" },
+  { value: "vi", label: "VI" },
+  { value: "en", label: "EN" }
+];
 
 export default function VoiceOrbOverlay({
   open,
@@ -20,6 +35,10 @@ export default function VoiceOrbOverlay({
   userText = "",
   assistantText = "",
   music = null,
+  sttLanguage = "auto",
+  onChangeSttLanguage = null,
+  reminderAlert = null,
+  onDismissReminder = null,
   onToggleMute,
   onInterrupt,
   onClose
@@ -61,14 +80,21 @@ export default function VoiceOrbOverlay({
 
   if (!open) return null;
 
-  const phaseLabel =
-    muted ? "Mic đang tắt"
+  const isEn = sttLanguage === "en";
+  const phaseLabel = isEn
+    ? (muted ? "Mic muted"
+      : phase === "speaking" ? "AI is speaking · speak or tap orb to interrupt"
+      : phase === "thinking" ? "Thinking…"
+      : phase === "recording" ? "Listening to you…"
+      : statusText || "Listening… Speak to chat")
+    : (muted ? "Mic đang tắt"
       : phase === "speaking" ? "AI đang nói · nói chen hoặc chạm quả cầu để ngắt"
       : phase === "thinking" ? "Đang xử lý…"
       : phase === "recording" ? "Đang nghe bạn nói…"
-      : statusText || "Đang lắng nghe… Nói để trò chuyện";
+      : statusText || "Đang lắng nghe… Nói để trò chuyện");
 
-  const musicStatusLabel = music ? (MUSIC_STATE_LABELS[music.state] ?? "Đang phát") : "";
+  const musicLabels = isEn ? MUSIC_STATE_LABELS.en : MUSIC_STATE_LABELS.vi;
+  const musicStatusLabel = music ? (musicLabels[music.state] ?? musicLabels.playing) : "";
   const volPct = music
     ? Math.round(Math.max(0, Math.min(1, (music.baseVolume ?? 1) * (music.duckRatio ?? 1))) * 100)
     : 100;
@@ -81,10 +107,25 @@ export default function VoiceOrbOverlay({
     <div className="voice-orb-overlay" role="dialog" aria-modal="true" aria-label={title}>
       <header className="voice-orb-top">
         <span className="voice-orb-pill">{title}</span>
+        {onChangeSttLanguage && (
+          <div className="voice-orb-lang" role="group" aria-label={isEn ? "Speech recognition language" : "Ngôn ngữ nhận diện giọng nói"}>
+            {STT_LANG_OPTIONS.map(opt => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`voice-orb-lang-btn${sttLanguage === opt.value ? " active" : ""}`}
+                aria-pressed={sttLanguage === opt.value}
+                onClick={() => onChangeSttLanguage(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
         <button
           type="button"
           className="voice-orb-top-btn"
-          aria-label="Đóng chế độ nói chuyện"
+          aria-label={isEn ? "Close voice chat" : "Đóng chế độ nói chuyện"}
           onClick={onClose}
         >
           ×
@@ -96,7 +137,7 @@ export default function VoiceOrbOverlay({
           ref={wrapRef}
           type="button"
           className={`voice-orb-wrap phase-${phase}${muted ? " is-muted" : ""}`}
-          aria-label={phase === "speaking" ? "Chạm để ngắt giọng AI" : "Quả cầu giọng nói AI"}
+          aria-label={phase === "speaking" ? (isEn ? "Tap to interrupt AI" : "Chạm để ngắt giọng AI") : title}
           onClick={() => {
             if (phase === "speaking" || phase === "thinking") onInterrupt?.();
           }}
@@ -113,10 +154,21 @@ export default function VoiceOrbOverlay({
 
         <div className="voice-orb-caption">
           <p className="voice-orb-status" role="status">{phaseLabel}</p>
-          {userText && <p className="voice-orb-user">Bạn: {userText}</p>}
+          {userText && <p className="voice-orb-user">{isEn ? "You:" : "Bạn:"} {userText}</p>}
           {assistantText && <p className="voice-orb-reply">{assistantText}</p>}
         </div>
       </div>
+
+      {reminderAlert && (
+        <div className="voice-orb-reminder" role="status">
+          <span>🔔 <strong>{isEn ? "Reminder:" : "Hết giờ nhắc nhở:"}</strong> {reminderAlert.label}</span>
+          {onDismissReminder && (
+            <button type="button" className="voice-orb-reminder-btn" onClick={onDismissReminder}>
+              {isEn ? "Got it" : "Đã hiểu"}
+            </button>
+          )}
+        </div>
+      )}
 
       {music && (
         <div className="voice-orb-music" role="region" aria-label="Trạng thái trình phát nhạc">

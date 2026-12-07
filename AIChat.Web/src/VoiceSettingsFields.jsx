@@ -19,6 +19,7 @@ export const TTS_VOICE_GROUPS = [
 ];
 
 const TTS_PRESET_VALUES = new Set(TTS_VOICE_GROUPS.flatMap(g => g.options.map(o => o.value)));
+let cachedClientColabVoices = null;
 
 export default function VoiceSettingsFields({
   capabilities,
@@ -34,7 +35,7 @@ export default function VoiceSettingsFields({
 
   const [ttsBusy, setTtsBusy] = useState(false);
   const [ttsError, setTtsError] = useState("");
-  const [colabVoices, setColabVoices] = useState([]);
+  const [colabVoices, setColabVoices] = useState(() => cachedClientColabVoices ?? []);
   const [voicesBusy, setVoicesBusy] = useState(false);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [cloneName, setCloneName] = useState("");
@@ -49,7 +50,10 @@ export default function VoiceSettingsFields({
     setVoicesBusy(true);
     try {
       const list = await fetchTtsVoices(signal, forceRefresh);
-      setColabVoices(list);
+      if (list.length > 0 || forceRefresh) {
+        cachedClientColabVoices = list;
+        setColabVoices(list);
+      }
     } catch { /* Ignore when Modal is offline. */ }
     finally {
       setVoicesBusy(false);
@@ -57,7 +61,7 @@ export default function VoiceSettingsFields({
   }
 
   useEffect(() => {
-    if (!ttsAvailable) return;
+    if (!ttsAvailable || cachedClientColabVoices !== null) return undefined;
     const controller = new AbortController();
     refreshColabVoices(controller.signal);
     return () => controller.abort();

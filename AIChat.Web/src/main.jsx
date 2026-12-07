@@ -1792,6 +1792,13 @@ function App() {
       statusText={status}
       userText={voiceCaption.user}
       assistantText={voiceCaption.assistant}
+      sttLanguage={currentSettings.sttLanguage}
+      onChangeSttLanguage={lang => {
+        voiceSettingsRef.current = { ...voiceSettingsRef.current, sttLanguage: lang };
+        updateField("settings", { ...currentSettings, sttLanguage: lang });
+      }}
+      reminderAlert={chatReminderAlert}
+      onDismissReminder={() => setChatReminderAlert(null)}
       music={(chatMusic ?? chatPendingMusic) ? {
         title: (chatMusic ?? chatPendingMusic).title,
         state: chatMusic ? chatMusicState : "queued",

@@ -287,6 +287,13 @@ internal static class WebChat
             robotEndpoint.RequireRateLimiting("chat");
         }
 
+        if (app.Services.GetService<ITextToSpeechClient>() is not null && app.Services.GetService<HttpClient>() is { } startupHttp)
+        {
+            var stopping = app.Lifetime.ApplicationStopping;
+            app.Lifetime.ApplicationStarted.Register(() =>
+                _ = Task.Run(() => RefreshTtsVoicesCacheAsync(startupHttp, stopping), stopping));
+        }
+
         string? listenUrl = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_URLS"))
             ? "http://localhost:5074"
             : null;
@@ -1353,26 +1360,24 @@ internal static class WebChat
     private static List<object>? cachedTtsVoices;
     private static DateTimeOffset cachedTtsVoicesAt;
 
-    private static async Task<IResult> ListTtsVoicesAsync(HttpContext http, CancellationToken token)
-    {
-        bool refresh = string.Equals(http.Request.Query["refresh"], "true", StringComparison.OrdinalIgnoreCase);
-        if (!refresh && cachedTtsVoices is { Count: > 0 } && DateTimeOffset.UtcNow - cachedTtsVoicesAt < TimeSpan.FromHours(6))
-            return Results.Ok(new { voices = cachedTtsVoices });
+    private static string ResolveTtsVoicesUrl() =>
+        CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
+        ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
+        ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
 
-        string? voicesUrl = CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
-            ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
-            ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
+    private static async Task<List<object>?> RefreshTtsVoicesCacheAsync(HttpClient client, CancellationToken token)
+    {
+        string? voicesUrl = ResolveTtsVoicesUrl();
         if (string.IsNullOrWhiteSpace(voicesUrl))
-            return Results.Ok(new { voices = Array.Empty<object>() });
+            return [];
 
         try
         {
-            var client = http.RequestServices.GetRequiredService<HttpClient>();
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
             linked.CancelAfter(TimeSpan.FromSeconds(15));
             using var res = await client.GetAsync(voicesUrl, linked.Token);
             if (!res.IsSuccessStatusCode)
-                return Results.Ok(new { voices = cachedTtsVoices ?? [] });
+                return cachedTtsVoices;
 
             using var doc = await JsonDocument.ParseAsync(await res.Content.ReadAsStreamAsync(linked.Token), cancellationToken: linked.Token);
             if (doc.RootElement.TryGetProperty("voices", out var voicesEl) && voicesEl.ValueKind == JsonValueKind.Array)
@@ -1392,19 +1397,27 @@ internal static class WebChat
                     cachedTtsVoices = list;
                     cachedTtsVoicesAt = DateTimeOffset.UtcNow;
                 }
-                return Results.Ok(new { voices = list });
+                return list;
             }
         }
         catch { /* Return cached/empty when external TTS endpoint is asleep or unreachable. */ }
+        return cachedTtsVoices;
+    }
 
-        return Results.Ok(new { voices = cachedTtsVoices ?? [] });
+    private static async Task<IResult> ListTtsVoicesAsync(HttpContext http, CancellationToken token)
+    {
+        bool refresh = string.Equals(http.Request.Query["refresh"], "true", StringComparison.OrdinalIgnoreCase);
+        if (!refresh && cachedTtsVoices is { Count: > 0 } && DateTimeOffset.UtcNow - cachedTtsVoicesAt < TimeSpan.FromHours(6))
+            return Results.Ok(new { voices = cachedTtsVoices });
+
+        var client = http.RequestServices.GetRequiredService<HttpClient>();
+        var list = await RefreshTtsVoicesCacheAsync(client, token);
+        return Results.Ok(new { voices = list ?? cachedTtsVoices ?? [] });
     }
 
     private static string ResolveModalBaseUrl()
     {
-        string? voicesUrl = CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
-            ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
-            ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
+        string voicesUrl = ResolveTtsVoicesUrl();
         return voicesUrl.EndsWith("/v1/audio/voices", StringComparison.OrdinalIgnoreCase)
             ? voicesUrl[..^"/v1/audio/voices".Length]
             : voicesUrl.TrimEnd('/');
@@ -1420,6 +1433,10 @@ internal static class WebChat
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
                 using var _ = await client.GetAsync(healthUrl, cts.Token);
+                if (cachedTtsVoices is not { Count: > 0 })
+                {
+                    await RefreshTtsVoicesCacheAsync(client, cts.Token);
+                }
             }
             catch { /* Best-effort background warmup. */ }
         });
