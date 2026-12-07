@@ -46,6 +46,7 @@ import {
   playChimeBell,
   recordUserMusicVolume,
   saveReminders,
+  unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
 import { ProductCards, QuoteDialog } from "./ProductCards";
@@ -312,6 +313,7 @@ function App() {
   const ttsDrainingRef = useRef(false);
   const ttsGenRef = useRef(0);
   const voiceSessionRef = useRef(null);
+  const voiceFinishCaptureRef = useRef(null);
   const sendMessageRef = useRef(null);
   const toolsMenuRef = useRef(null);
   const imageInputRef = useRef(null);
@@ -447,12 +449,36 @@ function App() {
   chatMusicDuckRatioRef.current = chatMusicDuckRatio;
 
   useEffect(() => {
+    const el = chatAudioPlayerRef.current;
     if (!chatMusic) {
       setChatMusicTime({ current: 0, duration: 0 });
+      if (el) {
+        el.dataset.musicActive = "";
+        try {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+        } catch { /* Ignore audio reset errors. */ }
+      }
       return;
     }
+    chatMusicPausedRef.current = false;
     setChatMusicState(chatMusic.videoId ? "loading" : "error");
     setChatMusicTime({ current: 0, duration: 0 });
+    if (!el || !chatMusic.videoId) return;
+    el.dataset.musicActive = "1";
+    const nextSrc = `/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`;
+    if (el.getAttribute("src") !== nextSrc) {
+      el.src = nextSrc;
+      el.load();
+    }
+    applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+    el.play().catch(err => {
+      if (err?.name === "NotAllowedError") {
+        setChatMusicState("paused");
+        setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
+      }
+    });
   }, [chatMusic]);
 
   useEffect(() => {
@@ -468,6 +494,7 @@ function App() {
       if (isTypingTarget(e.target)) return;
       e.preventDefault();
       unlockMusicAudioContext();
+      unlockMediaElement(chatAudioPlayerRef.current);
       if (voiceChatActive) {
         if (voiceMutedRef.current) {
           chatPttTempUnmuteRef.current = true;
@@ -488,6 +515,7 @@ function App() {
       if (e.code !== "Space") return;
       if (chatPttTempUnmuteRef.current) {
         chatPttTempUnmuteRef.current = false;
+        voiceFinishCaptureRef.current?.();
         voiceMutedRef.current = true;
         setVoiceMuted(true);
         setChatPttDucking(false);
@@ -654,6 +682,7 @@ function App() {
     const activeAttachment = fromVoice ? null : attachment;
     if (!text && !activeAttachment) return;
     unlockMusicAudioContext();
+    if (!fromVoice) unlockMediaElement(chatAudioPlayerRef.current);
     applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
     if (requests.current.has(sessionKey)) {
       if (!fromVoice) return;
@@ -752,20 +781,16 @@ function App() {
         }
       }
       if (Array.isArray(actions) && actions.length > 0) {
-        const deferMusic = fromVoice && voiceChatRef.current && (ttsDrainingRef.current || ttsQueueRef.current.length > 0);
         for (const act of actions) {
           const p = act?.parameters ?? {};
           if (act.type === "play_music") {
             const parsed = parseMusicAction(p);
-            if (deferMusic) {
-              pendingChatMusicRef.current = parsed;
-              setChatPendingMusic(parsed.track);
-            } else {
-              setChatMusicQueue(parsed.queue);
-              setChatMusicIndex(0);
-              setChatMusicNote("");
-              setChatMusic(parsed.track);
-            }
+            pendingChatMusicRef.current = null;
+            setChatPendingMusic(null);
+            setChatMusicQueue(parsed.queue);
+            setChatMusicIndex(0);
+            setChatMusicNote("");
+            setChatMusic(parsed.track);
           } else if (act.type === "pause_music") {
             chatAudioPlayerRef.current?.pause();
           } else if (act.type === "resume_music") {
@@ -871,6 +896,7 @@ function App() {
     const targetSession = sessionKey;
     const targetLanguage = currentSettings.sttLanguage;
     unlockMusicAudioContext();
+    unlockMediaElement(chatAudioPlayerRef.current);
     warmupVoiceEngine();
     setMicStarting(true);
     applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
@@ -1059,6 +1085,7 @@ function App() {
     setVoiceCaption({ user: "", assistant: "" });
     setVoiceExtras({ sources: [], products: [] });
     voiceTurnSeqRef.current += 1;
+    voiceFinishCaptureRef.current = null;
     sttAbortRef.current?.abort();
     sttAbortRef.current = null;
     if (voiceVadTimerRef.current) {
@@ -1115,6 +1142,7 @@ function App() {
     const targetSession = sessionKey;
     voiceSessionRef.current = targetSession;
     unlockMusicAudioContext();
+    unlockMediaElement(chatAudioPlayerRef.current);
     warmupVoiceEngine();
     // Unlock a reusable Audio element synchronously inside the user gesture for mobile/browser autoplay.
     if (!voicePlayerRef.current) voicePlayerRef.current = new Audio();
@@ -1205,6 +1233,7 @@ function App() {
           if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
         }
       };
+      voiceFinishCaptureRef.current = finishTurnCapture;
 
       const startTurnCapture = (initialPeakRms = 0) => {
         if (isCapturing || !voiceChatRef.current) return;
@@ -1265,12 +1294,13 @@ function App() {
           ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
         const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 400;
-        const threshold = speakerPlaying
-          ? Math.max(0.075, listenThreshold * 3.2)
+        const ttsDraining = ttsDrainingRef.current;
+        const threshold = (speakerPlaying || ttsDraining)
+          ? Math.max(0.065, listenThreshold * 2.8)
           : aiThinking
-            ? Math.max(0.11, listenThreshold * 4.5)
+            ? Math.max(0.085, listenThreshold * 3.5)
             : listenThreshold;
-        const neededTicks = aiThinking ? 8 : speakerPlaying ? 5 : 2;
+        const neededTicks = (speakerPlaying || ttsDraining) ? 4 : aiThinking ? 6 : 2;
 
         if (!inEchoGrace && rms > threshold) {
           if (!isCapturing && !aiThinking) {
@@ -1539,8 +1569,8 @@ function App() {
             </div>
           </div>
         )}
-        {chatMusic && (
-          <div className="chat-music-bar">
+        <div className="chat-music-bar" hidden={!chatMusic}>
+          {chatMusic && <>
             <div className="chat-music-head">
               <span className="robot-music-badge">
                 🎵 Đang phát ({chatMusicIndex + 1}/{Math.max(1, chatMusicQueue.length)})
@@ -1568,57 +1598,76 @@ function App() {
               </div>
             </div>
             {chatMusicNote && <p className="panel-muted">{chatMusicNote}</p>}
-            {chatMusic.videoId ? (
-              <audio
-                ref={chatAudioPlayerRef}
-                key={`chat-aud-${chatMusic.videoId}`}
-                className="robot-audio-player"
-                controls
-                autoPlay
-                src={`/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`}
-                onLoadStart={() => setChatMusicState("loading")}
-                onWaiting={() => setChatMusicState("loading")}
-                onPlay={e => {
-                  chatMusicPausedRef.current = false;
-                  setChatMusicState("playing");
-                  applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
-                }}
-                onPlaying={e => {
-                  setChatMusicState("playing");
-                  applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
-                }}
-                onLoadedMetadata={e => {
-                  const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
-                  if (dur > 0) {
-                    setChatMusicTime(prev => (prev.duration === dur ? prev : { current: prev.current, duration: dur }));
-                  }
-                  applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
-                }}
-                onTimeUpdate={e => {
-                  const cur = Math.floor(e.currentTarget.currentTime || 0);
-                  const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
-                  setChatMusicTime(prev => (prev.current === cur && prev.duration === dur ? prev : { current: cur, duration: dur }));
-                }}
-                onPause={e => {
-                  if (!e.currentTarget.ended) {
-                    chatMusicPausedRef.current = true;
-                    setChatMusicState("paused");
-                  }
-                }}
-                onEnded={playNextChatTrack}
-                onVolumeChange={e => {
-                  recordUserMusicVolume(e.currentTarget, chatMusicBaseVolRef, chatMusicDuckRatioRef.current);
-                }}
-                onError={() => {
-                  setChatMusicState("error");
-                  setChatMusicNote("Không tải được audio từ VPS cho bài này — bấm “YouTube” hoặc “Bài sau”.");
-                }}
-              />
-            ) : (
+            {!chatMusic.videoId && (
               <p className="panel-muted">Chưa lấy được luồng audio trực tiếp; bấm “YouTube” để nghe ngay.</p>
             )}
-          </div>
-        )}
+          </>}
+          <audio
+            ref={chatAudioPlayerRef}
+            className="robot-audio-player"
+            controls
+            hidden={!chatMusic?.videoId}
+            onLoadStart={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              setChatMusicState("loading");
+            }}
+            onWaiting={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              setChatMusicState("loading");
+            }}
+            onCanPlay={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              if (e.currentTarget.paused && !chatMusicPausedRef.current) {
+                e.currentTarget.play().catch(() => {});
+              }
+            }}
+            onPlay={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              chatMusicPausedRef.current = false;
+              setChatMusicState("playing");
+              applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+            }}
+            onPlaying={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              setChatMusicState("playing");
+              applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+            }}
+            onLoadedMetadata={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
+              if (dur > 0) {
+                setChatMusicTime(prev => (prev.duration === dur ? prev : { current: prev.current, duration: dur }));
+              }
+              applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+            }}
+            onTimeUpdate={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              const cur = Math.floor(e.currentTarget.currentTime || 0);
+              const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
+              setChatMusicTime(prev => (prev.current === cur && prev.duration === dur ? prev : { current: cur, duration: dur }));
+            }}
+            onPause={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              if (!e.currentTarget.ended) {
+                chatMusicPausedRef.current = true;
+                setChatMusicState("paused");
+              }
+            }}
+            onEnded={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              playNextChatTrack();
+            }}
+            onVolumeChange={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              recordUserMusicVolume(e.currentTarget, chatMusicBaseVolRef, chatMusicDuckRatioRef.current);
+            }}
+            onError={e => {
+              if (e.currentTarget.dataset.musicActive !== "1") return;
+              setChatMusicState("error");
+              setChatMusicNote("Không tải được audio từ VPS cho bài này — bấm “YouTube” hoặc “Bài sau”.");
+            }}
+          />
+        </div>
         <form className="composer" onSubmit={send} onPaste={pasteImage}>
           {attachment && <ImageAttachment file={attachment} disabled={Boolean(pending)} onRemove={() => updateSession(sessionKey, { attachment: null })} />}
           <label className="sr-only" htmlFor="message">Tin nhắn</label>
@@ -1715,6 +1764,8 @@ function App() {
                   if (voiceChatRef.current || loadSkipVoicePicker()) {
                     toggleVoiceChat();
                   } else {
+                    unlockMusicAudioContext();
+                    unlockMediaElement(chatAudioPlayerRef.current);
                     warmupVoiceEngine();
                     setVoicePickerOpen(true);
                   }
@@ -1871,6 +1922,8 @@ function App() {
         voiceSettingsRef.current = { ...voiceSettingsRef.current, ttsModel: selectedModel };
         updateField("settings", { ...currentSettings, ttsModel: selectedModel });
         setVoicePickerOpen(false);
+        unlockMusicAudioContext();
+        unlockMediaElement(chatAudioPlayerRef.current);
         if (!voiceChatRef.current) toggleVoiceChat();
       }}
     />

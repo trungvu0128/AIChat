@@ -75,9 +75,29 @@ export function saveSkipVoicePicker(skip) {
   } catch { /* Ignore storage quota errors. */ }
 }
 
-export const MUSIC_DUCK_RECORDING = 0.04;
-export const MUSIC_DUCK_SPEAKING = 0.06;
+export const MUSIC_DUCK_RECORDING = 0.10;
+export const MUSIC_DUCK_SPEAKING = 0.10;
 export const MUSIC_DUCK_LISTENING = 0.25;
+
+const SILENT_WAV_DATA_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+export function unlockMediaElement(el) {
+  if (!el || el.dataset?.musicActive === "1") return;
+  try {
+    const currentSrc = el.getAttribute?.("src") || "";
+    if (currentSrc && !currentSrc.startsWith("data:audio/wav")) return;
+    el.src = SILENT_WAV_DATA_URI;
+    const p = el.play?.();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        if (el.dataset?.musicActive !== "1") {
+          el.pause?.();
+          el.currentTime = 0;
+        }
+      }).catch(() => {});
+    }
+  } catch { /* Ignore autoplay unlock probe errors. */ }
+}
 
 export function computeMusicDuckRatio({
   recording = false,
@@ -163,7 +183,11 @@ export function applyMusicDucking(el, ratioOrDuck, baseVolume = 1) {
   }
 
   // Prefer native HTMLMediaElement.volume so Chromium's WebRTC AEC keeps the music stream as reference.
-  musicProgrammaticVolMap?.set(el, targetVolume);
+  const nowMs = Date.now();
+  const prevHistory = musicProgrammaticVolMap?.get(el);
+  const recentEntries = (prevHistory?.entries ?? []).filter(entry => nowMs - entry.at <= 600).slice(-5);
+  recentEntries.push({ vol: targetVolume, at: nowMs });
+  musicProgrammaticVolMap?.set(el, { entries: recentEntries, lastAt: nowMs });
   try {
     el.volume = targetVolume;
   } catch { /* Ignore read-only volume on iOS/Safari. */ }
@@ -196,10 +220,13 @@ export function recordUserMusicVolume(el, baseVolumeRef, currentRatio = 1) {
   if (!el || !baseVolumeRef) return;
   const vol = Number(el.volume);
   if (!Number.isFinite(vol)) return;
-  const prog = musicProgrammaticVolMap?.get(el);
-  if (prog !== undefined && Math.abs(vol - prog) <= 0.015) return;
+  const history = musicProgrammaticVolMap?.get(el);
+  const nowMs = Date.now();
+  if (history?.entries?.some(entry => nowMs - entry.at <= 600 && Math.abs(vol - entry.vol) <= 0.015)) {
+    return;
+  }
   const clamped = Math.max(0, Math.min(1, vol));
-  if (clamped === 0 || currentRatio >= 0.99 || prog !== undefined) {
+  if (clamped === 0 || currentRatio >= 0.99 || history !== undefined) {
     baseVolumeRef.current = clamped;
   }
 }

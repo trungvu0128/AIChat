@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatCountdown } from "./robot-helpers";
 
 const MUSIC_STATE_LABELS = {
@@ -66,6 +66,44 @@ export default function VoiceOrbOverlay({
   onClose
 }) {
   const wrapRef = useRef(null);
+  const replyRef = useRef(null);
+  const userRef = useRef(null);
+  const replyAutoScrollRef = useRef(true);
+  const replyScrollTimerRef = useRef(null);
+  const userScrollTimerRef = useRef(null);
+  const [replyScrolling, setReplyScrolling] = useState(false);
+  const [userScrolling, setUserScrolling] = useState(false);
+
+  useEffect(() => {
+    if (!assistantText) {
+      replyAutoScrollRef.current = true;
+      return;
+    }
+    const el = replyRef.current;
+    if (el && replyAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [assistantText]);
+
+  useEffect(() => () => {
+    clearTimeout(replyScrollTimerRef.current);
+    clearTimeout(userScrollTimerRef.current);
+  }, []);
+
+  function handleReplyScroll(event) {
+    const el = event.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    replyAutoScrollRef.current = distanceFromBottom <= 36;
+    setReplyScrolling(true);
+    clearTimeout(replyScrollTimerRef.current);
+    replyScrollTimerRef.current = setTimeout(() => setReplyScrolling(false), 900);
+  }
+
+  function handleUserScroll() {
+    setUserScrolling(true);
+    clearTimeout(userScrollTimerRef.current);
+    userScrollTimerRef.current = setTimeout(() => setUserScrolling(false), 900);
+  }
 
   useEffect(() => {
     if (!open) return undefined;
@@ -187,8 +225,24 @@ export default function VoiceOrbOverlay({
 
         <div className="voice-orb-caption">
           <p className="voice-orb-status" role="status">{phaseLabel}</p>
-          {userText && <p className="voice-orb-user">{isEn ? "You:" : "Bạn:"} {userText}</p>}
-          {assistantText && <p className="voice-orb-reply">{assistantText}</p>}
+          {userText && (
+            <p
+              ref={userRef}
+              className={`voice-orb-user${userScrolling ? " is-scrolling" : ""}`}
+              onScroll={handleUserScroll}
+            >
+              {isEn ? "You:" : "Bạn:"} {userText}
+            </p>
+          )}
+          {assistantText && (
+            <div
+              ref={replyRef}
+              className={`voice-orb-reply${replyScrolling ? " is-scrolling" : ""}`}
+              onScroll={handleReplyScroll}
+            >
+              {assistantText}
+            </div>
+          )}
         </div>
 
         {(sources.length > 0 || products.length > 0) && (

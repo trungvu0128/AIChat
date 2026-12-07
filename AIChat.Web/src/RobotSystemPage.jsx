@@ -39,6 +39,7 @@ import {
   saveRobotSttLanguage,
   saveRobotTtsModel,
   saveRobotWebSearch,
+  unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
 
@@ -150,6 +151,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVoiceRecRef = useRef(null);
   const robotVoiceSttAbortRef = useRef(null);
   const robotVoiceSeqRef = useRef(0);
+  const robotFinishCaptureRef = useRef(null);
   const robotMessagesRef = useRef([]);
   robotMessagesRef.current = messages;
   const robotRemindersRef = useRef(robotReminders);
@@ -294,6 +296,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     const text = rawText.trim();
     if (!text || busy) return;
     unlockMusicAudioContext();
+    unlockMediaElement(robotAudioPlayerRef.current);
     applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
     setError("");
     const userTurn = { role: "user", text };
@@ -390,21 +393,18 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     ]);
   }
 
-  function executeRobotActions(actions, { deferMusic = false } = {}) {
+  function executeRobotActions(actions) {
     if (!Array.isArray(actions) || actions.length === 0) return;
     for (const act of actions) {
       const p = act?.parameters ?? {};
       if (act.type === "play_music") {
         const parsed = parseMusicAction(p);
-        if (deferMusic) {
-          pendingMusicRef.current = parsed;
-          setRobotPendingMusic(parsed.track);
-        } else {
-          setRobotMusicQueue(parsed.queue);
-          setRobotMusicIndex(0);
-          setRobotMusicNote("");
-          setRobotMusic(parsed.track);
-        }
+        pendingMusicRef.current = null;
+        setRobotPendingMusic(null);
+        setRobotMusicQueue(parsed.queue);
+        setRobotMusicIndex(0);
+        setRobotMusicNote("");
+        setRobotMusic(parsed.track);
       } else if (act.type === "pause_music") {
         robotAudioPlayerRef.current?.pause();
       } else if (act.type === "resume_music") {
@@ -549,6 +549,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotVoiceCaption({ user: "", assistant: "" });
     setRobotVoiceSources([]);
     robotVoiceSeqRef.current += 1;
+    robotFinishCaptureRef.current = null;
     robotVoiceSttAbortRef.current?.abort();
     robotVoiceSttAbortRef.current = null;
     if (robotVoiceVadRef.current) {
@@ -661,6 +662,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   async function startRobotVoiceMode() {
     if (robotVoiceRef.current) return;
     unlockMusicAudioContext();
+    unlockMediaElement(robotAudioPlayerRef.current);
     warmupVoiceEngine();
     if (!navigator.mediaDevices?.getUserMedia || !(window.AudioContext || window.webkitAudioContext)) {
       setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
@@ -758,6 +760,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
         }
       };
+      robotFinishCaptureRef.current = finishCapture;
 
       const startCapture = (initialPeakRms = 0) => {
         if (isCapturing || !robotVoiceRef.current) return;
@@ -819,12 +822,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
         const inEchoGrace = playing && performance.now() - robotPlayStartedAtRef.current < 400;
-        const threshold = playing
-          ? Math.max(0.075, listenThreshold * 3.2)
+        const ttsDraining = robotTtsDrainingRef.current;
+        const threshold = (playing || ttsDraining)
+          ? Math.max(0.065, listenThreshold * 2.8)
           : aiThinking
-            ? Math.max(0.11, listenThreshold * 4.5)
+            ? Math.max(0.085, listenThreshold * 3.5)
             : listenThreshold;
-        const needed = aiThinking ? 8 : playing ? 5 : 2;
+        const needed = (playing || ttsDraining) ? 4 : aiThinking ? 6 : 2;
 
         if (!inEchoGrace && rms > threshold) {
           if (!isCapturing && !aiThinking) {
@@ -898,12 +902,36 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   robotMusicDuckRatioRef.current = robotMusicDuckRatio;
 
   useEffect(() => {
+    const el = robotAudioPlayerRef.current;
     if (!robotMusic) {
       setRobotMusicTime({ current: 0, duration: 0 });
+      if (el) {
+        el.dataset.musicActive = "";
+        try {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+        } catch { /* Ignore audio reset errors. */ }
+      }
       return;
     }
+    robotMusicPausedRef.current = false;
     setRobotMusicState(robotMusic.videoId ? "loading" : "error");
     setRobotMusicTime({ current: 0, duration: 0 });
+    if (!el || !robotMusic.videoId) return;
+    el.dataset.musicActive = "1";
+    const nextSrc = `/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`;
+    if (el.getAttribute("src") !== nextSrc) {
+      el.src = nextSrc;
+      el.load();
+    }
+    applyMusicDucking(el, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+    el.play().catch(err => {
+      if (err?.name === "NotAllowedError") {
+        setRobotMusicState("paused");
+        setRobotMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
+      }
+    });
   }, [robotMusic]);
 
   useEffect(() => {
@@ -918,6 +946,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       if (isTypingTarget(e.target)) return;
       e.preventDefault();
       unlockMusicAudioContext();
+      unlockMediaElement(robotAudioPlayerRef.current);
       if (robotVoiceOpen) {
         if (robotVoiceMutedRef.current) {
           pttTempUnmuteRef.current = true;
@@ -937,6 +966,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       if (e.code !== "Space") return;
       if (pttTempUnmuteRef.current) {
         pttTempUnmuteRef.current = false;
+        robotFinishCaptureRef.current?.();
         robotVoiceMutedRef.current = true;
         setRobotVoiceMuted(true);
         setRobotPttDucking(false);
@@ -987,6 +1017,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       return;
     }
     unlockMusicAudioContext();
+    unlockMediaElement(robotAudioPlayerRef.current);
     setError("");
     stopRobotSpeech();
     warmupVoiceEngine();
@@ -1128,6 +1159,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                     if (loadSkipVoicePicker()) {
                       startRobotVoiceMode();
                     } else {
+                      unlockMusicAudioContext();
+                      unlockMediaElement(robotAudioPlayerRef.current);
                       warmupVoiceEngine();
                       setRobotVoicePickerOpen(true);
                     }
@@ -1192,8 +1225,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
               </div>
             )}
 
-            {robotMusic && (
-              <div className="robot-music-card">
+            <div className="robot-music-card" hidden={!robotMusic}>
+              {robotMusic && <>
                 <div className="robot-music-head">
                   <div className="robot-music-info">
                     <span className="robot-music-badge">
@@ -1223,57 +1256,76 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   </div>
                 </div>
                 {robotMusicNote && <p className="panel-muted">{robotMusicNote}</p>}
-                {robotMusic.videoId ? (
-                  <audio
-                    ref={robotAudioPlayerRef}
-                    key={`aud-${robotMusic.videoId}`}
-                    className="robot-audio-player"
-                    controls
-                    autoPlay
-                    src={`/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`}
-                    onLoadStart={() => setRobotMusicState("loading")}
-                    onWaiting={() => setRobotMusicState("loading")}
-                    onPlay={e => {
-                      robotMusicPausedRef.current = false;
-                      setRobotMusicState("playing");
-                      applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
-                    }}
-                    onPlaying={e => {
-                      setRobotMusicState("playing");
-                      applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
-                    }}
-                    onLoadedMetadata={e => {
-                      const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
-                      if (dur > 0) {
-                        setRobotMusicTime(prev => (prev.duration === dur ? prev : { current: prev.current, duration: dur }));
-                      }
-                      applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
-                    }}
-                    onTimeUpdate={e => {
-                      const cur = Math.floor(e.currentTarget.currentTime || 0);
-                      const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
-                      setRobotMusicTime(prev => (prev.current === cur && prev.duration === dur ? prev : { current: cur, duration: dur }));
-                    }}
-                    onPause={e => {
-                      if (!e.currentTarget.ended) {
-                        robotMusicPausedRef.current = true;
-                        setRobotMusicState("paused");
-                      }
-                    }}
-                    onEnded={playNextRobotTrack}
-                    onVolumeChange={e => {
-                      recordUserMusicVolume(e.currentTarget, robotMusicBaseVolRef, robotMusicDuckRatioRef.current);
-                    }}
-                    onError={() => {
-                      setRobotMusicState("error");
-                      setRobotMusicNote("Không tải được audio từ VPS cho bài này — bấm “Mở YouTube” hoặc “Bài sau”.");
-                    }}
-                  />
-                ) : (
+                {!robotMusic.videoId && (
                   <p className="panel-muted">Chưa lấy được luồng audio trực tiếp; bấm “Mở YouTube” để nghe ngay.</p>
                 )}
-              </div>
-            )}
+              </>}
+              <audio
+                ref={robotAudioPlayerRef}
+                className="robot-audio-player"
+                controls
+                hidden={!robotMusic?.videoId}
+                onLoadStart={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  setRobotMusicState("loading");
+                }}
+                onWaiting={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  setRobotMusicState("loading");
+                }}
+                onCanPlay={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  if (e.currentTarget.paused && !robotMusicPausedRef.current) {
+                    e.currentTarget.play().catch(() => {});
+                  }
+                }}
+                onPlay={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  robotMusicPausedRef.current = false;
+                  setRobotMusicState("playing");
+                  applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+                }}
+                onPlaying={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  setRobotMusicState("playing");
+                  applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+                }}
+                onLoadedMetadata={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
+                  if (dur > 0) {
+                    setRobotMusicTime(prev => (prev.duration === dur ? prev : { current: prev.current, duration: dur }));
+                  }
+                  applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+                }}
+                onTimeUpdate={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  const cur = Math.floor(e.currentTarget.currentTime || 0);
+                  const dur = Number.isFinite(e.currentTarget.duration) ? Math.floor(e.currentTarget.duration) : 0;
+                  setRobotMusicTime(prev => (prev.current === cur && prev.duration === dur ? prev : { current: cur, duration: dur }));
+                }}
+                onPause={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  if (!e.currentTarget.ended) {
+                    robotMusicPausedRef.current = true;
+                    setRobotMusicState("paused");
+                  }
+                }}
+                onEnded={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  playNextRobotTrack();
+                }}
+                onVolumeChange={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  recordUserMusicVolume(e.currentTarget, robotMusicBaseVolRef, robotMusicDuckRatioRef.current);
+                }}
+                onError={e => {
+                  if (e.currentTarget.dataset.musicActive !== "1") return;
+                  setRobotMusicState("error");
+                  setRobotMusicNote("Không tải được audio từ VPS cho bài này — bấm “Mở YouTube” hoặc “Bài sau”.");
+                }}
+              />
+            </div>
 
             <div className="robot-reminders-panel">
               <div className="robot-reminders-head">
@@ -1625,6 +1677,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           robotTtsModelRef.current = selectedModel;
           setRobotTtsModel(selectedModel);
           setRobotVoicePickerOpen(false);
+          unlockMusicAudioContext();
+          unlockMediaElement(robotAudioPlayerRef.current);
           if (!robotVoiceRef.current) startRobotVoiceMode();
         }}
       />

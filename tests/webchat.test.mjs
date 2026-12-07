@@ -763,6 +763,8 @@ test("admin auth, rate limiting, and origin checks protect endpoints when config
   }
 });
 test("music ducking computes layered ratios, updates element volume directly, and protects baseVolume from programmatic changes", () => {
+  assert.equal(MUSIC_DUCK_RECORDING, 0.10);
+  assert.equal(MUSIC_DUCK_SPEAKING, 0.10);
   assert.equal(computeMusicDuckRatio(), 1);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "listening", voiceMuted: true }), 1);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "listening", voiceMuted: false }), MUSIC_DUCK_LISTENING);
@@ -790,6 +792,14 @@ test("music ducking computes layered ratios, updates element volume directly, an
   assert.ok(Math.abs(el.volume - 0.8 * MUSIC_DUCK_SPEAKING) < 1e-9);
   recordUserMusicVolume(el, baseRef, MUSIC_DUCK_SPEAKING);
   assert.equal(baseRef.current, 0.8);
+
+  // Simulate rapid duck transition (0.25 -> 0.10) followed by a delayed volumechange reading 0.25
+  applyMusicDucking(el, MUSIC_DUCK_LISTENING, baseRef.current);
+  const delayedDuckVol = el.volume;
+  applyMusicDucking(el, MUSIC_DUCK_RECORDING, baseRef.current);
+  el.volume = delayedDuckVol;
+  recordUserMusicVolume(el, baseRef, MUSIC_DUCK_RECORDING);
+  assert.equal(baseRef.current, 0.8, "Delayed volumechange from prior duck transition must not overwrite user baseVolume.");
 
   applyMusicDucking(el, 1, baseRef.current);
   assert.ok(Math.abs(el.volume - 0.8) < 1e-9);
