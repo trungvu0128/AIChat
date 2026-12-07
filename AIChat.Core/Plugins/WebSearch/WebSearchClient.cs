@@ -27,14 +27,11 @@ public sealed class GatewayWebSearchClient(
     string model = "tavily",
     string defaultSearchType = "web",
     TimeSpan? timeout = null,
-    IWebImageExtractor? imageExtractor = null,
-    string? langSearchApiKey = null,
-    Uri? langSearchEndpoint = null) : IWebSearchClient, IDisposable
+    IWebImageExtractor? imageExtractor = null) : IWebSearchClient, IDisposable
 {
-    private static readonly Uri DefaultLangSearchEndpoint = new("https://api.langsearch.com/v1/web-search");
     private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(8);
 
-    public string Model => string.IsNullOrWhiteSpace(langSearchApiKey) ? model : "langsearch";
+    public string Model => model;
     public Uri Endpoint => endpoint;
 
     public async Task<WebSearchResponse> SearchAsync(string query, int maxResults, string searchType, CancellationToken cancellationToken)
@@ -43,24 +40,6 @@ public sealed class GatewayWebSearchClient(
         string effectiveType = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase)
             ? "news"
             : string.Equals(defaultSearchType, "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
-
-        if (!string.IsNullOrWhiteSpace(langSearchApiKey))
-        {
-            try
-            {
-                var langSearchResponse = await SearchLangSearchAsync(query, clampedMax, effectiveType, cancellationToken);
-                if (langSearchResponse.Results.Length > 0)
-                    return langSearchResponse;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidDataException or OperationCanceledException)
-            {
-                // Fall back to the configured gateway search (Tavily) when LangSearch fails or times out.
-            }
-        }
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(requestTimeout);
@@ -176,112 +155,6 @@ public sealed class GatewayWebSearchClient(
         return list.ToArray();
     }
 
-    private async Task<WebSearchResponse> SearchLangSearchAsync(string query, int clampedMax, string effectiveType, CancellationToken cancellationToken)
-    {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(requestTimeout);
-
-        Uri targetEndpoint = langSearchEndpoint ?? DefaultLangSearchEndpoint;
-        int requestCount = Math.Clamp(clampedMax * 3, 5, 10);
-        var body = new { query, count = requestCount, freshness = "noLimit", summary = true };
-
-        using var request = new HttpRequestMessage(HttpMethod.Post, targetEndpoint)
-        {
-            Content = JsonContent.Create(body)
-        };
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", langSearchApiKey!.Trim());
-
-        using var response = await httpClient.SendAsync(request, linked.Token);
-        response.EnsureSuccessStatusCode();
-
-        var payload = await response.Content.ReadFromJsonAsync<LangSearchPayload>(linked.Token)
-            ?? throw new InvalidDataException("LangSearch returned an empty search payload.");
-        if (payload.Code is not null and not 200)
-            throw new InvalidDataException($"LangSearch returned error code {payload.Code}.");
-
-        var validItems = (payload.Data?.WebPages?.Value ?? [])
-            .Where(item => item is not null
-                && !string.IsNullOrWhiteSpace(item.Name)
-                && !string.IsNullOrWhiteSpace(item.Url)
-                && CatalogData.IsHttpUrl(item.Url.Trim()))
-            .Select(item =>
-            {
-                string? rawSnippet = CatalogData.Clean(item.Summary)
-                    ?? CatalogData.Clean(item.Text)
-                    ?? CatalogData.Clean(item.Snippet);
-                string? snippet = rawSnippet is null ? null : ClampRunes(rawSnippet, 600);
-                return new WebSearchResult(
-                    item.Name!.Trim(),
-                    item.Url!.Trim(),
-                    snippet,
-                    CatalogData.Clean(item.DatePublished));
-            })
-            .ToArray();
-
-        var results = DedupeByDomain(validItems, clampedMax);
-
-        if (imageExtractor is not null && results.Any(item => item.ImageUrl is null))
-        {
-            results = await EnrichImagesAsync(results, cancellationToken);
-        }
-
-        return new WebSearchResponse("langsearch", query, results);
-    }
-
-    private static WebSearchResult[] DedupeByDomain(WebSearchResult[] items, int maxResults)
-    {
-        if (items.Length <= 1) return items.Take(maxResults).ToArray();
-
-        var selected = new List<WebSearchResult>(maxResults);
-        var seenHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var overflow = new List<WebSearchResult>();
-
-        foreach (var item in items)
-        {
-            string host = Uri.TryCreate(item.Url, UriKind.Absolute, out var uri)
-                ? (uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.Host[4..] : uri.Host)
-                : item.Url;
-
-            if (seenHosts.Add(host))
-            {
-                selected.Add(item);
-                if (selected.Count >= maxResults)
-                    return selected.ToArray();
-            }
-            else
-            {
-                overflow.Add(item);
-            }
-        }
-
-        foreach (var item in overflow)
-        {
-            selected.Add(item);
-            if (selected.Count >= maxResults)
-                break;
-        }
-
-        return selected.ToArray();
-    }
-
-    private sealed record LangSearchPayload(
-        [property: JsonPropertyName("code"), JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)] int? Code,
-        [property: JsonPropertyName("data")] LangSearchData? Data);
-
-    private sealed record LangSearchData(
-        [property: JsonPropertyName("webPages")] LangSearchWebPages? WebPages);
-
-    private sealed record LangSearchWebPages(
-        [property: JsonPropertyName("value")] LangSearchWebPageItem[]? Value);
-
-    private sealed record LangSearchWebPageItem(
-        [property: JsonPropertyName("name")] string? Name,
-        [property: JsonPropertyName("url")] string? Url,
-        [property: JsonPropertyName("snippet")] string? Snippet,
-        [property: JsonPropertyName("summary")] string? Summary,
-        [property: JsonPropertyName("text")] string? Text,
-        [property: JsonPropertyName("datePublished")] string? DatePublished);
-
     public static GatewayWebSearchClient? TryCreate(HttpClient httpClient)
     {
         if (string.Equals(AppSettings.Get("WebSearch:Enabled", "AICHAT_WEB_SEARCH_ENABLED"), "false", StringComparison.OrdinalIgnoreCase))
@@ -305,12 +178,6 @@ public sealed class GatewayWebSearchClient(
         bool enrichImages = !string.Equals(AppSettings.Get("WebSearch:EnrichImages", "AICHAT_WEB_SEARCH_ENRICH_IMAGES"),
             "false", StringComparison.OrdinalIgnoreCase);
 
-        string? langSearchApiKey = CatalogData.Clean(AppSettings.Get("WebSearch:LangSearchApiKey", "AICHAT_LANGSEARCH_API_KEY"));
-        string? configuredLangSearchEndpoint = AppSettings.Get("WebSearch:LangSearchEndpoint", "AICHAT_LANGSEARCH_ENDPOINT");
-        Uri? langSearchEndpoint = !string.IsNullOrWhiteSpace(configuredLangSearchEndpoint)
-            ? new Uri(configuredLangSearchEndpoint.Trim())
-            : null;
-
         return new GatewayWebSearchClient(
             httpClient,
             endpoint,
@@ -318,9 +185,7 @@ public sealed class GatewayWebSearchClient(
             model,
             searchType,
             TimeSpan.FromSeconds(timeoutSeconds),
-            enrichImages ? new WebPageImageExtractor() : null,
-            langSearchApiKey,
-            langSearchEndpoint);
+            enrichImages ? new WebPageImageExtractor() : null);
     }
 
     public void Dispose()
