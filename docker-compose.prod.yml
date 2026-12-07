@@ -34,6 +34,7 @@ services:
       AICHAT_API_KEY: ${AICHAT_API_KEY:?AICHAT_API_KEY is required}
       ARK_API_KEY: ${ARK_API_KEY:-}
       AICHAT_WEB_SEARCH_KEY: ${AICHAT_WEB_SEARCH_KEY:-}
+      AICHAT_WEB_SEARCH_MODEL: ${AICHAT_WEB_SEARCH_MODEL:-youcom}
       AICHAT_STT_KEY: ${AICHAT_STT_KEY:-}
       AICHAT_STT_ENDPOINT: ${AICHAT_STT_ENDPOINT:-https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/transcriptions}
       AICHAT_STT_MODEL: ${AICHAT_STT_MODEL:-faster-whisper/large-v3}
