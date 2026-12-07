@@ -1639,6 +1639,7 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
   color: #f8fafc;
   font-size: .82rem;
   line-height: 1;
+  text-decoration: none;
   display: grid;
   place-items: center;
 }

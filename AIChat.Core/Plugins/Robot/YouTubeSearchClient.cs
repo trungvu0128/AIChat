@@ -7,7 +7,7 @@ using Microsoft.Extensions.Logging;
 namespace AIChat;
 
 public sealed record YouTubeVideoMatch(string VideoId, string Title, string WatchUrl, string EmbedUrl);
-public sealed record YouTubeAudioStreamInfo(string Url, string? UserAgent);
+public sealed record YouTubeAudioStreamInfo(string Url, string? UserAgent, IReadOnlyDictionary<string, string>? Headers = null);
 
 public interface IYouTubeSearchClient
 {
@@ -20,7 +20,7 @@ public interface IYouTubeSearchClient
 public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<YouTubeSearchClient>? logger = null) : IYouTubeSearchClient
 {
     private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan YtDlpTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan YtDlpTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan AudioUrlCacheTtl = TimeSpan.FromMinutes(20);
 
     private readonly ConcurrentDictionary<string, (YouTubeAudioStreamInfo Info, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
@@ -102,16 +102,22 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
         if (audioUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > now)
             return Task.FromResult<YouTubeAudioStreamInfo?>(cached.Info);
 
-        return inflightResolutions.GetOrAdd(videoId, id => ResolveCoreAsync(id, cancellationToken));
+        Task<YouTubeAudioStreamInfo?> inflight = inflightResolutions.GetOrAdd(videoId, ResolveCoreAsync);
+        return cancellationToken.CanBeCanceled ? inflight.WaitAsync(cancellationToken) : inflight;
     }
 
-    private async Task<YouTubeAudioStreamInfo?> ResolveCoreAsync(string videoId, CancellationToken cancellationToken)
+    private async Task<YouTubeAudioStreamInfo?> ResolveCoreAsync(string videoId)
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(YtDlpTimeout);
+        using var timeoutCts = new CancellationTokenSource(YtDlpTimeout);
 
         try
         {
+            string tempRoot = Path.GetTempPath();
+            string cacheDir = Path.Combine(tempRoot, "yt-dlp-cache");
+            string denoDir = Environment.GetEnvironmentVariable("DENO_DIR") is { Length: > 0 } existingDeno
+                ? existingDeno
+                : Path.Combine(tempRoot, "deno-cache");
+
             var psi = new ProcessStartInfo("yt-dlp")
             {
                 RedirectStandardOutput = true,
@@ -119,14 +125,40 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.Environment["DENO_DIR"] = denoDir;
             psi.ArgumentList.Add("--no-playlist");
             psi.ArgumentList.Add("--no-warnings");
+            psi.ArgumentList.Add("-4");
             psi.ArgumentList.Add("--socket-timeout");
-            psi.ArgumentList.Add("5");
+            psi.ArgumentList.Add("8");
+            psi.ArgumentList.Add("--cache-dir");
+            psi.ArgumentList.Add(cacheDir);
             psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio");
+            psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
+
+            string? potUrl = CatalogData.Clean(AppSettings.Get("YouTube:PotUrl", "AICHAT_YTDLP_POT_URL"));
+            if (!string.IsNullOrWhiteSpace(potUrl))
+            {
+                psi.ArgumentList.Add("--extractor-args");
+                psi.ArgumentList.Add($"youtubepot-bgutilhttp:base_url={potUrl}");
+            }
+
+            string? cookiesPath = ResolveCookiesPath(tempRoot);
+            if (!string.IsNullOrWhiteSpace(cookiesPath))
+            {
+                psi.ArgumentList.Add("--cookies");
+                psi.ArgumentList.Add(cookiesPath);
+            }
+
+            string? proxy = CatalogData.Clean(AppSettings.Get("YouTube:Proxy", "AICHAT_YTDLP_PROXY"));
+            if (!string.IsNullOrWhiteSpace(proxy))
+            {
+                psi.ArgumentList.Add("--proxy");
+                psi.ArgumentList.Add(proxy);
+            }
+
             psi.ArgumentList.Add("--print");
-            psi.ArgumentList.Add("%(http_headers.User-Agent)s");
+            psi.ArgumentList.Add("%(http_headers)j");
             psi.ArgumentList.Add("--print");
             psi.ArgumentList.Add("%(url)s");
             psi.ArgumentList.Add($"https://www.youtube.com/watch?v={videoId}");
@@ -134,9 +166,9 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
             using var process = Process.Start(psi);
             if (process is null) return null;
 
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(linked.Token);
-            var stderrTask = process.StandardError.ReadToEndAsync(linked.Token);
-            await process.WaitForExitAsync(linked.Token);
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await process.WaitForExitAsync(timeoutCts.Token);
 
             string stdout = await stdoutTask;
             string stderr = await stderrTask;
@@ -147,21 +179,13 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
                 return null;
             }
 
-            string[] lines = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            string? resolvedUrl = lines.FirstOrDefault(line => line.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-                || line.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
-
-            if (string.IsNullOrWhiteSpace(resolvedUrl))
+            YouTubeAudioStreamInfo? info = ParseYtDlpOutput(stdout);
+            if (info is null)
             {
                 logger?.LogWarning("yt-dlp returned no stream URL for {VideoId}. stderr={Error}", videoId, stderr.Trim());
                 return null;
             }
 
-            string? userAgent = lines.Length >= 2 && !lines[0].StartsWith("http", StringComparison.OrdinalIgnoreCase) && lines[0] != "NA"
-                ? lines[0]
-                : null;
-
-            var info = new YouTubeAudioStreamInfo(resolvedUrl, userAgent);
             audioUrlCache[videoId] = (info, DateTimeOffset.UtcNow.Add(AudioUrlCacheTtl));
             return info;
         }
@@ -174,6 +198,82 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
         {
             inflightResolutions.TryRemove(videoId, out _);
         }
+    }
+
+    private string? ResolveCookiesPath(string tempRoot)
+    {
+        string? configuredPath = CatalogData.Clean(AppSettings.Get("YouTube:CookiesPath", "AICHAT_YTDLP_COOKIES_PATH"));
+        if (!string.IsNullOrWhiteSpace(configuredPath))
+            return File.Exists(configuredPath) ? configuredPath : null;
+
+        string? b64 = CatalogData.Clean(AppSettings.Get("YouTube:CookiesBase64", "AICHAT_YTDLP_COOKIES_B64"));
+        if (string.IsNullOrWhiteSpace(b64))
+            return null;
+
+        string decodedPath = Path.Combine(tempRoot, "yt-dlp-cookies.txt");
+        if (File.Exists(decodedPath) && new FileInfo(decodedPath).Length > 0)
+            return decodedPath;
+
+        try
+        {
+            byte[] bytes = Convert.FromBase64String(b64);
+            if (bytes.Length == 0) return null;
+            File.WriteAllBytes(decodedPath, bytes);
+            return decodedPath;
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning("Invalid AICHAT_YTDLP_COOKIES_B64 value: {Message}", ex.Message);
+            return null;
+        }
+    }
+
+    internal static YouTubeAudioStreamInfo? ParseYtDlpOutput(string stdout)
+    {
+        if (string.IsNullOrWhiteSpace(stdout)) return null;
+
+        string[] lines = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string? resolvedUrl = lines.FirstOrDefault(line => line.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || line.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+
+        if (string.IsNullOrWhiteSpace(resolvedUrl))
+            return null;
+
+        Dictionary<string, string>? headers = null;
+        string? userAgent = null;
+
+        string? jsonLine = lines.FirstOrDefault(line => line.StartsWith('{'));
+        if (!string.IsNullOrWhiteSpace(jsonLine))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(jsonLine);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String) continue;
+                        string? value = CatalogData.Clean(prop.Value.GetString());
+                        if (string.IsNullOrWhiteSpace(value) || string.Equals(value, "NA", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        headers[prop.Name] = value;
+                    }
+                    if (headers.TryGetValue("User-Agent", out var ua))
+                        userAgent = ua;
+                }
+            }
+            catch (JsonException) { /* Fall back to plain line parsing. */ }
+        }
+
+        if (userAgent is null && jsonLine is null && lines.Length >= 2
+            && !lines[0].StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(lines[0], "NA", StringComparison.OrdinalIgnoreCase))
+        {
+            userAgent = lines[0];
+        }
+
+        return new YouTubeAudioStreamInfo(resolvedUrl, userAgent, headers);
     }
 
     public void InvalidateAudioUrl(string videoId)

@@ -95,13 +95,15 @@ jobs:
           AICHAT_RATE_LIMIT_ENABLED: ${{ vars.AICHAT_RATE_LIMIT_ENABLED || 'true' }}
           AICHAT_RATE_LIMIT_CHAT_IP: ${{ vars.AICHAT_RATE_LIMIT_CHAT_IP || '20' }}
           AICHAT_RATE_LIMIT_CHAT_SHOP: ${{ vars.AICHAT_RATE_LIMIT_CHAT_SHOP || '120' }}
+          AICHAT_YTDLP_COOKIES_B64: ${{ secrets.AICHAT_YTDLP_COOKIES_B64 || '' }}
+          AICHAT_YTDLP_PROXY: ${{ secrets.AICHAT_YTDLP_PROXY || '' }}
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.DEPLOY_PORT || 22 }}
-          envs: DEPLOY_PATH,GHCR_PULL_TOKEN,GH_ACTOR,POSTGRES_DB,POSTGRES_USER,POSTGRES_PASSWORD,APP_PORT,AICHAT_ENDPOINT,AICHAT_MODEL,AICHAT_API_KEY,ARK_API_KEY,AICHAT_WEB_SEARCH_KEY,AICHAT_WEB_SEARCH_MODEL,AICHAT_STT_KEY,AICHAT_ADMIN_KEY,AICHAT_ALLOWED_ORIGINS,AICHAT_RATE_LIMIT_ENABLED,AICHAT_RATE_LIMIT_CHAT_IP,AICHAT_RATE_LIMIT_CHAT_SHOP,CLOUDFLARE_TUNNEL_TOKEN
+          envs: DEPLOY_PATH,GHCR_PULL_TOKEN,GH_ACTOR,POSTGRES_DB,POSTGRES_USER,POSTGRES_PASSWORD,APP_PORT,AICHAT_ENDPOINT,AICHAT_MODEL,AICHAT_API_KEY,ARK_API_KEY,AICHAT_WEB_SEARCH_KEY,AICHAT_WEB_SEARCH_MODEL,AICHAT_STT_KEY,AICHAT_ADMIN_KEY,AICHAT_ALLOWED_ORIGINS,AICHAT_RATE_LIMIT_ENABLED,AICHAT_RATE_LIMIT_CHAT_IP,AICHAT_RATE_LIMIT_CHAT_SHOP,AICHAT_YTDLP_COOKIES_B64,AICHAT_YTDLP_PROXY,CLOUDFLARE_TUNNEL_TOKEN
           script: |
             set -euo pipefail
             cd "$DEPLOY_PATH"
@@ -123,6 +125,8 @@ jobs:
                 printf 'AICHAT_RATE_LIMIT_ENABLED=%s\n' "${AICHAT_RATE_LIMIT_ENABLED:-true}"
                 printf 'AICHAT_RATE_LIMIT_CHAT_IP=%s\n' "${AICHAT_RATE_LIMIT_CHAT_IP:-20}"
                 printf 'AICHAT_RATE_LIMIT_CHAT_SHOP=%s\n' "${AICHAT_RATE_LIMIT_CHAT_SHOP:-120}"
+                printf 'AICHAT_YTDLP_COOKIES_B64=%s\n' "${AICHAT_YTDLP_COOKIES_B64:-}"
+                printf 'AICHAT_YTDLP_PROXY=%s\n' "${AICHAT_YTDLP_PROXY:-}"
                 printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$CLOUDFLARE_TUNNEL_TOKEN"
               } > .env.tmp
               chmod 600 .env.tmp
@@ -131,6 +135,6 @@ jobs:
             AICHAT_DOCKER_CFG=$(mktemp -d)
             trap 'rm -rf "$AICHAT_DOCKER_CFG"' EXIT
             echo "$GHCR_PULL_TOKEN" | DOCKER_CONFIG="$AICHAT_DOCKER_CFG" docker login ghcr.io -u "$GH_ACTOR" --password-stdin
-            DOCKER_CONFIG="$AICHAT_DOCKER_CFG" docker compose -f docker-compose.prod.yml pull aichat cloudflared
+            DOCKER_CONFIG="$AICHAT_DOCKER_CFG" docker compose -f docker-compose.prod.yml pull aichat cloudflared bgutil-provider
             docker compose -f docker-compose.prod.yml up -d --remove-orphans
             docker image prune -f

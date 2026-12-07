@@ -33,6 +33,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && curl -fsSL "https://github.com/denoland/deno/releases/latest/download/${deno_zip}" -o /tmp/deno.zip \
     && unzip -q /tmp/deno.zip -d /usr/local/bin \
     && chmod a+rx /usr/local/bin/deno \
+    && mkdir -p /etc/yt-dlp/plugins \
+    && curl -fsSL "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip" \
+         -o /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip \
+    && chmod -R a+rX /etc/yt-dlp \
     && rm -rf /tmp/deno.zip /var/lib/apt/lists/*
 
 COPY --from=api-build /app/publish ./
@@ -40,7 +44,8 @@ COPY --from=web-build /src/AIChat.Web/dist ./wwwroot
 
 ENV ASPNETCORE_URLS=http://+:5074 \
     AICHAT_SERVE_STATIC=true \
-    AICHAT_TRUST_PROXY_HEADERS=true
+    AICHAT_TRUST_PROXY_HEADERS=true \
+    DENO_DIR=/tmp/deno
 
 EXPOSE 5074
 USER app

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Threading.RateLimiting;
@@ -1198,8 +1199,44 @@ internal static class WebChat
         });
     }
 
+    private static readonly Lazy<HttpClient> YouTubeUpstreamHttpClient = new(() =>
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = true,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        };
+        string? proxy = CatalogData.Clean(AppSettings.Get("YouTube:Proxy", "AICHAT_YTDLP_PROXY"));
+        if (!string.IsNullOrWhiteSpace(proxy))
+        {
+            handler.Proxy = new WebProxy(proxy);
+            handler.UseProxy = true;
+        }
+        else
+        {
+            handler.ConnectCallback = async (context, ct) =>
+            {
+                IPAddress[] addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, AddressFamily.InterNetwork, ct);
+                if (addresses.Length == 0)
+                    addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, ct);
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(addresses, context.DnsEndPoint.Port, ct);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            };
+        }
+        return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+    });
+
     private static async Task<IResult> RobotYouTubeAudioAsync(string videoId, HttpContext http,
-        IYouTubeSearchClient youtube, HttpClient httpClient, ILoggerFactory loggers, CancellationToken token)
+        IYouTubeSearchClient youtube, ILoggerFactory loggers, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(videoId) || videoId.Length != 11
             || videoId.Any(c => !(char.IsLetterOrDigit(c) || c == '-' || c == '_')))
@@ -1207,55 +1244,101 @@ internal static class WebChat
             return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
         }
 
-        YouTubeAudioStreamInfo? streamInfo = await youtube.ResolveAudioStreamAsync(videoId, token);
-        if (streamInfo is null || string.IsNullOrWhiteSpace(streamInfo.Url))
-        {
-            return Results.Json(new { error = "yt-dlp chưa lấy được luồng âm thanh cho video này." },
-                statusCode: StatusCodes.Status502BadGateway);
-        }
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, streamInfo.Url);
-        request.Headers.TryAddWithoutValidation("User-Agent",
-            streamInfo.UserAgent ?? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        if (http.Request.Headers.TryGetValue("Range", out var rangeVal) && !string.IsNullOrWhiteSpace(rangeVal.ToString()))
-            request.Headers.TryAddWithoutValidation("Range", rangeVal.ToString());
-
-        using var upstream = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        if (!upstream.IsSuccessStatusCode)
-        {
-            loggers.CreateLogger("AIChat.YouTubeAudio").LogWarning(
-                "YouTube audio upstream failed for {VideoId}: HTTP {Status}", videoId, (int)upstream.StatusCode);
+        if (!string.IsNullOrWhiteSpace(http.Request.Query["retry"].ToString()))
             youtube.InvalidateAudioUrl(videoId);
+
+        var log = loggers.CreateLogger("AIChat.YouTubeAudio");
+        try
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                YouTubeAudioStreamInfo? streamInfo = await youtube.ResolveAudioStreamAsync(videoId, token);
+                if (streamInfo is null || string.IsNullOrWhiteSpace(streamInfo.Url))
+                {
+                    return Results.Json(new { error = "yt-dlp chưa lấy được luồng âm thanh cho video này." },
+                        statusCode: StatusCodes.Status502BadGateway);
+                }
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, streamInfo.Url);
+                request.Headers.TryAddWithoutValidation("User-Agent",
+                    streamInfo.UserAgent ?? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                if (streamInfo.Headers is not null)
+                {
+                    foreach (string name in new[] { "Accept-Language", "Referer", "Origin", "Cookie" })
+                    {
+                        if (streamInfo.Headers.TryGetValue(name, out string? val) && !string.IsNullOrWhiteSpace(val))
+                            request.Headers.TryAddWithoutValidation(name, val);
+                    }
+                }
+                if (http.Request.Headers.TryGetValue("Range", out var rangeVal) && !string.IsNullOrWhiteSpace(rangeVal.ToString()))
+                    request.Headers.TryAddWithoutValidation("Range", rangeVal.ToString());
+
+                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                sendCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+                HttpResponseMessage upstream = await YouTubeUpstreamHttpClient.Value.SendAsync(
+                    request, HttpCompletionOption.ResponseHeadersRead, sendCts.Token);
+                if (!upstream.IsSuccessStatusCode)
+                {
+                    int statusCode = (int)upstream.StatusCode;
+                    upstream.Dispose();
+                    log.LogWarning(
+                        "YouTube audio upstream failed for {VideoId} (attempt {Attempt}): HTTP {Status}",
+                        videoId, attempt + 1, statusCode);
+                    youtube.InvalidateAudioUrl(videoId);
+                    if (attempt == 0)
+                        continue;
+                    return Results.Json(new { error = "Không tải được luồng âm thanh YouTube." },
+                        statusCode: StatusCodes.Status502BadGateway);
+                }
+
+                using (upstream)
+                {
+                    http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+                    http.Response.StatusCode = (int)upstream.StatusCode;
+                    http.Response.ContentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+                    if (upstream.Content.Headers.ContentLength is { } len)
+                        http.Response.ContentLength = len;
+                    if (upstream.Content.Headers.ContentRange is { } range)
+                        http.Response.Headers.ContentRange = range.ToString();
+                    http.Response.Headers.AcceptRanges = "bytes";
+                    http.Response.Headers.CacheControl = "private, max-age=300";
+
+                    await using var stream = await upstream.Content.ReadAsStreamAsync(token);
+                    byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(16 * 1024);
+                    try
+                    {
+                        int read;
+                        while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
+                        {
+                            await http.Response.Body.WriteAsync(buffer.AsMemory(0, read), token);
+                            await http.Response.Body.FlushAsync(token);
+                        }
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                    }
+                    return Results.Empty;
+                }
+            }
             return Results.Json(new { error = "Không tải được luồng âm thanh YouTube." },
                 statusCode: StatusCodes.Status502BadGateway);
         }
-
-        http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
-        http.Response.StatusCode = (int)upstream.StatusCode;
-        http.Response.ContentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/webm";
-        if (upstream.Content.Headers.ContentLength is { } len)
-            http.Response.ContentLength = len;
-        if (upstream.Content.Headers.ContentRange is { } range)
-            http.Response.Headers.ContentRange = range.ToString();
-        http.Response.Headers.AcceptRanges = "bytes";
-        http.Response.Headers.CacheControl = "private, max-age=300";
-
-        await using var stream = await upstream.Content.ReadAsStreamAsync(token);
-        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(16 * 1024);
-        try
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
+            return Results.Empty;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            log.LogWarning("YouTube audio proxy error for {VideoId}: {Message}", videoId, ex.Message);
+            if (!http.Response.HasStarted)
             {
-                await http.Response.Body.WriteAsync(buffer.AsMemory(0, read), token);
-                await http.Response.Body.FlushAsync(token);
+                return Results.Json(new { error = "Không tải được luồng âm thanh YouTube." },
+                    statusCode: StatusCodes.Status502BadGateway);
             }
+            return Results.Empty;
         }
-        finally
-        {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
-        }
-        return Results.Empty;
     }
 
     private static async Task<IResult> TranscribeAsync(HttpContext http, ILoggerFactory loggers, CancellationToken token)

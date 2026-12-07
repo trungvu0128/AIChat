@@ -15,6 +15,12 @@ services:
       timeout: 5s
       retries: 10
 
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: aichat-bgutil-pot
+    init: true
+    restart: unless-stopped
+
   aichat:
     image: ${AICHAT_IMAGE:-ghcr.io/trungvu0128/aichat:latest}
     build:
@@ -25,6 +31,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      bgutil-provider:
+        condition: service_started
     ports:
       - "127.0.0.1:${APP_PORT:-5074}:5074"
     environment:
@@ -40,6 +48,9 @@ services:
       AICHAT_STT_MODEL: ${AICHAT_STT_MODEL:-faster-whisper/large-v3}
       AICHAT_TTS_MODEL: ${AICHAT_TTS_MODEL:-selfhosted-tts/vieneu-tts/Ngọc Huyền}
       AICHAT_TTS_FALLBACK_MODEL: ${AICHAT_TTS_FALLBACK_MODEL:-edge-tts/vi-VN-HoaiMyNeural}
+      AICHAT_YTDLP_POT_URL: ${AICHAT_YTDLP_POT_URL:-http://bgutil-provider:4416}
+      AICHAT_YTDLP_COOKIES_B64: ${AICHAT_YTDLP_COOKIES_B64:-}
+      AICHAT_YTDLP_PROXY: ${AICHAT_YTDLP_PROXY:-}
       AICHAT_ADMIN_KEY: ${AICHAT_ADMIN_KEY:-}
       AICHAT_ALLOWED_ORIGINS: ${AICHAT_ALLOWED_ORIGINS:-http://localhost:5074}
       AICHAT_RATE_LIMIT_ENABLED: ${AICHAT_RATE_LIMIT_ENABLED:-true}

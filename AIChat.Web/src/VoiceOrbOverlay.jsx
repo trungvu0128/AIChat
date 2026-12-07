@@ -343,6 +343,18 @@ export default function VoiceOrbOverlay({
                   ⏭
                 </button>
               )}
+              {music.state === "error" && music.youtubeUrl && (
+                <a
+                  className="voice-orb-music-btn"
+                  href={music.youtubeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label={isEn ? "Open on YouTube" : "Mở trên YouTube"}
+                  title={isEn ? "Open on YouTube" : "Mở trên YouTube"}
+                >
+                  ↗
+                </a>
+              )}
               {music.onStop && (
                 <button
                   type="button"

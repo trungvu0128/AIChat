@@ -284,6 +284,9 @@ function App() {
   const [chatReminderNow, setChatReminderNow] = useState(() => Date.now());
   const [chatReminderAlert, setChatReminderAlert] = useState(null);
   const pendingChatMusicRef = useRef(null);
+  const chatMusicRetryRef = useRef({ videoId: "", attempts: 0 });
+  const chatMusicAutoSkipRef = useRef(0);
+  const chatMusicRetryTimerRef = useRef(null);
   const chatAudioPlayerRef = useRef(null);
   const chatMusicBaseVolRef = useRef(1);
   const chatMusicDuckRatioRef = useRef(1);
@@ -453,8 +456,11 @@ function App() {
   chatMusicDuckRatioRef.current = chatMusicDuckRatio;
 
   useEffect(() => {
+    clearTimeout(chatMusicRetryTimerRef.current);
+    chatMusicRetryTimerRef.current = null;
     const el = chatAudioPlayerRef.current;
     if (!chatMusic) {
+      chatMusicRetryRef.current = { videoId: "", attempts: 0 };
       setChatMusicTime({ current: 0, duration: 0 });
       if (el) {
         el.dataset.musicActive = "";
@@ -467,6 +473,7 @@ function App() {
       return;
     }
     chatMusicPausedRef.current = false;
+    chatMusicRetryRef.current = { videoId: chatMusic.videoId ?? "", attempts: 0 };
     setChatMusicState(chatMusic.videoId ? "loading" : "error");
     setChatMusicTime({ current: 0, duration: 0 });
     if (!el || !chatMusic.videoId) return;
@@ -475,6 +482,8 @@ function App() {
     if (el.getAttribute("src") !== nextSrc) {
       el.src = nextSrc;
       el.load();
+    } else if (!el.paused) {
+      setChatMusicState("playing");
     }
     applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
     el.play().catch(err => {
@@ -542,6 +551,8 @@ function App() {
   useEffect(() => {
     return () => {
       unmountedRef.current = true;
+      clearTimeout(chatMusicRetryTimerRef.current);
+      chatMusicRetryTimerRef.current = null;
       try {
         if (recorderRef.current?.state === "recording") recorderRef.current.stop();
         recorderRef.current?.stream?.getTracks().forEach(track => track.stop());
@@ -790,6 +801,7 @@ function App() {
           const p = act?.parameters ?? {};
           if (act.type === "play_music") {
             const parsed = parseMusicAction(p);
+            chatMusicAutoSkipRef.current = 0;
             pendingChatMusicRef.current = null;
             setChatPendingMusic(null);
             setChatMusicQueue(parsed.queue);
@@ -867,6 +879,8 @@ function App() {
   }
 
   function stopChatMusic() {
+    clearTimeout(chatMusicRetryTimerRef.current);
+    chatMusicRetryTimerRef.current = null;
     pendingChatMusicRef.current = null;
     setChatPendingMusic(null);
     setChatMusic(null);
@@ -1675,9 +1689,41 @@ function App() {
               recordUserMusicVolume(e.currentTarget, chatMusicBaseVolRef, chatMusicDuckRatioRef.current);
             }}
             onError={e => {
-              if (e.currentTarget.dataset.musicActive !== "1") return;
+              const el = e.currentTarget;
+              if (el.dataset.musicActive !== "1") return;
+              const videoId = chatMusic?.videoId;
+              console.warn("[AIChat Audio] error", { videoId, code: el.error?.code, src: el.currentSrc });
+              if (videoId && chatMusicRetryRef.current.videoId === videoId && chatMusicRetryRef.current.attempts < 1) {
+                chatMusicRetryRef.current.attempts += 1;
+                setChatMusicState("loading");
+                setChatMusicNote("Đang thử tải lại luồng nhạc…");
+                clearTimeout(chatMusicRetryTimerRef.current);
+                chatMusicRetryTimerRef.current = setTimeout(() => {
+                  if (el.dataset.musicActive !== "1") return;
+                  el.src = `/api/robot/youtube-audio/${encodeURIComponent(videoId)}?retry=${Date.now()}`;
+                  el.load();
+                  applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+                  if (!chatMusicPausedRef.current) {
+                    el.play().catch(err => {
+                      if (err?.name === "NotAllowedError") {
+                        setChatMusicState("paused");
+                        setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
+                      }
+                    });
+                  }
+                }, 600);
+                return;
+              }
+              if (chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length && chatMusicAutoSkipRef.current < 2) {
+                chatMusicAutoSkipRef.current += 1;
+                const nextIdx = chatMusicIndex + 1;
+                setChatMusicIndex(nextIdx);
+                setChatMusicNote("Bài trước lỗi nguồn, đang chuyển sang bản khác…");
+                setChatMusic(chatMusicQueue[nextIdx]);
+                return;
+              }
               setChatMusicState("error");
-              setChatMusicNote("Không tải được audio từ VPS cho bài này — bấm “YouTube” hoặc “Bài sau”.");
+              setChatMusicNote("Không tải được audio từ VPS cho bài này — bấm ▶ thử lại, “Bài sau” hoặc mở YouTube.");
             }}
           />
         </div>
@@ -1902,9 +1948,26 @@ function App() {
         note: chatMusic ? chatMusicNote : "",
         hasAudio: Boolean(chatMusic?.videoId),
         hasNext: Boolean(chatMusic && chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length),
+        youtubeUrl: chatMusic?.youtubeUrl || "",
         onTogglePlay: () => {
           const el = chatAudioPlayerRef.current;
           if (!el) return;
+          if ((chatMusicState === "error" || el.error) && chatMusic?.videoId) {
+            chatMusicPausedRef.current = false;
+            chatMusicRetryRef.current = { videoId: chatMusic.videoId, attempts: 1 };
+            setChatMusicState("loading");
+            setChatMusicNote("");
+            el.src = `/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}?retry=${Date.now()}`;
+            el.load();
+            applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+            el.play().catch(err => {
+              if (err?.name === "NotAllowedError") {
+                setChatMusicState("paused");
+                setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
+              }
+            });
+            return;
+          }
           if (el.paused) el.play().catch(() => {});
           else el.pause();
         },

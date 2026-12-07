@@ -493,6 +493,26 @@ Check(PostgresAdminStore.NormalizeRole("shop_owner") == PostgresAdminStore.ShopO
     "PostgresAdminStore.NormalizeRole must restrict roles to super_admin or shop_owner.");
 Console.WriteLine("Origin validator, admin user store, and shop security helpers passed.");
 
+var ytJsonOut = """
+{"User-Agent": "Mozilla/5.0 TestAgent", "Accept-Language": "en-US", "Cookie": "PREF=1", "BadNA": "NA"}
+https://rr3---sn.googlevideo.com/videoplayback?itag=140
+""";
+var parsedYt = YouTubeSearchClient.ParseYtDlpOutput(ytJsonOut);
+Check(parsedYt is not null
+    && parsedYt.Url == "https://rr3---sn.googlevideo.com/videoplayback?itag=140"
+    && parsedYt.UserAgent == "Mozilla/5.0 TestAgent"
+    && parsedYt.Headers is not null
+    && parsedYt.Headers.TryGetValue("Cookie", out var ytCookie) && ytCookie == "PREF=1"
+    && !parsedYt.Headers.ContainsKey("BadNA"),
+    "ParseYtDlpOutput must extract URL, User-Agent, and headers while ignoring NA entries.");
+
+var parsedYtNa = YouTubeSearchClient.ParseYtDlpOutput("NA\nhttps://example.com/audio.m4a\n");
+Check(parsedYtNa is not null && parsedYtNa.Url == "https://example.com/audio.m4a" && parsedYtNa.UserAgent is null,
+    "ParseYtDlpOutput must ignore plain NA User-Agent and return URL.");
+Check(YouTubeSearchClient.ParseYtDlpOutput("NA\nnot-a-url\n") is null,
+    "ParseYtDlpOutput must return null when no HTTP(S) URL is present.");
+Console.WriteLine("YouTube yt-dlp output parser passed.");
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
