@@ -1,6 +1,6 @@
 # Deploy VieNeu-TTS + Faster-Whisper large-v3 STT chung 1 GPU T4 trên Modal
 
-Gộp cả **VieNeu-TTS** (~2–3 GB VRAM) và **Faster-Whisper `large-v3`** (~3.5 GB VRAM) vào cùng 1 container GPU `T4` (16 GB VRAM) để không tốn gấp đôi credit giữ ấm (`scaledown_window=30`).
+Gộp cả **VieNeu-TTS** (~2–3 GB VRAM) và **Faster-Whisper `large-v3`** (~3.5 GB VRAM) vào cùng 1 container GPU `T4` (16 GB VRAM) để không tốn gấp đôi credit giữ ấm (`scaledown_window=90`).
 
 ## Deploy / Cập nhật
 

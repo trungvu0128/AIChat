@@ -30,7 +30,7 @@ image = (
 @app.cls(
     image=image,
     gpu="T4",
-    scaledown_window=30,
+    scaledown_window=90,
     min_containers=0,
     volumes={"/cache/hf": hf_cache},
 )
