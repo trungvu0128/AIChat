@@ -79,6 +79,20 @@ export const MUSIC_DUCK_RECORDING = 0.10;
 export const MUSIC_DUCK_SPEAKING = 0.10;
 export const MUSIC_DUCK_LISTENING = 0.25;
 
+export const VOICE_VAD_SILENCE_MS = 1250;
+export const VOICE_VAD_MIN_SPEECH_MS = 320;
+export const VOICE_CUE_ECHO_GRACE_MS = 320;
+
+export function shouldFinishVoiceTurn(
+  nowMs,
+  lastVoiceAtMs,
+  speechStartAtMs,
+  silenceMs = VOICE_VAD_SILENCE_MS,
+  minSpeechMs = VOICE_VAD_MIN_SPEECH_MS
+) {
+  return nowMs - lastVoiceAtMs >= silenceMs && nowMs - speechStartAtMs >= minSpeechMs;
+}
+
 const SILENT_WAV_DATA_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 export function unlockMediaElement(el) {
@@ -283,6 +297,51 @@ export function playChimeBell() {
     });
     setTimeout(() => ctx.close().catch(() => {}), 1400);
   } catch { /* Ignore audio chime errors. */ }
+}
+
+const RECORDING_CUE_NOTES = {
+  start: [
+    { freq: 523.25, offset: 0, duration: 0.075, gain: 0.11 },
+    { freq: 783.99, offset: 0.055, duration: 0.11, gain: 0.12 }
+  ],
+  end: [
+    { freq: 659.25, offset: 0, duration: 0.075, gain: 0.11 },
+    { freq: 440.0, offset: 0.055, duration: 0.12, gain: 0.10 }
+  ]
+};
+
+export function playRecordingCue(kind = "start") {
+  try {
+    const ctx = unlockMusicAudioContext();
+    if (!ctx) return;
+    const notes = RECORDING_CUE_NOTES[kind] ?? RECORDING_CUE_NOTES.start;
+    const schedule = () => {
+      const base = (ctx.currentTime || 0) + 0.005;
+      notes.forEach(note => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = note.freq;
+        const start = base + note.offset;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(note.gain, start + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + note.duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.onended = () => {
+          try { osc.disconnect(); } catch { /* Ignore disconnect errors. */ }
+          try { gain.disconnect(); } catch { /* Ignore disconnect errors. */ }
+        };
+        osc.start(start);
+        osc.stop(start + note.duration + 0.01);
+      });
+    };
+    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      ctx.resume().then(schedule).catch(() => {});
+    } else {
+      schedule();
+    }
+  } catch { /* Ignore recording cue errors. */ }
 }
 
 export function parseMusicAction(parameters = {}) {

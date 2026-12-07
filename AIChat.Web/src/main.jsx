@@ -34,6 +34,7 @@ import {
   MUSIC_DUCK_LISTENING,
   MUSIC_DUCK_RECORDING,
   MUSIC_DUCK_SPEAKING,
+  VOICE_CUE_ECHO_GRACE_MS,
   applyMusicDucking,
   computeMusicDuckRatio,
   createPreRollRecorder,
@@ -44,8 +45,10 @@ import {
   loadSkipVoicePicker,
   parseMusicAction,
   playChimeBell,
+  playRecordingCue,
   recordUserMusicVolume,
   saveReminders,
+  shouldFinishVoiceTurn,
   unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
@@ -308,6 +311,7 @@ function App() {
   const voicePlayStartedAtRef = useRef(0);
   const ttsAbortRef = useRef(null);
   const sttAbortRef = useRef(null);
+  const unmountedRef = useRef(false);
   const voiceTurnSeqRef = useRef(0);
   const ttsQueueRef = useRef([]);
   const ttsDrainingRef = useRef(false);
@@ -537,6 +541,7 @@ function App() {
 
   useEffect(() => {
     return () => {
+      unmountedRef.current = true;
       try {
         if (recorderRef.current?.state === "recording") recorderRef.current.stop();
         recorderRef.current?.stream?.getTracks().forEach(track => track.stop());
@@ -918,6 +923,7 @@ function App() {
         stream.getTracks().forEach(track => track.stop());
         recorderRef.current = null;
         setRecording(false);
+        if (!unmountedRef.current) playRecordingCue("end");
         const type = recorder.mimeType || "audio/webm";
         const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
         const blob = new Blob(chunks, { type });
@@ -955,6 +961,7 @@ function App() {
       };
 
       recorder.start();
+      playRecordingCue("start");
       setRecording(true);
       setMicStarting(false);
       updateSession(targetSession, { status: "Đang ghi âm… Nhấn lại nút Nói để dừng." });
@@ -1193,6 +1200,7 @@ function App() {
       let activeTicksInTurn = 0;
       let noiseFloor = 0.008;
       let preDuckUntil = 0;
+      let cueEchoGraceUntil = 0;
       let activeTurnSeq = 0;
       let peakRmsInTurn = 0;
       let triggerPeakRms = 0;
@@ -1209,6 +1217,8 @@ function App() {
           updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
           return;
         }
+        playRecordingCue("end");
+        cueEchoGraceUntil = performance.now() + VOICE_CUE_ECHO_GRACE_MS;
         setVoicePhase("thinking");
         const sttAc = new AbortController();
         sttAbortRef.current = sttAc;
@@ -1249,6 +1259,7 @@ function App() {
         interruptVoiceReply();
         applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
         preRollRec.startCapture();
+        playRecordingCue("start");
         setVoicePhase("recording");
         updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
       };
@@ -1293,7 +1304,9 @@ function App() {
         const listenThreshold = musicPlaying
           ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
-        const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 400;
+        const nowMs = performance.now();
+        const inEchoGrace = (speakerPlaying && nowMs - voicePlayStartedAtRef.current < 400)
+          || (!isCapturing && nowMs < cueEchoGraceUntil);
         const ttsDraining = ttsDrainingRef.current;
         const threshold = (speakerPlaying || ttsDraining)
           ? Math.max(0.065, listenThreshold * 2.8)
@@ -1327,7 +1340,7 @@ function App() {
           }
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 580 && now - speechStartAt >= 280) {
+            if (shouldFinishVoiceTurn(now, lastVoiceAt, speechStartAt)) {
               finishTurnCapture();
             }
           }

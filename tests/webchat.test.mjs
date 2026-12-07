@@ -22,10 +22,14 @@ import {
   MUSIC_DUCK_LISTENING,
   MUSIC_DUCK_RECORDING,
   MUSIC_DUCK_SPEAKING,
+  VOICE_VAD_MIN_SPEECH_MS,
+  VOICE_VAD_SILENCE_MS,
   applyMusicDucking,
   computeMusicDuckRatio,
   formatReminderSpeech,
-  recordUserMusicVolume
+  playRecordingCue,
+  recordUserMusicVolume,
+  shouldFinishVoiceTurn
 } from "../AIChat.Web/src/robot-helpers.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -830,4 +834,70 @@ test("bilingual speech helpers detect EN/VI cleanly, split sentences safely, and
 
   assert.equal(formatReminderSpeech("Stretch my shoulders", "auto"), "Reminder: Stretch my shoulders");
   assert.equal(formatReminderSpeech("Uống nước ấm", "auto"), "Đã đến giờ nhắc nhở: Uống nước ấm");
+});
+test("voice VAD waits for wider pause before finishing and plays distinct start/end recording cues", () => {
+  assert.equal(VOICE_VAD_SILENCE_MS, 1250);
+  assert.equal(VOICE_VAD_MIN_SPEECH_MS, 320);
+
+  // Mid-sentence thinking pause (580ms, 1000ms) should NOT finish turn
+  assert.equal(shouldFinishVoiceTurn(2000, 1420, 500), false);
+  assert.equal(shouldFinishVoiceTurn(2420, 1420, 500), false);
+  // Too-short utterance (< 320ms speech duration) should NOT finish turn
+  assert.equal(shouldFinishVoiceTurn(2000, 700, 1800), false);
+  // Real pause >= 1250ms with >= 320ms speech duration SHOULD finish turn
+  assert.equal(shouldFinishVoiceTurn(2670, 1420, 500), true);
+
+  // No-op safely when window is unavailable
+  playRecordingCue("start");
+  playRecordingCue("end");
+
+  const scheduled = [];
+  let mockCtx = null;
+  class FakeAudioContext {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 1;
+      this.destination = {};
+      mockCtx = this;
+    }
+    createOscillator() {
+      const osc = {
+        type: "",
+        frequency: { value: 0 },
+        connect() {},
+        disconnect() {},
+        start(t) { scheduled.push({ freq: osc.frequency.value, start: t }); },
+        stop() {}
+      };
+      return osc;
+    }
+    createGain() {
+      return {
+        gain: {
+          setValueAtTime() {},
+          exponentialRampToValueAtTime() {}
+        },
+        connect() {},
+        disconnect() {}
+      };
+    }
+  }
+
+  const hadWindow = "window" in globalThis;
+  const prevWindow = globalThis.window;
+  globalThis.window = { AudioContext: FakeAudioContext };
+  try {
+    playRecordingCue("start");
+    assert.equal(scheduled.length, 2);
+    assert.ok(scheduled[1].freq > scheduled[0].freq, "Start cue should have rising pitch.");
+
+    scheduled.length = 0;
+    playRecordingCue("end");
+    assert.equal(scheduled.length, 2);
+    assert.ok(scheduled[1].freq < scheduled[0].freq, "End cue should have falling pitch.");
+  } finally {
+    if (mockCtx) mockCtx.state = "closed";
+    if (hadWindow) globalThis.window = prevWindow;
+    else delete globalThis.window;
+  }
 });

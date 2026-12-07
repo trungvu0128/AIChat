@@ -21,6 +21,7 @@ import {
   MUSIC_DUCK_LISTENING,
   MUSIC_DUCK_RECORDING,
   MUSIC_DUCK_SPEAKING,
+  VOICE_CUE_ECHO_GRACE_MS,
   applyMusicDucking,
   computeMusicDuckRatio,
   createPreRollRecorder,
@@ -34,11 +35,13 @@ import {
   loadSkipVoicePicker,
   parseMusicAction,
   playChimeBell,
+  playRecordingCue,
   recordUserMusicVolume,
   saveReminders,
   saveRobotSttLanguage,
   saveRobotTtsModel,
   saveRobotWebSearch,
+  shouldFinishVoiceTurn,
   unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
@@ -152,6 +155,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVoiceSttAbortRef = useRef(null);
   const robotVoiceSeqRef = useRef(0);
   const robotFinishCaptureRef = useRef(null);
+  const unmountedRef = useRef(false);
   const robotMessagesRef = useRef([]);
   robotMessagesRef.current = messages;
   const robotRemindersRef = useRef(robotReminders);
@@ -720,6 +724,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       let activeTicks = 0;
       let noiseFloor = 0.008;
       let preDuckUntil = 0;
+      let cueEchoGraceUntil = 0;
       let activeTurnSeq = 0;
       let peakRmsInTurn = 0;
       let triggerPeakRms = 0;
@@ -736,6 +741,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
           return;
         }
+        playRecordingCue("end");
+        cueEchoGraceUntil = performance.now() + VOICE_CUE_ECHO_GRACE_MS;
         const sttAc = new AbortController();
         robotVoiceSttAbortRef.current = sttAc;
         setRobotVoicePhase("thinking");
@@ -777,6 +784,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         abortRef.current?.abort();
         applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
         preRollRec.startCapture();
+        playRecordingCue("start");
         setRobotVoicePhase("recording");
         setRobotVoiceStatus("Đang nghe bạn nói…");
       };
@@ -821,7 +829,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         const listenThreshold = musicPlaying
           ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
-        const inEchoGrace = playing && performance.now() - robotPlayStartedAtRef.current < 400;
+        const nowMs = performance.now();
+        const inEchoGrace = (playing && nowMs - robotPlayStartedAtRef.current < 400)
+          || (!isCapturing && nowMs < cueEchoGraceUntil);
         const ttsDraining = robotTtsDrainingRef.current;
         const threshold = (playing || ttsDraining)
           ? Math.max(0.065, listenThreshold * 2.8)
@@ -858,7 +868,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           }
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 580 && now - speechStartAt >= 280) {
+            if (shouldFinishVoiceTurn(now, lastVoiceAt, speechStartAt)) {
               finishCapture();
             }
           }
@@ -870,7 +880,14 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
   }
 
-  useEffect(() => () => stopRobotVoiceMode(), []);
+  useEffect(() => () => {
+    unmountedRef.current = true;
+    try {
+      if (robotRecorderRef.current?.state === "recording") robotRecorderRef.current.stop();
+      robotRecorderRef.current?.stream?.getTracks().forEach(t => t.stop());
+    } catch { /* Ignore cleanup errors on unmount. */ }
+    stopRobotVoiceMode();
+  }, []);
 
   useEffect(() => {
     saveReminders(robotReminders);
@@ -1038,6 +1055,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         stream.getTracks().forEach(t => t.stop());
         robotRecorderRef.current = null;
         setRobotRecording(false);
+        if (!unmountedRef.current) playRecordingCue("end");
         const type = rec.mimeType || "audio/webm";
         const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
         const blob = new Blob(chunks, { type });
@@ -1063,6 +1081,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }
       };
       rec.start(100);
+      playRecordingCue("start");
       setRobotRecording(true);
       setRobotMicStarting(false);
     } catch {
