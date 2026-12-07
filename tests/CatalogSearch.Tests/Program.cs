@@ -239,6 +239,90 @@ Check(!WebPageImageExtractor.IsPublicIpAddress(System.Net.IPAddress.Loopback)
     "WebPageImageExtractor must block private/loopback/metadata IPs and allow public IPs.");
 Console.WriteLine("Web page image extractor passed.");
 
+int langSearchCalls = 0;
+int gatewayCalls = 0;
+bool failLangSearch = false;
+string? lastLangAuth = null;
+string? lastLangBody = null;
+using var langSearchHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+{
+    string body = req.Content is null ? "" : await req.Content.ReadAsStringAsync(ct);
+    if (req.RequestUri?.Host == "api.langsearch.test")
+    {
+        langSearchCalls++;
+        lastLangAuth = req.Headers.Authorization?.ToString();
+        lastLangBody = body;
+        if (failLangSearch)
+            return new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""
+                {
+                  "code": 200,
+                  "data": {
+                    "webPages": {
+                      "value": [
+                        {
+                          "name": "LangSearch Result",
+                          "url": "https://example.com/ls",
+                          "snippet": "Short snippet",
+                          "summary": "Detailed summary from LangSearch",
+                          "datePublished": "2026-12-07T00:00:00Z"
+                        }
+                      ]
+                    }
+                  }
+                }
+                """, System.Text.Encoding.UTF8, "application/json")
+        };
+    }
+
+    gatewayCalls++;
+    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+    {
+        Content = new StringContent("""
+            {
+              "provider": "tavily",
+              "query": "fallback query",
+              "results": [
+                {
+                  "title": "Tavily Fallback Result",
+                  "url": "https://example.com/tavily",
+                  "snippet": "Fallback snippet"
+                }
+              ]
+            }
+            """, System.Text.Encoding.UTF8, "application/json")
+    };
+}));
+
+var lsClient = new GatewayWebSearchClient(
+    langSearchHttp,
+    new Uri("https://gateway.test/search"),
+    "gw-key",
+    langSearchApiKey: "ls-key",
+    langSearchEndpoint: new Uri("https://api.langsearch.test/v1/web-search"));
+
+Check(lsClient.Model == "langsearch", "GatewayWebSearchClient.Model must report langsearch when langSearchApiKey is configured.");
+var lsResponse = await lsClient.SearchAsync("giá vàng hôm nay", 3, "web", default);
+Check(langSearchCalls == 1 && gatewayCalls == 0
+    && lastLangAuth == "Bearer ls-key"
+    && (lastLangBody?.Contains("\"freshness\":\"oneWeek\"") ?? false)
+    && (lastLangBody?.Contains("\"summary\":true") ?? false)
+    && lsResponse.Provider == "langsearch"
+    && lsResponse.Results.Single().Title == "LangSearch Result"
+    && lsResponse.Results.Single().Snippet == "Detailed summary from LangSearch",
+    "GatewayWebSearchClient must query LangSearch with Bearer auth, freshness, and summary when configured.");
+
+failLangSearch = true;
+var fallbackResponse = await lsClient.SearchAsync("fallback query", 3, "web", default);
+Check(langSearchCalls == 2 && gatewayCalls == 1
+    && fallbackResponse.Provider == "tavily"
+    && fallbackResponse.Results.Single().Title == "Tavily Fallback Result",
+    "GatewayWebSearchClient must fall back to gateway (Tavily) when LangSearch fails.");
+Console.WriteLine("LangSearch primary and fallback passed.");
+
 Check(SpeechAudioValidation.IsSupported("voice.webm", "audio/webm;codecs=opus", 1024)
     && SpeechAudioValidation.IsSupported("clip.mp3", null, 1024)
     && SpeechAudioValidation.IsSupported("clip.wav", "application/octet-stream", 1024),
@@ -548,4 +632,10 @@ sealed class FakeStreamingChatClient(ChatResponseUpdate[] updates) : IChatClient
 
     public object? GetService(Type serviceType, object? serviceKey = null) => null;
     public void Dispose() { }
+}
+
+sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        => handler(request, cancellationToken);
 }
