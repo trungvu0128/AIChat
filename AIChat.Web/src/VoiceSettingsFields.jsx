@@ -21,6 +21,14 @@ export const TTS_VOICE_GROUPS = [
 const TTS_PRESET_VALUES = new Set(TTS_VOICE_GROUPS.flatMap(g => g.options.map(o => o.value)));
 let cachedClientColabVoices = null;
 
+export function getCachedColabVoices() {
+  return cachedClientColabVoices;
+}
+
+export function setCachedColabVoices(list) {
+  if (Array.isArray(list)) cachedClientColabVoices = list;
+}
+
 export default function VoiceSettingsFields({
   capabilities,
   sttLanguage = "auto",

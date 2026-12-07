@@ -29,6 +29,7 @@ import RobotSystemPage from "./RobotSystemPage";
 import SettingsPanel from "./SettingsPanel";
 import ShopsPage from "./ShopsPage";
 import VoiceOrbOverlay from "./VoiceOrbOverlay";
+import VoicePickerModal from "./VoicePickerModal";
 import {
   MUSIC_DUCK_LISTENING,
   MUSIC_DUCK_RECORDING,
@@ -264,6 +265,7 @@ function App() {
   const [micStarting, setMicStarting] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [voiceChatActive, setVoiceChatActive] = useState(false);
+  const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [voicePhase, setVoicePhase] = useState("listening");
   const voiceLevelRef = useRef(0);
   const [chatMusic, setChatMusic] = useState(null);
@@ -1700,8 +1702,15 @@ function App() {
               <button type="button" className="voice-chat-button" aria-pressed={voiceChatActive}
                 disabled={capabilities !== null && (!capabilities.sttAvailable || !capabilities.ttsAvailable)}
                 aria-label={voiceChatActive ? "Tắt nói chuyện với AI" : "Nói chuyện với AI"}
-                title={capabilities && (!capabilities.sttAvailable || !capabilities.ttsAvailable) ? "Cần bật STT và TTS trên backend" : voiceChatActive ? "Nhấn để kết thúc cuộc hội thoại" : "Nói chuyện với AI (tự nghe & ngắt giọng)"}
-                onClick={toggleVoiceChat}>
+                title={capabilities && (!capabilities.sttAvailable || !capabilities.ttsAvailable) ? "Cần bật STT và TTS trên backend" : voiceChatActive ? "Nhấn để kết thúc cuộc hội thoại" : "Nói chuyện với AI (chọn giọng & trò chuyện)"}
+                onClick={() => {
+                  if (voiceChatRef.current) {
+                    toggleVoiceChat();
+                  } else {
+                    warmupVoiceEngine();
+                    setVoicePickerOpen(true);
+                  }
+                }}>
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M2.5 6.5v3M5.2 4.2v7.6M8 2.5v11M10.8 4.2v7.6M13.5 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
                 </svg>
@@ -1832,6 +1841,19 @@ function App() {
       onClose={() => {
         stopVoiceChat();
         updateSession(sessionKey, { status: "Đã tắt chế độ nói chuyện." });
+      }}
+    />
+    <VoicePickerModal
+      open={voicePickerOpen}
+      capabilities={capabilities}
+      currentModel={currentSettings.ttsModel}
+      sttLanguage={currentSettings.sttLanguage}
+      onCancel={() => setVoicePickerOpen(false)}
+      onConfirm={selectedModel => {
+        voiceSettingsRef.current = { ...voiceSettingsRef.current, ttsModel: selectedModel };
+        updateField("settings", { ...currentSettings, ttsModel: selectedModel });
+        setVoicePickerOpen(false);
+        toggleVoiceChat();
       }}
     />
   </div>;

@@ -15,6 +15,7 @@ import {
   warmupVoiceEngine
 } from "./chat-api";
 import VoiceOrbOverlay from "./VoiceOrbOverlay";
+import VoicePickerModal from "./VoicePickerModal";
 import VoiceSettingsFields from "./VoiceSettingsFields";
 import {
   MUSIC_DUCK_LISTENING,
@@ -104,6 +105,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotTranscribing, setRobotTranscribing] = useState(false);
   const [robotSpeaking, setRobotSpeaking] = useState(false);
   const [robotVoiceOpen, setRobotVoiceOpen] = useState(false);
+  const [robotVoicePickerOpen, setRobotVoicePickerOpen] = useState(false);
   const [robotVoicePhase, setRobotVoicePhase] = useState("listening");
   const [robotVoiceStatus, setRobotVoiceStatus] = useState("");
   const robotVoiceLevelRef = useRef(0);
@@ -1116,7 +1118,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   type="button"
                   className="chip primary"
                   disabled={capabilities !== null && (!capabilities.sttAvailable || !capabilities.ttsAvailable)}
-                  onClick={startRobotVoiceMode}
+                  onClick={() => {
+                    warmupVoiceEngine();
+                    setRobotVoicePickerOpen(true);
+                  }}
                 >
                   Chế độ trò chuyện
                 </button>
@@ -1594,6 +1599,19 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoicePhase("listening");
         }}
         onClose={stopRobotVoiceMode}
+      />
+      <VoicePickerModal
+        open={robotVoicePickerOpen}
+        capabilities={capabilities}
+        currentModel={robotTtsModel}
+        sttLanguage={robotSttLanguage}
+        onCancel={() => setRobotVoicePickerOpen(false)}
+        onConfirm={selectedModel => {
+          robotTtsModelRef.current = selectedModel;
+          setRobotTtsModel(selectedModel);
+          setRobotVoicePickerOpen(false);
+          startRobotVoiceMode();
+        }}
       />
     </div>
   );

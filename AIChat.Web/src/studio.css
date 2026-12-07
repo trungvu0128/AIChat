@@ -1235,6 +1235,178 @@ label.setting-toggle { display: flex; align-items: flex-start; gap: 9px; margin:
 }
 .voice-orb-close:hover { background: #e2e8f0; }
 
+/* Pre-voice Voice Picker Carousel Modal */
+.voice-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.voice-picker-card {
+  position: relative;
+  width: min(400px, 100%);
+  border-radius: 24px;
+  background: linear-gradient(180deg, #171b24 0%, #11141c 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.6);
+  color: #f8fafc;
+  padding: 28px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+.voice-picker-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 1.35rem;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.voice-picker-close:hover { background: rgba(255, 255, 255, 0.08); color: #f8fafc; }
+.voice-picker-title {
+  margin: 0 0 6px;
+  font-size: 1.18rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.voice-picker-sub {
+  margin: 0;
+  font-size: .8rem;
+  line-height: 1.4;
+  color: #94a3b8;
+  max-width: 300px;
+}
+.voice-picker-stage {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 26px 8px 22px;
+}
+.voice-picker-nav {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 1.65rem;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.voice-picker-nav:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+}
+.voice-picker-orb {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.voice-picker-orb-glow {
+  position: absolute;
+  inset: -12px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 42% 38%, rgba(147, 197, 253, 0.75) 0%, rgba(59, 130, 246, 0.45) 48%, rgba(30, 64, 175, 0) 74%);
+  filter: blur(10px);
+  animation: orb-breathe 3.8s ease-in-out infinite;
+}
+.voice-picker-orb-core {
+  position: relative;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 40% 34%, #e0f2fe 0%, #93c5fd 35%, #3b82f6 76%, #1d4ed8 100%);
+  box-shadow: 0 0 42px rgba(96, 165, 250, 0.55), inset 0 -10px 24px rgba(15, 23, 42, 0.25);
+  transition: transform 0.2s ease;
+}
+.voice-picker-orb.is-playing .voice-picker-orb-core {
+  animation: orb-speak-pulse 0.62s ease-in-out infinite alternate;
+}
+.voice-picker-orb.is-loading .voice-picker-orb-core {
+  opacity: 0.75;
+  transform: scale(0.94);
+}
+.voice-picker-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 16px;
+}
+.voice-picker-name {
+  font-size: 1.12rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.voice-picker-desc {
+  font-size: .8rem;
+  color: #94a3b8;
+  min-height: 1.2em;
+}
+.voice-picker-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-bottom: 20px;
+}
+.voice-picker-dot {
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  border-radius: 999px;
+  border: 0;
+  background: rgba(148, 163, 184, 0.35);
+  cursor: pointer;
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+.voice-picker-dot.active {
+  width: 20px;
+  background: #60a5fa;
+}
+.voice-picker-count {
+  font-size: .72rem;
+  color: #64748b;
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.voice-picker-cta {
+  width: 100%;
+  border: 0;
+  border-radius: 12px;
+  background: #0284c7;
+  color: #ffffff;
+  font-size: .92rem;
+  font-weight: 650;
+  padding: 12px 16px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.voice-picker-cta:hover { background: #0ea5e9; }
+
 .voice-orb-music {
   width: min(520px, 100%);
   margin: 0 auto 14px;
