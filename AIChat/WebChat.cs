@@ -1363,7 +1363,7 @@ internal static class WebChat
     private static string ResolveTtsVoicesUrl() =>
         CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
         ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
-        ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
+        ?? "https://colab.trungvudev.xyz/v1/audio/voices";
 
     private static async Task<List<object>?> RefreshTtsVoicesCacheAsync(HttpClient client, CancellationToken token)
     {
