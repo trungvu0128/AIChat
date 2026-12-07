@@ -239,6 +239,33 @@ Check(!WebPageImageExtractor.IsPublicIpAddress(System.Net.IPAddress.Loopback)
     "WebPageImageExtractor must block private/loopback/metadata IPs and allow public IPs.");
 Console.WriteLine("Web page image extractor passed.");
 
+string? lastGatewaySearchBody = null;
+using var youcomHttp = new HttpClient(new GatewayStubHandler(async (req, ct) =>
+{
+    lastGatewaySearchBody = req.Content is null ? "" : await req.Content.ReadAsStringAsync(ct);
+    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+    {
+        Content = new StringContent("""
+            {
+              "provider": "youcom",
+              "query": "giá vàng hôm nay",
+              "results": [
+                {
+                  "title": "Giá vàng hôm nay",
+                  "url": "https://www.24h.com.vn/gia-vang-hom-nay-c425.html",
+                  "snippet": "Bảng giá vàng SJC hôm nay"
+                }
+              ]
+            }
+            """, System.Text.Encoding.UTF8, "application/json")
+    };
+}));
+var youcomClient = new GatewayWebSearchClient(youcomHttp, new Uri("https://gateway.test/search"), "gw-key", model: "youcom");
+var youcomResult = await youcomClient.SearchAsync("giá vàng hôm nay", 3, "news", default);
+Check((lastGatewaySearchBody?.Contains("\"search_type\":\"web\"") ?? false)
+    && youcomResult.Results.Single().Title == "Giá vàng hôm nay",
+    "GatewayWebSearchClient must force search_type=web for youcom even when news is requested.");
+
 Check(SpeechAudioValidation.IsSupported("voice.webm", "audio/webm;codecs=opus", 1024)
     && SpeechAudioValidation.IsSupported("clip.mp3", null, 1024)
     && SpeechAudioValidation.IsSupported("clip.wav", "application/octet-stream", 1024),
@@ -548,4 +575,10 @@ sealed class FakeStreamingChatClient(ChatResponseUpdate[] updates) : IChatClient
 
     public object? GetService(Type serviceType, object? serviceKey = null) => null;
     public void Dispose() { }
+}
+
+sealed class GatewayStubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        => handler(request, cancellationToken);
 }

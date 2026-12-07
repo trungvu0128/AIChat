@@ -37,10 +37,22 @@ public sealed class GatewayWebSearchClient(
     public async Task<WebSearchResponse> SearchAsync(string query, int maxResults, string searchType, CancellationToken cancellationToken)
     {
         int clampedMax = Math.Clamp(maxResults, 1, 3);
-        string effectiveType = string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase)
-            ? "news"
-            : string.Equals(defaultSearchType, "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
+        string effectiveType = string.Equals(model, "youcom", StringComparison.OrdinalIgnoreCase)
+            ? "web"
+            : string.Equals(searchType?.Trim(), "news", StringComparison.OrdinalIgnoreCase)
+                ? "news"
+                : string.Equals(defaultSearchType, "news", StringComparison.OrdinalIgnoreCase) ? "news" : "web";
 
+        var primary = await SendGatewaySearchAsync(query, clampedMax, effectiveType, cancellationToken);
+        if (primary.Results.Length == 0 && string.Equals(effectiveType, "news", StringComparison.OrdinalIgnoreCase))
+        {
+            return await SendGatewaySearchAsync(query, clampedMax, "web", cancellationToken);
+        }
+        return primary;
+    }
+
+    private async Task<WebSearchResponse> SendGatewaySearchAsync(string query, int clampedMax, string effectiveType, CancellationToken cancellationToken)
+    {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(requestTimeout);
 
