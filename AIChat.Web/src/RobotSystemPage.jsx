@@ -3,6 +3,7 @@ import {
   bootstrapAdmin,
   createAdminUser,
   deleteAdminUser,
+  extractReadySpeechChunks,
   fetchAdminUsers,
   fetchShops,
   inferSpeechLanguage,
@@ -23,6 +24,7 @@ import {
   computeMusicDuckRatio,
   createPreRollRecorder,
   formatCountdown,
+  formatReminderSpeech,
   isTypingTarget,
   loadRobotSttLanguage,
   loadRobotTtsModel,
@@ -114,7 +116,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotRecorderRef = useRef(null);
   const robotAudioRef = useRef(null);
   const robotSpeakingRef = useRef(false);
+  const robotPlayStartedAtRef = useRef(0);
   const ttsAbortRef = useRef(null);
+  const robotTtsQueueRef = useRef([]);
+  const robotTtsDrainingRef = useRef(false);
+  const robotTtsGenRef = useRef(0);
   const robotVoiceRef = useRef(false);
   const robotVoiceMutedRef = useRef(false);
   const robotVoiceStreamRef = useRef(null);
@@ -125,6 +131,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVoiceSeqRef = useRef(0);
   const robotMessagesRef = useRef([]);
   robotMessagesRef.current = messages;
+  const robotRemindersRef = useRef(robotReminders);
+  robotRemindersRef.current = robotReminders;
+  const robotSpeakRef = useRef(robotSpeak);
+  robotSpeakRef.current = robotSpeak;
   const webSearchAvailable = Boolean(capabilities?.webSearchAvailable);
   const robotWebSearchRef = useRef(false);
   robotWebSearchRef.current = webSearchAvailable && robotWebSearch;
@@ -392,65 +402,119 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   }
 
   function stopRobotSpeech() {
+    robotTtsGenRef.current += 1;
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
+    robotTtsQueueRef.current = [];
     if (robotAudioRef.current) {
       try {
         robotAudioRef.current.onended = null;
         robotAudioRef.current.onerror = null;
+        robotAudioRef.current.onpause = null;
         robotAudioRef.current.pause();
         robotAudioRef.current.currentTime = 0;
         if (robotAudioRef.current.src?.startsWith("blob:")) URL.revokeObjectURL(robotAudioRef.current.src);
       } catch { /* Ignore audio stop errors. */ }
     }
+    robotTtsDrainingRef.current = false;
     robotSpeakingRef.current = false;
     setRobotSpeaking(false);
   }
 
-  async function playRobotSpeech(text, { onDone, detectedLanguage } = {}) {
-    const clean = stripMarkdownForSpeech(text);
-    if (!clean) { onDone?.(); return; }
-    stopRobotSpeech();
-    applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
-    const ac = new AbortController();
-    ttsAbortRef.current = ac;
-    robotSpeakingRef.current = true;
-    setRobotSpeaking(true);
-    if (robotVoiceRef.current) setRobotVoicePhase("speaking");
+  async function drainRobotTtsQueue() {
+    if (robotTtsDrainingRef.current) return;
+    robotTtsDrainingRef.current = true;
+    const gen = robotTtsGenRef.current;
     try {
-      const ttsLanguage = inferSpeechLanguage(clean, robotSttLanguageRef.current)
-        ?? (detectedLanguage && detectedLanguage !== "auto" ? detectedLanguage : undefined);
-      const blob = await synthesizeSpeech(clean, {
-        model: robotTtsModelRef.current || undefined,
-        language: ttsLanguage,
-        signal: ac.signal
-      });
-      const url = URL.createObjectURL(blob);
-      const audio = robotAudioRef.current ?? new Audio();
-      robotAudioRef.current = audio;
-      audio.src = url;
-      audio.onended = () => {
-        URL.revokeObjectURL(url);
-        robotSpeakingRef.current = false;
-        setRobotSpeaking(false);
-        if (robotVoiceRef.current) setRobotVoicePhase("listening");
-        onDone?.();
-      };
-      audio.onerror = () => {
-        URL.revokeObjectURL(url);
-        robotSpeakingRef.current = false;
-        setRobotSpeaking(false);
-        if (robotVoiceRef.current) setRobotVoicePhase("listening");
-        onDone?.();
-      };
-      await audio.play();
+      while (robotTtsGenRef.current === gen && robotTtsQueueRef.current.length > 0) {
+        const item = robotTtsQueueRef.current.shift();
+        if (!item || item.gen !== gen) continue;
+        if (!robotSpeakingRef.current && robotVoiceRef.current) {
+          setRobotVoicePhase("thinking");
+          setRobotVoiceStatus("Đang tạo giọng nói…");
+        }
+        const blob = await item.promise;
+        if (robotTtsGenRef.current !== gen) break;
+        const url = URL.createObjectURL(blob);
+        await new Promise((resolve, reject) => {
+          const audio = robotAudioRef.current ?? new Audio();
+          robotAudioRef.current = audio;
+          let settled = false;
+          const finish = err => {
+            if (settled) return;
+            settled = true;
+            audio.onended = null;
+            audio.onerror = null;
+            audio.onpause = null;
+            URL.revokeObjectURL(url);
+            if (err) reject(err);
+            else resolve();
+          };
+          audio.onended = () => finish();
+          audio.onerror = () => finish(new Error("Không phát được audio TTS trên trình duyệt."));
+          audio.onpause = () => { if (audio.ended || robotTtsGenRef.current !== gen) finish(); };
+          audio.src = url;
+          robotPlayStartedAtRef.current = performance.now();
+          robotSpeakingRef.current = true;
+          setRobotSpeaking(true);
+          applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
+          if (robotVoiceRef.current) {
+            setRobotVoicePhase("speaking");
+            setRobotVoiceStatus("Đang nói… (nói chen để ngắt)");
+          }
+          audio.play().catch(err => finish(err));
+        });
+      }
     } catch (err) {
-      if (err?.name !== "AbortError") setError(err?.message || "Không phát được giọng nói Robot.");
-      robotSpeakingRef.current = false;
-      setRobotSpeaking(false);
-      if (robotVoiceRef.current) setRobotVoicePhase("listening");
-      onDone?.();
+      if (robotTtsGenRef.current === gen && err?.name !== "AbortError") {
+        if (robotVoiceRef.current) setRobotVoiceStatus(err?.message || "Không phát được giọng nói Robot.");
+        else setError(err?.message || "Không phát được giọng nói Robot.");
+      }
+    } finally {
+      if (robotTtsGenRef.current === gen) {
+        robotTtsDrainingRef.current = false;
+        if (robotTtsQueueRef.current.length === 0) ttsAbortRef.current = null;
+        robotSpeakingRef.current = false;
+        setRobotSpeaking(false);
+        if (robotVoiceRef.current && !abortRef.current) {
+          setRobotVoicePhase("listening");
+          setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
+        }
+        if (!abortRef.current && robotTtsQueueRef.current.length === 0) {
+          flushPendingMusic();
+        }
+      }
     }
+  }
+
+  function enqueueRobotTts(text, { detectedLanguage } = {}) {
+    const clean = stripMarkdownForSpeech(text);
+    if (!clean) return false;
+    if (!ttsAbortRef.current || ttsAbortRef.current.signal.aborted) {
+      ttsAbortRef.current = new AbortController();
+    }
+    const gen = robotTtsGenRef.current;
+    const ttsLanguage = inferSpeechLanguage(clean, robotSttLanguageRef.current)
+      ?? (detectedLanguage && detectedLanguage !== "auto" ? detectedLanguage : undefined);
+    const promise = synthesizeSpeech(clean, {
+      model: robotTtsModelRef.current || undefined,
+      language: ttsLanguage,
+      signal: ttsAbortRef.current.signal
+    });
+    promise.catch(() => {});
+    robotTtsQueueRef.current.push({ promise, gen });
+    drainRobotTtsQueue();
+    return true;
+  }
+
+  function playRobotSpeech(text, { detectedLanguage } = {}) {
+    stopRobotSpeech();
+    const { chunks } = extractReadySpeechChunks(text, 0, { flush: true });
+    let queued = false;
+    for (const chunk of chunks) {
+      if (enqueueRobotTts(chunk, { detectedLanguage })) queued = true;
+    }
+    if (!queued) flushPendingMusic();
   }
 
   function stopRobotVoiceMode() {
@@ -508,6 +572,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let spokenOffset = 0;
+    let queuedAnyTts = false;
+    const canSpeak = capabilities?.ttsAvailable !== false;
+    if (canSpeak) stopRobotSpeech();
     try {
       let streamed = "";
       const res = await streamRobotReply(
@@ -515,12 +583,20 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         delta => {
           streamed += delta;
           setRobotVoiceCaption({ user: trimmed, assistant: streamed });
+          if (canSpeak && !controller.signal.aborted && robotVoiceRef.current) {
+            const { chunks, nextOffset } = extractReadySpeechChunks(streamed, spokenOffset);
+            spokenOffset = nextOffset;
+            for (const chunk of chunks) {
+              if (enqueueRobotTts(chunk, { detectedLanguage })) queuedAnyTts = true;
+            }
+          }
         },
         controller.signal,
         status => setRobotVoiceStatus(status),
         { useWebSearch: robotWebSearchRef.current }
       );
       if (controller.signal.aborted || !robotVoiceRef.current) return;
+      if (abortRef.current === controller) abortRef.current = null;
       setMessages([
         ...nextHistory,
         {
@@ -532,12 +608,18 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }
       ]);
       setRobotVoiceCaption({ user: trimmed, assistant: res.text });
-      const willSpeak = Boolean(res.text) && capabilities?.ttsAvailable !== false;
+      if (canSpeak) {
+        const { chunks } = extractReadySpeechChunks(res.text, spokenOffset, { flush: true });
+        for (const chunk of chunks) {
+          if (enqueueRobotTts(chunk, { detectedLanguage })) queuedAnyTts = true;
+        }
+      }
+      const willSpeak = queuedAnyTts || robotTtsDrainingRef.current || robotTtsQueueRef.current.length > 0;
       executeRobotActions(res.actions, { deferMusic: willSpeak });
-      if (willSpeak) {
-        await playRobotSpeech(res.text, { onDone: flushPendingMusic, detectedLanguage });
-      } else {
+      if (!willSpeak) {
         setRobotVoicePhase("listening");
+        setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
+        flushPendingMusic();
       }
     } catch (err) {
       if (err?.name !== "AbortError" && robotVoiceRef.current) {
@@ -546,6 +628,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
+      if (!robotTtsDrainingRef.current && robotTtsQueueRef.current.length === 0) {
+        flushPendingMusic();
+      }
     }
   }
 
@@ -610,6 +695,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       let preDuckUntil = 0;
       let activeTurnSeq = 0;
       let peakRmsInTurn = 0;
+      let triggerPeakRms = 0;
 
       const finishCapture = async () => {
         if (!isCapturing) return;
@@ -648,14 +734,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }
       };
 
-      const startCapture = () => {
+      const startCapture = (initialPeakRms = 0) => {
         if (isCapturing || !robotVoiceRef.current) return;
         isCapturing = true;
         preDuckUntil = 0;
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
         activeTicks = speechTicks;
-        peakRmsInTurn = 0;
+        peakRmsInTurn = Math.max(triggerPeakRms, initialPeakRms);
+        triggerPeakRms = 0;
         activeTurnSeq = ++robotVoiceSeqRef.current;
         robotVoiceSttAbortRef.current?.abort();
         stopRobotSpeech();
@@ -668,8 +755,22 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
       robotVoiceVadRef.current = setInterval(() => {
         if (!robotVoiceRef.current) return;
+        const playing = robotSpeakingRef.current;
+        const aiThinking = !playing && (robotTtsDrainingRef.current || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current));
+        const aiBusy = playing || aiThinking;
         if (robotVoiceMutedRef.current) {
           robotVoiceLevelRef.current = 0;
+          speechTicks = 0;
+          triggerPeakRms = 0;
+          if (isCapturing) {
+            isCapturing = false;
+            activeTicks = 0;
+            peakRmsInTurn = 0;
+            preRollRec.cancelCapture();
+            if (!playing && !aiBusy) {
+              setRobotVoicePhase("listening");
+            }
+          }
           return;
         }
         if (ctx.state === "suspended") {
@@ -679,17 +780,20 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
-        const playing = robotSpeakingRef.current;
-        const aiThinking = !playing && (Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current));
-        const aiBusy = playing || aiThinking;
         const musicPlaying = Boolean(robotAudioPlayerRef.current && !robotAudioPlayerRef.current.paused && !robotAudioPlayerRef.current.ended);
         robotVoiceLevelRef.current = playing ? 0.6 : Math.min(1, rms * 10);
-        if (!isCapturing && !playing && !aiBusy && rms < (musicPlaying ? 0.045 : 0.03)) {
-          noiseFloor = Math.max(0.004, Math.min(musicPlaying ? 0.03 : 0.02, noiseFloor * 0.92 + rms * 0.08));
+        if (!isCapturing && !playing && !aiBusy) {
+          setRobotVoicePhase("listening");
+          if (rms < (musicPlaying ? 0.045 : 0.03)) {
+            noiseFloor = Math.max(0.004, Math.min(musicPlaying ? 0.03 : 0.02, noiseFloor * 0.92 + rms * 0.08));
+          }
+        } else if (!isCapturing && !playing && aiBusy && !robotTtsDrainingRef.current) {
+          setRobotVoicePhase("thinking");
         }
         const listenThreshold = musicPlaying
           ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
+        const inEchoGrace = playing && performance.now() - robotPlayStartedAtRef.current < 400;
         const threshold = playing
           ? Math.max(0.075, listenThreshold * 3.2)
           : aiThinking
@@ -697,12 +801,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             : listenThreshold;
         const needed = aiThinking ? 8 : playing ? 5 : 2;
 
-        if (rms > threshold) {
+        if (!inEchoGrace && rms > threshold) {
           if (!isCapturing && !aiThinking) {
             applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
             preDuckUntil = performance.now() + 400;
           }
           speechTicks += 1;
+          if (rms > triggerPeakRms) triggerPeakRms = rms;
           lastVoiceAt = performance.now();
           if (isCapturing) {
             activeTicks += 1;
@@ -713,10 +818,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
               stopRobotSpeech();
               abortRef.current?.abort();
             }
-            if (!isCapturing) startCapture();
+            if (!isCapturing) startCapture(rms);
           }
         } else {
           speechTicks = 0;
+          triggerPeakRms = 0;
           if (!isCapturing && !aiBusy && preDuckUntil > 0 && performance.now() >= preDuckUntil) {
             preDuckUntil = 0;
             applyMusicDucking(robotAudioPlayerRef.current, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
@@ -831,27 +937,20 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     const timer = setInterval(() => {
       const now = Date.now();
       setReminderNow(now);
-      setRobotReminders(prev => {
-        let changed = false;
-        const firedLabels = [];
-        const next = prev.map(item => {
-          if (!item.fired && item.dueAt <= now) {
-            changed = true;
-            firedLabels.push({ id: item.id, label: item.label });
-            return { ...item, fired: true };
-          }
-          return item;
-        });
-        if (changed && firedLabels.length > 0) {
-          const latest = firedLabels[firedLabels.length - 1];
-          setReminderAlert(latest);
-          playChimeBell();
-          if (robotSpeak || robotVoiceRef.current) {
-            playRobotSpeech(`Đã đến giờ nhắc nhở: ${latest.label}`);
-          }
-        }
-        return changed ? next : prev;
-      });
+      const firedLabels = robotRemindersRef.current
+        .filter(item => !item.fired && item.dueAt <= now)
+        .map(item => ({ id: item.id, label: item.label }));
+      if (firedLabels.length === 0) return;
+
+      setRobotReminders(prev => prev.map(item =>
+        !item.fired && item.dueAt <= now ? { ...item, fired: true } : item
+      ));
+      const latest = firedLabels[firedLabels.length - 1];
+      setReminderAlert(latest);
+      playChimeBell();
+      if (robotSpeakRef.current || robotVoiceRef.current) {
+        playRobotSpeech(formatReminderSpeech(latest.label, robotSttLanguageRef.current));
+      }
     }, 1000);
     return () => clearInterval(timer);
   }, [robotReminders, robotSpeak]);

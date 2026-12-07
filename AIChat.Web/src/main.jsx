@@ -4,6 +4,7 @@ import {
   activeAddOns,
   defaultChatSettings,
   deletePersistedChat,
+  extractReadySpeechChunks,
   fetchAdminSession,
   fetchCapabilities,
   fetchPersistedChats,
@@ -36,6 +37,7 @@ import {
   computeMusicDuckRatio,
   createPreRollRecorder,
   formatCountdown,
+  formatReminderSpeech,
   isTypingTarget,
   loadSavedReminders,
   parseMusicAction,
@@ -317,6 +319,10 @@ function App() {
   const active = chats.find(chat => chat.id === activeId);
   const current = active ?? draft;
   const currentSettings = normalizeSettings(current.settings);
+  const voiceSettingsRef = useRef(currentSettings);
+  voiceSettingsRef.current = currentSettings;
+  const chatRemindersRef = useRef(chatReminders);
+  chatRemindersRef.current = chatReminders;
   const sessionKey = active?.id ?? newChatKey;
   const { input = "", attachment = null, pending = null, interrupted = null, status = "" } = sessions[sessionKey] ?? {};
   const visibleTurn = pending ?? interrupted;
@@ -403,27 +409,22 @@ function App() {
     const timer = setInterval(() => {
       const now = Date.now();
       setChatReminderNow(now);
-      setChatReminders(prev => {
-        let changed = false;
-        const firedLabels = [];
-        const next = prev.map(item => {
-          if (!item.fired && item.dueAt <= now) {
-            changed = true;
-            firedLabels.push({ id: item.id, label: item.label });
-            return { ...item, fired: true };
-          }
-          return item;
-        });
-        if (changed && firedLabels.length > 0) {
-          const latest = firedLabels[firedLabels.length - 1];
-          setChatReminderAlert(latest);
-          playChimeBell();
-          if (voiceChatRef.current) {
-            enqueueTts(`Đã đến giờ nhắc nhở: ${latest.label}`, currentSettings.sttLanguage, voiceSessionRef.current ?? sessionKey, currentSettings.ttsModel || undefined);
-          }
-        }
-        return changed ? next : prev;
-      });
+      const firedLabels = chatRemindersRef.current
+        .filter(item => !item.fired && item.dueAt <= now)
+        .map(item => ({ id: item.id, label: item.label }));
+      if (firedLabels.length === 0) return;
+
+      setChatReminders(prev => prev.map(item =>
+        !item.fired && item.dueAt <= now ? { ...item, fired: true } : item
+      ));
+      const latest = firedLabels[firedLabels.length - 1];
+      setChatReminderAlert(latest);
+      playChimeBell();
+      if (voiceChatRef.current) {
+        const vs = voiceSettingsRef.current;
+        const spokenReminder = formatReminderSpeech(latest.label, vs.sttLanguage);
+        enqueueTts(spokenReminder, vs.sttLanguage, voiceSessionRef.current ?? sessionKey, vs.ttsModel || undefined);
+      }
     }, 1000);
     return () => clearInterval(timer);
   }, [chatReminders]);
@@ -700,8 +701,12 @@ function App() {
     let reply = "";
     let activity = "Đang xử lý yêu cầu…";
     let spokenOffset = 0;
-    const preferredSttLang = currentSettings.sttLanguage;
-    const ttsModel = currentSettings.ttsModel || undefined;
+    const chatSettings = normalizeSettings(chat.settings);
+    const preferredSttLang = chatSettings.sttLanguage;
+    const ttsModel = chatSettings.ttsModel || undefined;
+    const requestChat = fromVoice
+      ? { ...chat, settings: { ...chatSettings, channel: "robot" } }
+      : chat;
     const resolveTtsLang = sampleText => inferSpeechLanguage(sampleText, preferredSttLang)
       ?? (detectedLanguage && detectedLanguage !== "auto" ? detectedLanguage : undefined);
     try {
@@ -714,18 +719,17 @@ function App() {
           if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity } });
         }
       }
-      const { memory, images, products, sources, actions, elapsedMs } = await streamReply(chat, { role: "user", text }, delta => {
+      const { memory, images, products, sources, actions, elapsedMs } = await streamReply(requestChat, { role: "user", text }, delta => {
         reply += delta;
         const visible = visibleAssistantText(reply);
         if (visible.trim()) activity = "";
         if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
         if (fromVoice && voiceChatRef.current && isCurrentRequest()) {
           setVoiceCaption({ user: text, assistant: visible });
-          const slice = visible.slice(spokenOffset);
-          const match = slice.match(/^([\s\S]{8,}?(?:[.!?]+(?=\s|\n|$)|\n+))\s*/);
-          if (match) {
-            spokenOffset += match[0].length;
-            enqueueTts(match[1], resolveTtsLang(visible), chat.id, ttsModel);
+          const { chunks, nextOffset } = extractReadySpeechChunks(visible, spokenOffset);
+          spokenOffset = nextOffset;
+          for (const chunk of chunks) {
+            enqueueTts(chunk, resolveTtsLang(chunk), chat.id, ttsModel);
           }
         }
       }, controller.signal, imageData, statusText => {
@@ -737,8 +741,10 @@ function App() {
       const finalVisible = visibleAssistantText(reply);
       if (!finalVisible.trim()) throw new Error("Mô hình trả về phản hồi trống. Hãy thử lại.");
       if (fromVoice && voiceChatRef.current) {
-        const tail = finalVisible.slice(spokenOffset).trim();
-        if (tail) enqueueTts(tail, resolveTtsLang(finalVisible), chat.id, ttsModel);
+        const { chunks } = extractReadySpeechChunks(finalVisible, spokenOffset, { flush: true });
+        for (const chunk of chunks) {
+          enqueueTts(chunk, resolveTtsLang(chunk), chat.id, ttsModel);
+        }
       }
       if (Array.isArray(actions) && actions.length > 0) {
         const deferMusic = fromVoice && voiceChatRef.current && (ttsDrainingRef.current || ttsQueueRef.current.length > 0);
@@ -1151,6 +1157,7 @@ function App() {
       let preDuckUntil = 0;
       let activeTurnSeq = 0;
       let peakRmsInTurn = 0;
+      let triggerPeakRms = 0;
 
       const finishTurnCapture = async () => {
         if (!isCapturing) return;
@@ -1170,7 +1177,7 @@ function App() {
         updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
         try {
           const file = new File([blob], `voice-${Date.now()}.wav`, { type: "audio/wav" });
-          const res = await transcribeAudio(file, { language: currentSettings.sttLanguage, signal: sttAc.signal });
+          const res = await transcribeAudio(file, { language: voiceSettingsRef.current.sttLanguage, signal: sttAc.signal });
           if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
           const spoken = (res.text ?? "").trim();
           if (spoken) {
@@ -1189,14 +1196,15 @@ function App() {
         }
       };
 
-      const startTurnCapture = () => {
+      const startTurnCapture = (initialPeakRms = 0) => {
         if (isCapturing || !voiceChatRef.current) return;
         isCapturing = true;
         preDuckUntil = 0;
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
         activeTicksInTurn = speechTicks;
-        peakRmsInTurn = 0;
+        peakRmsInTurn = Math.max(triggerPeakRms, initialPeakRms);
+        triggerPeakRms = 0;
         activeTurnSeq = ++voiceTurnSeqRef.current;
         sttAbortRef.current?.abort();
         interruptVoiceReply();
@@ -1208,8 +1216,22 @@ function App() {
 
       voiceVadTimerRef.current = setInterval(() => {
         if (!voiceChatRef.current) return;
+        const speakerPlaying = Boolean(voiceAudioElRef.current);
+        const aiThinking = !speakerPlaying && (ttsDrainingRef.current || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current));
+        const aiBusy = speakerPlaying || aiThinking;
         if (voiceMutedRef.current) {
           voiceLevelRef.current = 0;
+          speechTicks = 0;
+          triggerPeakRms = 0;
+          if (isCapturing) {
+            isCapturing = false;
+            activeTicksInTurn = 0;
+            peakRmsInTurn = 0;
+            preRollRec.cancelCapture();
+            if (!speakerPlaying && !aiBusy) {
+              setVoicePhase("listening");
+            }
+          }
           return;
         }
         if (audioCtx.state === "suspended") {
@@ -1219,9 +1241,6 @@ function App() {
         let sum = 0;
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
-        const speakerPlaying = Boolean(voiceAudioElRef.current);
-        const aiThinking = !speakerPlaying && (ttsDrainingRef.current || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current));
-        const aiBusy = speakerPlaying || aiThinking;
         const musicPlaying = Boolean(chatAudioPlayerRef.current && !chatAudioPlayerRef.current.paused && !chatAudioPlayerRef.current.ended);
         voiceLevelRef.current = speakerPlaying ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !speakerPlaying && !aiBusy) {
@@ -1249,6 +1268,7 @@ function App() {
             preDuckUntil = performance.now() + 400;
           }
           speechTicks += 1;
+          if (rms > triggerPeakRms) triggerPeakRms = rms;
           lastVoiceAt = performance.now();
           if (isCapturing) {
             activeTicksInTurn += 1;
@@ -1256,10 +1276,11 @@ function App() {
           }
           if (speechTicks >= neededTicks) {
             if (aiBusy) interruptVoiceReply();
-            if (!isCapturing) startTurnCapture();
+            if (!isCapturing) startTurnCapture(rms);
           }
         } else {
           speechTicks = 0;
+          triggerPeakRms = 0;
           if (!isCapturing && !aiBusy && preDuckUntil > 0 && performance.now() >= preDuckUntil) {
             preDuckUntil = 0;
             applyMusicDucking(chatAudioPlayerRef.current, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);

@@ -7,7 +7,7 @@ export const defaultChatSettings = {
   useCatalog: true,
   catalogKinds: [...allCatalogKinds],
   useWebSearch: false,
-  sttLanguage: "vi",
+  sttLanguage: "auto",
   ttsModel: "",
   visionEnabled: true,
   addOns: []
@@ -20,7 +20,7 @@ export function normalizeSettings(raw) {
   const siteKey = typeof source.siteKey === "string" ? source.siteKey.trim().toLowerCase().slice(0, 64) : "";
   const useCatalog = typeof source.useCatalog === "boolean" ? source.useCatalog : true;
   const useWebSearch = typeof source.useWebSearch === "boolean" ? source.useWebSearch : false;
-  const sttLanguage = source.sttLanguage === "auto" || source.sttLanguage === "en" ? source.sttLanguage : "vi";
+  const sttLanguage = source.sttLanguage === "vi" || source.sttLanguage === "en" ? source.sttLanguage : "auto";
   const ttsModel = typeof source.ttsModel === "string" ? source.ttsModel.trim().slice(0, 120) : "";
   const visionEnabled = typeof source.visionEnabled === "boolean" ? source.visionEnabled : true;
   const validKinds = Array.isArray(source.catalogKinds)
@@ -431,9 +431,35 @@ export async function transcribeAudio(file, { language, prompt, signal } = {}) {
   return data;
 }
 
+const VIET_EXTENDED_RE = /[\u1EA0-\u1EF9đĐăĂơƠưƯ]/u;
+const ACCENTED_CHAR_RE = /[\u00C0-\u024F\u1E00-\u1EFF]/u;
+
 export function inferSpeechLanguage(text, preferredLanguage) {
-  const value = String(text ?? "");
-  if (/[\u00C0-\u024F\u1E00-\u1EFF]/u.test(value)) return "vi";
+  const value = String(text ?? "").trim();
+  if (!value) {
+    return preferredLanguage && preferredLanguage !== "auto" ? preferredLanguage : undefined;
+  }
+
+  const words = value.match(/\p{L}+/gu) ?? [];
+  let accentedWords = 0;
+  let strongVn = false;
+  for (const w of words) {
+    if (VIET_EXTENDED_RE.test(w)) {
+      strongVn = true;
+      accentedWords += 1;
+    } else if (ACCENTED_CHAR_RE.test(w)) {
+      accentedWords += 1;
+    }
+  }
+
+  if (accentedWords > 0 && words.length > 0) {
+    const ratio = accentedWords / words.length;
+    if ((words.length <= 4 && strongVn) || ratio >= 0.3) return "vi";
+  }
+
+  const asciiWords = words.filter(w => /^[A-Za-z]+$/.test(w));
+  const asciiLetters = asciiWords.reduce((sum, w) => sum + w.length, 0);
+  if (asciiWords.length >= 3 && asciiLetters >= 8) return "en";
   if (preferredLanguage && preferredLanguage !== "auto") return preferredLanguage;
   return undefined;
 }
@@ -491,9 +517,72 @@ export function stripMarkdownForSpeech(text) {
     .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/https?:\/\/\S+/g, " ")
+    .replace(/(^|\n)\s*(?:[-+*•]+|\d+[.)])\s+/g, "$1")
+    .replace(/[\p{Extended_Pictographic}\uFE0F]/gu, " ")
     .replace(/[*_~>#|]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+const SPEECH_ABBREV_RE = /(?:^|\s)(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|Tp|TP|U\.S|No|\d{1,2})\.$/;
+
+export function extractReadySpeechChunks(fullText, startOffset = 0, { flush = false, maxChunkChars = 1600 } = {}) {
+  const source = String(fullText ?? "");
+  const chunks = [];
+  let cursor = startOffset;
+
+  while (cursor < source.length) {
+    const remaining = source.slice(cursor);
+    if (!remaining.trim()) {
+      cursor = source.length;
+      break;
+    }
+
+    let cut = -1;
+    let newlinePos = remaining.indexOf("\n");
+    if (newlinePos >= 8) {
+      let end = newlinePos + 1;
+      while (end < remaining.length && (remaining[end] === "\n" || remaining[end] === " ")) end++;
+      cut = end;
+    } else {
+      for (let i = 8; i < remaining.length; i++) {
+        const ch = remaining[i];
+        if (ch !== "." && ch !== "!" && ch !== "?") continue;
+        const next = remaining[i + 1];
+        if (ch === "." && next && /\d/.test(next) && /\d/.test(remaining[i - 1] ?? "")) continue;
+        if (next && !/\s/.test(next)) continue;
+        if (!next && !flush) continue;
+        let end = i + 1;
+        while (end < remaining.length && (remaining[end] === "." || remaining[end] === "!" || remaining[end] === "?")) {
+          end++;
+        }
+        const candidate = remaining.slice(0, end).trimEnd();
+        if (ch === "." && SPEECH_ABBREV_RE.test(candidate)) continue;
+        while (end < remaining.length && /\s/.test(remaining[end])) end++;
+        cut = end;
+        break;
+      }
+    }
+
+    if (cut === -1 && flush) {
+      cut = remaining.length;
+    }
+    if (cut === -1) break;
+
+    let slice = remaining.slice(0, cut).trim();
+    cursor += cut;
+    if (!slice) continue;
+
+    while (slice.length > maxChunkChars) {
+      let splitAt = slice.lastIndexOf(" ", maxChunkChars);
+      if (splitAt < maxChunkChars * 0.5) splitAt = maxChunkChars;
+      chunks.push(slice.slice(0, splitAt).trim());
+      slice = slice.slice(splitAt).trim();
+    }
+    if (slice) chunks.push(slice);
+  }
+
+  return { chunks, nextOffset: cursor };
 }
 
 export async function streamReply(chat, userMessage, onDelta, signal, imageData, onStatus) {

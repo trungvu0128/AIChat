@@ -319,6 +319,9 @@ Check(viFromEnVoice.Model == "selfhosted-tts/vieneu-tts/NgocHuyen" && ttsHandler
 var viAsciiLocked = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("OK YouTube", Language: "vi"), default);
 Check(viAsciiLocked.Model == "selfhosted-tts/vieneu-tts/NgocHuyen",
     "GatewayTextToSpeechClient must not switch to englishModel when language is explicitly vi.");
+var enWithVnLoanword = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("What is a famous coffee shop in Đà Nẵng today?", Language: "auto"), default);
+Check(enWithVnLoanword.Model == "selfhosted-tts/kokoro/af_heart",
+    "GatewayTextToSpeechClient must keep English voice when an English sentence only mentions a Vietnamese name.");
 Console.WriteLine("Text-to-speech client passed.");
 
 string ddl = PostgresSchema.BuildDdl();
@@ -365,8 +368,11 @@ var badExpr = robotPlugin.SetExpression("unknown_mood").GetRawText();
 Check(badExpr.Contains("invalid_expression") && robotPlugin.Actions.Count == 3,
     "RobotPlugin must reject invalid expressions without queueing an action.");
 var robotPromptWithPlugin = composer.Compose(new PromptContext { Channel = PromptChannel.VoiceRobot, CatalogEnabled = false, RobotEnabled = true });
-Check(robotPromptWithPlugin.Contains("<domain_robot>") && robotPromptWithPlugin.Contains("Robot-PlayMusic") && !robotPromptWithPlugin.Contains("<domain_catalog>"),
-    "RobotPromptAddOn must inject robot rules cleanly without catalog rules.");
+Check(robotPromptWithPlugin.Contains("<domain_robot>")
+    && robotPromptWithPlugin.Contains("Robot-PlayMusic")
+    && robotPromptWithPlugin.Contains("matching the user's language")
+    && !robotPromptWithPlugin.Contains("<domain_catalog>"),
+    "RobotPromptAddOn must inject bilingual robot rules cleanly without catalog rules.");
 Console.WriteLine("Robot plugin and prompt isolation passed.");
 
 var csvData = CatalogData.ParseCsv("\uFEFFkind,sku,title,text,category,price,currency,availability,size,ram,warranty\n" +

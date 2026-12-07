@@ -47,7 +47,7 @@ public sealed class GatewayTextToSpeechClient(
             requestLanguage = null;
 
         string? effectiveLanguage = requestLanguage;
-        bool isVietnamese = ContainsVietnameseDiacritics(input);
+        bool isVietnamese = IsLikelyVietnamese(input);
         bool isAutoEnglish = false;
 
         if (isVietnamese)
@@ -112,17 +112,65 @@ public sealed class GatewayTextToSpeechClient(
         return false;
     }
 
-    public static bool IsLikelyEnglish(string text)
+    public static bool IsLikelyVietnamese(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        int asciiLetters = 0;
+        int totalWords = 0;
+        int accentedWords = 0;
+        bool hasStrongVietnameseChar = false;
+        bool inWord = false;
+        bool wordHasAccent = false;
+
         foreach (char c in text)
         {
-            // Any Vietnamese diacritic or non-ASCII letter immediately means non-pure-English.
-            if (c > 127 && char.IsLetter(c)) return false;
+            if (char.IsLetter(c))
+            {
+                if (!inWord)
+                {
+                    inWord = true;
+                    wordHasAccent = false;
+                    totalWords++;
+                }
+                if (IsVietnameseExtendedChar(c))
+                {
+                    hasStrongVietnameseChar = true;
+                    wordHasAccent = true;
+                }
+                else if (c is >= '\u00C0' and <= '\u024F')
+                {
+                    wordHasAccent = true;
+                }
+            }
+            else if (inWord)
+            {
+                if (wordHasAccent) accentedWords++;
+                inWord = false;
+            }
+        }
+        if (inWord && wordHasAccent) accentedWords++;
+
+        if (accentedWords == 0 || totalWords == 0) return false;
+        if (totalWords <= 4)
+            return hasStrongVietnameseChar || accentedWords * 100 >= totalWords * 30;
+        return accentedWords * 100 >= totalWords * 30;
+    }
+
+    private static bool IsVietnameseExtendedChar(char c) =>
+        (c >= '\u1EA0' && c <= '\u1EF9')
+        || c is 'đ' or 'Đ' or 'ă' or 'Ă' or 'ơ' or 'Ơ' or 'ư' or 'Ư';
+
+    public static bool IsLikelyEnglish(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || IsLikelyVietnamese(text)) return false;
+        int asciiLetters = 0;
+        int totalLetters = 0;
+        foreach (char c in text)
+        {
+            if (!char.IsLetter(c)) continue;
+            totalLetters++;
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) asciiLetters++;
         }
-        return asciiLetters >= 3;
+        return asciiLetters >= 3 && totalLetters > 0 && asciiLetters * 100 >= totalLetters * 70;
     }
 
     private async Task<SpeechSynthesisResult> SendSynthesizeAsync(

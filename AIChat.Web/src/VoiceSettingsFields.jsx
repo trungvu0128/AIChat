@@ -22,7 +22,7 @@ const TTS_PRESET_VALUES = new Set(TTS_VOICE_GROUPS.flatMap(g => g.options.map(o 
 
 export default function VoiceSettingsFields({
   capabilities,
-  sttLanguage = "vi",
+  sttLanguage = "auto",
   ttsModel = "",
   onChangeSttLanguage,
   onChangeTtsModel,
@@ -85,8 +85,8 @@ export default function VoiceSettingsFields({
     <select id={sttId} value={sttLanguage}
       disabled={disabled || !sttAvailable}
       onChange={event => onChangeSttLanguage(event.target.value)}>
+      <option value="auto">Tự động phát hiện VI/EN (auto)</option>
       <option value="vi">Tiếng Việt (vi)</option>
-      <option value="auto">Tự động phát hiện (auto)</option>
       <option value="en">Tiếng Anh (en)</option>
     </select>
 

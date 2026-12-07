@@ -8,7 +8,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { inferSpeechLanguage, streamReply, streamRobotReply, synthesizeSpeech, visibleAssistantText } from "../AIChat.Web/src/chat-api.js";
+import {
+  extractReadySpeechChunks,
+  inferSpeechLanguage,
+  streamReply,
+  streamRobotReply,
+  stripMarkdownForSpeech,
+  synthesizeSpeech,
+  visibleAssistantText
+} from "../AIChat.Web/src/chat-api.js";
 import { quoteDraftFromMessage } from "../AIChat.Web/src/quote-draft.js";
 import {
   MUSIC_DUCK_LISTENING,
@@ -16,6 +24,7 @@ import {
   MUSIC_DUCK_SPEAKING,
   applyMusicDucking,
   computeMusicDuckRatio,
+  formatReminderSpeech,
   recordUserMusicVolume
 } from "../AIChat.Web/src/robot-helpers.js";
 
@@ -794,4 +803,21 @@ test("music ducking computes layered ratios, updates element volume directly, an
 
   applyMusicDucking(el, MUSIC_DUCK_RECORDING, baseRef.current);
   assert.ok(Math.abs(el.volume - 0.5 * MUSIC_DUCK_RECORDING) < 1e-9);
+});
+test("bilingual speech helpers detect EN/VI cleanly, split sentences safely, and format reminder speech", () => {
+  assert.equal(inferSpeechLanguage("Bitcoin is trading around forty seven thousand dollars today.", "vi"), "en");
+  assert.equal(inferSpeechLanguage("What is a famous coffee shop in Đà Nẵng today?", "auto"), "en");
+  assert.equal(inferSpeechLanguage("Let's grab a café latte today!", "auto"), "en");
+  assert.equal(inferSpeechLanguage("Chào bạn, hôm nay trời đẹp quá!", "auto"), "vi");
+  assert.equal(inferSpeechLanguage("OK YouTube", "vi"), "vi");
+
+  assert.equal(stripMarkdownForSpeech("✅ **Giá vàng** hôm nay: `3.5` triệu\n- Xem tại https://example.com"), "Giá vàng hôm nay: 3.5 triệu Xem tại");
+
+  const split = extractReadySpeechChunks("Dr. Smith said gold is 3.5% higher. Want to hear more?", 0, { flush: false });
+  assert.deepEqual(split.chunks, ["Dr. Smith said gold is 3.5% higher."]);
+  const flushed = extractReadySpeechChunks("Dr. Smith said gold is 3.5% higher. Want to hear more?", split.nextOffset, { flush: true });
+  assert.deepEqual(flushed.chunks, ["Want to hear more?"]);
+
+  assert.equal(formatReminderSpeech("Stretch my shoulders", "auto"), "Reminder: Stretch my shoulders");
+  assert.equal(formatReminderSpeech("Uống nước ấm", "auto"), "Đã đến giờ nhắc nhở: Uống nước ấm");
 });

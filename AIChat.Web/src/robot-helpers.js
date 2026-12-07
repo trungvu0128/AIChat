@@ -1,3 +1,5 @@
+import { inferSpeechLanguage } from "./chat-api.js";
+
 const REMINDERS_STORAGE_KEY = "aichat_reminders_v1";
 const ROBOT_WEB_SEARCH_STORAGE_KEY = "aichat.robot.webSearch.v1";
 const ROBOT_STT_LANGUAGE_STORAGE_KEY = "aichat.robot.sttLanguage.v1";
@@ -20,17 +22,27 @@ export function saveRobotWebSearch(enabled) {
 export function loadRobotSttLanguage() {
   try {
     const val = localStorage.getItem(ROBOT_STT_LANGUAGE_STORAGE_KEY);
-    return val === "auto" || val === "en" ? val : "vi";
+    return val === "vi" || val === "en" ? val : "auto";
   } catch {
-    return "vi";
+    return "auto";
   }
 }
 
 export function saveRobotSttLanguage(language) {
   try {
-    const val = language === "auto" || language === "en" ? language : "vi";
+    const val = language === "vi" || language === "en" ? language : "auto";
     localStorage.setItem(ROBOT_STT_LANGUAGE_STORAGE_KEY, val);
   } catch { /* Ignore storage quota errors. */ }
+}
+
+export function formatReminderSpeech(label, preferredLanguage = "auto") {
+  const cleanLabel = String(label ?? "").trim() || "Reminder";
+  const detected = inferSpeechLanguage(cleanLabel, preferredLanguage);
+  if (detected === "en") return `Reminder: ${cleanLabel}`;
+  if (detected === "vi") return `Đã đến giờ nhắc nhở: ${cleanLabel}`;
+  return /[A-Za-z]{2,}/.test(cleanLabel)
+    ? `Reminder: ${cleanLabel}`
+    : `Đã đến giờ nhắc nhở: ${cleanLabel}`;
 }
 
 export function loadRobotTtsModel() {
