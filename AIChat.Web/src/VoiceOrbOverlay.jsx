@@ -24,6 +24,24 @@ const STT_LANG_OPTIONS = [
   { value: "en", label: "EN" }
 ];
 
+function sourceHost(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
+function formatMiniPrice(product) {
+  if (Number.isFinite(product?.price?.amount) && /^[A-Z]{3}$/.test(product.price.currency)) {
+    return new Intl.NumberFormat("vi-VN", { style: "currency", currency: product.price.currency }).format(product.price.amount);
+  }
+  if (product?.priceVnd) {
+    return new Intl.NumberFormat("vi-VN", { style: "currency", currency: "VND" }).format(product.priceVnd);
+  }
+  return "";
+}
+
 export default function VoiceOrbOverlay({
   open,
   phase = "listening",
@@ -35,8 +53,12 @@ export default function VoiceOrbOverlay({
   userText = "",
   assistantText = "",
   music = null,
+  sources = [],
+  products = [],
+  onSelectProduct = null,
   sttLanguage = "auto",
   onChangeSttLanguage = null,
+  onOpenVoicePicker = null,
   reminderAlert = null,
   onDismissReminder = null,
   onToggleMute,
@@ -122,6 +144,17 @@ export default function VoiceOrbOverlay({
             ))}
           </div>
         )}
+        {onOpenVoicePicker && (
+          <button
+            type="button"
+            className="voice-orb-top-btn voice-orb-gear"
+            aria-label={isEn ? "Switch AI voice" : "Đổi giọng AI"}
+            title={isEn ? "Switch AI voice" : "Đổi giọng AI"}
+            onClick={onOpenVoicePicker}
+          >
+            ⚙
+          </button>
+        )}
         <button
           type="button"
           className="voice-orb-top-btn"
@@ -157,6 +190,50 @@ export default function VoiceOrbOverlay({
           {userText && <p className="voice-orb-user">{isEn ? "You:" : "Bạn:"} {userText}</p>}
           {assistantText && <p className="voice-orb-reply">{assistantText}</p>}
         </div>
+
+        {(sources.length > 0 || products.length > 0) && (
+          <div className="voice-orb-extras">
+            {sources.length > 0 && (
+              <div className="voice-orb-sources" aria-label={isEn ? "Sources" : "Nguồn tham khảo"}>
+                {sources.slice(0, 3).map(src => {
+                  const isHttp = /^https?:\/\//i.test(src?.url ?? "");
+                  const label = (isHttp && sourceHost(src.url)) || src?.title;
+                  return isHttp ? (
+                    <a key={src.id ?? src.url} className="voice-orb-source-pill" href={src.url} target="_blank" rel="noreferrer" title={src.title}>
+                      🌐 {label}
+                    </a>
+                  ) : (
+                    <span key={src.id ?? label} className="voice-orb-source-pill">{label}</span>
+                  );
+                })}
+              </div>
+            )}
+            {products.length > 0 && (
+              <div className="voice-orb-products">
+                {products.slice(0, 2).map(prod => {
+                  const priceLabel = formatMiniPrice(prod);
+                  return (
+                    <div key={prod.sku || prod.title} className="voice-orb-product-card">
+                      {prod.imageUrl && (
+                        <img className="voice-orb-product-img" src={prod.imageUrl} alt={prod.title}
+                          referrerPolicy="no-referrer" onError={e => { e.currentTarget.hidden = true; }} />
+                      )}
+                      <div className="voice-orb-product-info">
+                        <strong>{prod.title}</strong>
+                        {priceLabel && <span>{priceLabel}</span>}
+                      </div>
+                      {onSelectProduct && (
+                        <button type="button" className="voice-orb-product-btn" onClick={() => onSelectProduct(prod)}>
+                          {isEn ? "Quote" : "Báo giá"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {reminderAlert && (

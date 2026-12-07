@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchTtsVoices, synthesizeSpeech } from "./chat-api";
+import { loadSkipVoicePicker, saveSkipVoicePicker } from "./robot-helpers";
 import { TTS_VOICE_GROUPS, getCachedColabVoices, setCachedColabVoices } from "./VoiceSettingsFields";
 
 const PRESET_DESCRIPTIONS = {
-  "edge-tts/vi-VN-HoaiMyNeural": { name: "Hoài My", subtitle: "Nữ · Rõ ràng, tự nhiên (Tiếng Việt)", lang: "vi" },
-  "edge-tts/vi-VN-NamMinhNeural": { name: "Nam Minh", subtitle: "Nam · Trầm ấm, rõ ràng (Tiếng Việt)", lang: "vi" },
-  "edge-tts/en-US-AriaNeural": { name: "Aria", subtitle: "Female · Clear and friendly (English)", lang: "en" },
-  "google-tts/vi": { name: "Chị Google", subtitle: "Nữ · Nhanh gọn (Tiếng Việt)", lang: "vi" },
-  "selfhosted-tts/vieneu-tts": { name: "VieNeu Mặc định", subtitle: "Giọng Việt tự nhiên (Modal GPU)", lang: "vi" }
+  "edge-tts/vi-VN-HoaiMyNeural": { name: "Hoài My", subtitle: "Nhanh (~1s) · Nữ, tự nhiên (Tiếng Việt)", lang: "vi" },
+  "edge-tts/vi-VN-NamMinhNeural": { name: "Nam Minh", subtitle: "Nhanh (~1s) · Nam, trầm ấm (Tiếng Việt)", lang: "vi" },
+  "edge-tts/en-US-AriaNeural": { name: "Aria", subtitle: "Fast (~1s) · Clear & friendly (English)", lang: "en" },
+  "google-tts/vi": { name: "Chị Google", subtitle: "Nhanh (~1s) · Nữ (Tiếng Việt)", lang: "vi" },
+  "selfhosted-tts/vieneu-tts": { name: "VieNeu Mặc định", subtitle: "Tự nhiên · Giọng Việt (Modal GPU)", lang: "vi" }
 };
 
 function shortNameFromModel(model) {
@@ -79,14 +80,21 @@ export default function VoicePickerModal({
   onConfirm
 }) {
   const [colabVoices, setColabVoices] = useState(() => getCachedColabVoices() ?? []);
+  const [filterLang, setFilterLang] = useState("all");
+  const [skipNext, setSkipNext] = useState(() => loadSkipVoicePicker());
   const [index, setIndex] = useState(0);
   const [previewState, setPreviewState] = useState("idle"); // idle | loading | playing | error
   const previewAbortRef = useRef(null);
   const previewAudioRef = useRef(null);
 
-  const voices = useMemo(
+  const allVoices = useMemo(
     () => buildVoiceCatalog(capabilities, colabVoices, currentModel),
     [capabilities, colabVoices, currentModel]
+  );
+
+  const voices = useMemo(
+    () => filterLang === "all" ? allVoices : allVoices.filter(v => v.lang === filterLang),
+    [allVoices, filterLang]
   );
 
   function stopPreview() {
@@ -149,7 +157,9 @@ export default function VoicePickerModal({
       stopPreview();
       return undefined;
     }
-    const found = voices.findIndex(v => v.value === (currentModel || ""));
+    setFilterLang("all");
+    setSkipNext(loadSkipVoicePicker());
+    const found = allVoices.findIndex(v => v.value === (currentModel || ""));
     setIndex(found >= 0 ? found : 0);
 
     if (getCachedColabVoices() === null && capabilities?.ttsAvailable !== false) {
@@ -168,8 +178,8 @@ export default function VoicePickerModal({
     return () => stopPreview();
   }, [open]);
 
-  const safeIndex = Math.max(0, Math.min(voices.length - 1, index));
-  const activeVoice = voices[safeIndex] ?? voices[0];
+  const safeIndex = Math.max(0, Math.min(Math.max(0, voices.length - 1), index));
+  const activeVoice = voices[safeIndex] ?? allVoices[0];
 
   function selectOffset(delta) {
     if (voices.length === 0) return;
@@ -208,6 +218,9 @@ export default function VoicePickerModal({
     dotEnd = dotStart + maxDots;
   }
   const visibleDots = voices.slice(dotStart, dotEnd);
+  const filterOptions = isEn
+    ? [{ value: "all", label: "All" }, { value: "vi", label: "Vietnamese" }, { value: "en", label: "English" }]
+    : [{ value: "all", label: "Tất cả" }, { value: "vi", label: "Tiếng Việt" }, { value: "en", label: "Tiếng Anh" }];
 
   return (
     <div
@@ -240,9 +253,26 @@ export default function VoicePickerModal({
         </h2>
         <p className="voice-picker-sub">
           {isEn
-            ? "Pick a voice before talking · You can change this in Settings later."
-            : "Chọn giọng trước khi bắt đầu · Có thể đổi lại trong Tùy chỉnh."}
+            ? "Pick a voice before talking · Tap ⚙ anytime to switch."
+            : "Chọn giọng trước khi bắt đầu · Đổi lại bất cứ lúc nào."}
         </p>
+
+        <div className="voice-picker-filters" role="group" aria-label={isEn ? "Filter voices by language" : "Lọc giọng theo ngôn ngữ"}>
+          {filterOptions.map(opt => (
+            <button
+              key={opt.value}
+              type="button"
+              className={`voice-picker-filter-btn${filterLang === opt.value ? " active" : ""}`}
+              aria-pressed={filterLang === opt.value}
+              onClick={() => {
+                setFilterLang(opt.value);
+                setIndex(0);
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
 
         <div className="voice-picker-stage">
           <button
@@ -313,11 +343,25 @@ export default function VoicePickerModal({
           )}
         </div>
 
+        <label className="voice-picker-remember">
+          <input
+            type="checkbox"
+            checked={skipNext}
+            onChange={event => {
+              const checked = event.target.checked;
+              setSkipNext(checked);
+              saveSkipVoicePicker(checked);
+            }}
+          />
+          <span>{isEn ? "Don't ask again next time" : "Không hỏi lại lần sau"}</span>
+        </label>
+
         <button
           type="button"
           className="voice-picker-cta"
           onClick={() => {
             stopPreview();
+            saveSkipVoicePicker(skipNext);
             onConfirm?.(activeVoice.value);
           }}
         >

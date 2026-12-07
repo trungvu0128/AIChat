@@ -228,7 +228,7 @@ public sealed class GatewayTextToSpeechClient(
         string? englishModel = string.Equals(rawEnglish?.Trim(), "none", StringComparison.OrdinalIgnoreCase)
             ? null
             : CatalogData.Clean(rawEnglish)
-                ?? (model.Contains("vieneu", StringComparison.OrdinalIgnoreCase) ? "edge-tts/en-US-AriaNeural" : null);
+                ?? (!IsEnglishVoiceModel(model) ? "edge-tts/en-US-AriaNeural" : null);
 
         return new GatewayTextToSpeechClient(
             httpClient,

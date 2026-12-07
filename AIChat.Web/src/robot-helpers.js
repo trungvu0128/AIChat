@@ -4,6 +4,7 @@ const REMINDERS_STORAGE_KEY = "aichat_reminders_v1";
 const ROBOT_WEB_SEARCH_STORAGE_KEY = "aichat.robot.webSearch.v1";
 const ROBOT_STT_LANGUAGE_STORAGE_KEY = "aichat.robot.sttLanguage.v1";
 const ROBOT_TTS_MODEL_STORAGE_KEY = "aichat.robot.ttsModel.v1";
+const VOICE_SKIP_PICKER_STORAGE_KEY = "aichat.voice.skipPicker.v1";
 
 export function loadRobotWebSearch() {
   try {
@@ -57,6 +58,20 @@ export function loadRobotTtsModel() {
 export function saveRobotTtsModel(model) {
   try {
     localStorage.setItem(ROBOT_TTS_MODEL_STORAGE_KEY, typeof model === "string" ? model.trim().slice(0, 120) : "");
+  } catch { /* Ignore storage quota errors. */ }
+}
+
+export function loadSkipVoicePicker() {
+  try {
+    return localStorage.getItem(VOICE_SKIP_PICKER_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveSkipVoicePicker(skip) {
+  try {
+    localStorage.setItem(VOICE_SKIP_PICKER_STORAGE_KEY, skip ? "true" : "false");
   } catch { /* Ignore storage quota errors. */ }
 }
 

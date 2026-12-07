@@ -41,6 +41,7 @@ import {
   formatReminderSpeech,
   isTypingTarget,
   loadSavedReminders,
+  loadSkipVoicePicker,
   parseMusicAction,
   playChimeBell,
   recordUserMusicVolume,
@@ -289,6 +290,7 @@ function App() {
   const chatPttSendRef = useRef(false);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceCaption, setVoiceCaption] = useState({ user: "", assistant: "" });
+  const [voiceExtras, setVoiceExtras] = useState({ sources: [], products: [] });
   const [toolsOpen, setToolsOpen] = useState(false);
   const [historySearchOpen, setHistorySearchOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
@@ -683,6 +685,7 @@ function App() {
     if (fromVoice) {
       setVoicePhase("thinking");
       setVoiceCaption({ user: text, assistant: "" });
+      setVoiceExtras({ sources: [], products: [] });
     }
     const controller = new AbortController();
     requests.current.set(chat.id, controller);
@@ -782,6 +785,9 @@ function App() {
         }
       }
       const assistantMessage = { role: "assistant", text: finalVisible, images, products, sources, elapsedMs, sentAt: new Date().toISOString() };
+      if (fromVoice && voiceChatRef.current) {
+        setVoiceExtras({ sources: sources ?? [], products: products ?? [] });
+      }
       const persistedChat = {
         ...chat,
         updatedAt: user.sentAt,
@@ -1051,6 +1057,7 @@ function App() {
     setVoicePhase("listening");
     voiceLevelRef.current = 0;
     setVoiceCaption({ user: "", assistant: "" });
+    setVoiceExtras({ sources: [], products: [] });
     voiceTurnSeqRef.current += 1;
     sttAbortRef.current?.abort();
     sttAbortRef.current = null;
@@ -1133,6 +1140,7 @@ function App() {
       setVoiceMuted(false);
       setVoicePhase("listening");
       setVoiceCaption({ user: "", assistant: "" });
+      setVoiceExtras({ sources: [], products: [] });
       setVoiceChatActive(true);
       applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_LISTENING, chatMusicBaseVolRef.current);
       updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
@@ -1289,7 +1297,7 @@ function App() {
           }
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
+            if (now - lastVoiceAt >= 580 && now - speechStartAt >= 280) {
               finishTurnCapture();
             }
           }
@@ -1704,7 +1712,7 @@ function App() {
                 aria-label={voiceChatActive ? "Tắt nói chuyện với AI" : "Nói chuyện với AI"}
                 title={capabilities && (!capabilities.sttAvailable || !capabilities.ttsAvailable) ? "Cần bật STT và TTS trên backend" : voiceChatActive ? "Nhấn để kết thúc cuộc hội thoại" : "Nói chuyện với AI (chọn giọng & trò chuyện)"}
                 onClick={() => {
-                  if (voiceChatRef.current) {
+                  if (voiceChatRef.current || loadSkipVoicePicker()) {
                     toggleVoiceChat();
                   } else {
                     warmupVoiceEngine();
@@ -1801,10 +1809,20 @@ function App() {
       statusText={status}
       userText={voiceCaption.user}
       assistantText={voiceCaption.assistant}
+      sources={voiceExtras.sources}
+      products={voiceExtras.products}
+      onSelectProduct={prod => {
+        stopVoiceChat();
+        setQuote({ products: [prod], trigger: document.activeElement });
+      }}
       sttLanguage={currentSettings.sttLanguage}
       onChangeSttLanguage={lang => {
         voiceSettingsRef.current = { ...voiceSettingsRef.current, sttLanguage: lang };
         updateField("settings", { ...currentSettings, sttLanguage: lang });
+      }}
+      onOpenVoicePicker={() => {
+        warmupVoiceEngine();
+        setVoicePickerOpen(true);
       }}
       reminderAlert={chatReminderAlert}
       onDismissReminder={() => setChatReminderAlert(null)}
@@ -1853,7 +1871,7 @@ function App() {
         voiceSettingsRef.current = { ...voiceSettingsRef.current, ttsModel: selectedModel };
         updateField("settings", { ...currentSettings, ttsModel: selectedModel });
         setVoicePickerOpen(false);
-        toggleVoiceChat();
+        if (!voiceChatRef.current) toggleVoiceChat();
       }}
     />
   </div>;

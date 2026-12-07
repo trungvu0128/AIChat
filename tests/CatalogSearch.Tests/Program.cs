@@ -324,6 +324,12 @@ Check(viAsciiLocked.Model == "selfhosted-tts/vieneu-tts/NgocHuyen",
 var enWithVnLoanword = await bilingualTts.SynthesizeAsync(new SpeechSynthesisRequest("What is a famous coffee shop in Đà Nẵng today?", Language: "auto"), default);
 Check(enWithVnLoanword.Model == "selfhosted-tts/kokoro/af_heart",
     "GatewayTextToSpeechClient must keep English voice when an English sentence only mentions a Vietnamese name.");
+Environment.SetEnvironmentVariable("AICHAT_TTS_MODEL", "edge-tts/vi-VN-HoaiMyNeural");
+Environment.SetEnvironmentVariable("AICHAT_TTS_ENGLISH_MODEL", null);
+var edgeBilingualTts = GatewayTextToSpeechClient.TryCreate(ttsHttp)!;
+Check(edgeBilingualTts.EnglishModel == "edge-tts/en-US-AriaNeural",
+    "TryCreate must enable EnglishModel for Vietnamese Edge TTS voices as well as VieNeu-TTS.");
+Environment.SetEnvironmentVariable("AICHAT_TTS_MODEL", null);
 Console.WriteLine("Text-to-speech client passed.");
 
 string ddl = PostgresSchema.BuildDdl();

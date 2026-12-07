@@ -31,6 +31,7 @@ import {
   loadRobotTtsModel,
   loadRobotWebSearch,
   loadSavedReminders,
+  loadSkipVoicePicker,
   parseMusicAction,
   playChimeBell,
   recordUserMusicVolume,
@@ -111,6 +112,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVoiceLevelRef = useRef(0);
   const [robotVoiceMuted, setRobotVoiceMuted] = useState(false);
   const [robotVoiceCaption, setRobotVoiceCaption] = useState({ user: "", assistant: "" });
+  const [robotVoiceSources, setRobotVoiceSources] = useState([]);
   const [robotMusic, setRobotMusic] = useState(null);
   const [robotMusicQueue, setRobotMusicQueue] = useState([]);
   const [robotMusicIndex, setRobotMusicIndex] = useState(0);
@@ -545,6 +547,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotVoicePhase("listening");
     robotVoiceLevelRef.current = 0;
     setRobotVoiceCaption({ user: "", assistant: "" });
+    setRobotVoiceSources([]);
     robotVoiceSeqRef.current += 1;
     robotVoiceSttAbortRef.current?.abort();
     robotVoiceSttAbortRef.current = null;
@@ -588,6 +591,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setMessages(nextHistory);
     setRobotVoicePhase("thinking");
     setRobotVoiceCaption({ user: trimmed, assistant: "" });
+    setRobotVoiceSources([]);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -627,6 +631,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }
       ]);
       setRobotVoiceCaption({ user: trimmed, assistant: res.text });
+      setRobotVoiceSources(res.sources ?? []);
       if (canSpeak) {
         const { chunks } = extractReadySpeechChunks(res.text, spokenOffset, { flush: true });
         for (const chunk of chunks) {
@@ -685,6 +690,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       setRobotVoicePhase("listening");
       setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
       setRobotVoiceCaption({ user: "", assistant: "" });
+      setRobotVoiceSources([]);
       setRobotVoiceOpen(true);
       applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_LISTENING, robotMusicBaseVolRef.current);
 
@@ -848,7 +854,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           }
           if (isCapturing) {
             const now = performance.now();
-            if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
+            if (now - lastVoiceAt >= 580 && now - speechStartAt >= 280) {
               finishCapture();
             }
           }
@@ -1119,8 +1125,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   className="chip primary"
                   disabled={capabilities !== null && (!capabilities.sttAvailable || !capabilities.ttsAvailable)}
                   onClick={() => {
-                    warmupVoiceEngine();
-                    setRobotVoicePickerOpen(true);
+                    if (loadSkipVoicePicker()) {
+                      startRobotVoiceMode();
+                    } else {
+                      warmupVoiceEngine();
+                      setRobotVoicePickerOpen(true);
+                    }
                   }}
                 >
                   Chế độ trò chuyện
@@ -1560,10 +1570,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         statusText={robotVoiceStatus}
         userText={robotVoiceCaption.user}
         assistantText={robotVoiceCaption.assistant}
+        sources={robotVoiceSources}
         sttLanguage={robotSttLanguage}
         onChangeSttLanguage={lang => {
           robotSttLanguageRef.current = lang;
           setRobotSttLanguage(lang);
+        }}
+        onOpenVoicePicker={() => {
+          warmupVoiceEngine();
+          setRobotVoicePickerOpen(true);
         }}
         reminderAlert={reminderAlert}
         onDismissReminder={() => setReminderAlert(null)}
@@ -1610,7 +1625,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           robotTtsModelRef.current = selectedModel;
           setRobotTtsModel(selectedModel);
           setRobotVoicePickerOpen(false);
-          startRobotVoiceMode();
+          if (!robotVoiceRef.current) startRobotVoiceMode();
         }}
       />
     </div>
