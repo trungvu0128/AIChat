@@ -1150,10 +1150,11 @@ function App() {
       let noiseFloor = 0.008;
       let preDuckUntil = 0;
       let activeTurnSeq = 0;
+      let peakRmsInTurn = 0;
 
       const finishTurnCapture = async () => {
         if (!isCapturing) return;
-        const hadEnoughSpeech = activeTicksInTurn >= 2;
+        const hadEnoughSpeech = activeTicksInTurn >= 2 && peakRmsInTurn >= 0.018;
         const turnSeq = activeTurnSeq;
         isCapturing = false;
         const blob = preRollRec.stopCapture();
@@ -1195,6 +1196,7 @@ function App() {
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
         activeTicksInTurn = speechTicks;
+        peakRmsInTurn = 0;
         activeTurnSeq = ++voiceTurnSeqRef.current;
         sttAbortRef.current?.abort();
         interruptVoiceReply();
@@ -1218,7 +1220,8 @@ function App() {
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const speakerPlaying = Boolean(voiceAudioElRef.current);
-        const aiBusy = ttsDrainingRef.current || speakerPlaying || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current);
+        const aiThinking = !speakerPlaying && (ttsDrainingRef.current || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current));
+        const aiBusy = speakerPlaying || aiThinking;
         const musicPlaying = Boolean(chatAudioPlayerRef.current && !chatAudioPlayerRef.current.paused && !chatAudioPlayerRef.current.ended);
         voiceLevelRef.current = speakerPlaying ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !speakerPlaying && !aiBusy) {
@@ -1234,20 +1237,23 @@ function App() {
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
         const inEchoGrace = speakerPlaying && performance.now() - voicePlayStartedAtRef.current < 400;
         const threshold = speakerPlaying
-          ? Math.max(0.072, listenThreshold * 3.2)
-          : aiBusy
-            ? Math.max(0.055, listenThreshold * 2.5)
+          ? Math.max(0.075, listenThreshold * 3.2)
+          : aiThinking
+            ? Math.max(0.11, listenThreshold * 4.5)
             : listenThreshold;
-        const neededTicks = (speakerPlaying || aiBusy) ? 5 : 2;
+        const neededTicks = aiThinking ? 8 : speakerPlaying ? 5 : 2;
 
         if (!inEchoGrace && rms > threshold) {
-          if (!isCapturing) {
+          if (!isCapturing && !aiThinking) {
             applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
             preDuckUntil = performance.now() + 400;
           }
           speechTicks += 1;
           lastVoiceAt = performance.now();
-          if (isCapturing) activeTicksInTurn += 1;
+          if (isCapturing) {
+            activeTicksInTurn += 1;
+            if (rms > peakRmsInTurn) peakRmsInTurn = rms;
+          }
           if (speechTicks >= neededTicks) {
             if (aiBusy) interruptVoiceReply();
             if (!isCapturing) startTurnCapture();

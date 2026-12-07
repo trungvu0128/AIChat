@@ -609,10 +609,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       let noiseFloor = 0.008;
       let preDuckUntil = 0;
       let activeTurnSeq = 0;
+      let peakRmsInTurn = 0;
 
       const finishCapture = async () => {
         if (!isCapturing) return;
-        const okTicks = activeTicks >= 2;
+        const okTicks = activeTicks >= 2 && peakRmsInTurn >= 0.018;
         const turnSeq = activeTurnSeq;
         isCapturing = false;
         const blob = preRollRec.stopCapture();
@@ -654,6 +655,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
         activeTicks = speechTicks;
+        peakRmsInTurn = 0;
         activeTurnSeq = ++robotVoiceSeqRef.current;
         robotVoiceSttAbortRef.current?.abort();
         stopRobotSpeech();
@@ -678,7 +680,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         const playing = robotSpeakingRef.current;
-        const aiBusy = playing || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
+        const aiThinking = !playing && (Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current));
+        const aiBusy = playing || aiThinking;
         const musicPlaying = Boolean(robotAudioPlayerRef.current && !robotAudioPlayerRef.current.paused && !robotAudioPlayerRef.current.ended);
         robotVoiceLevelRef.current = playing ? 0.6 : Math.min(1, rms * 10);
         if (!isCapturing && !playing && !aiBusy && rms < (musicPlaying ? 0.045 : 0.03)) {
@@ -688,20 +691,23 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
           : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
         const threshold = playing
-          ? Math.max(0.072, listenThreshold * 3.2)
-          : aiBusy
-            ? Math.max(0.055, listenThreshold * 2.5)
+          ? Math.max(0.075, listenThreshold * 3.2)
+          : aiThinking
+            ? Math.max(0.11, listenThreshold * 4.5)
             : listenThreshold;
-        const needed = (playing || aiBusy) ? 5 : 2;
+        const needed = aiThinking ? 8 : playing ? 5 : 2;
 
         if (rms > threshold) {
-          if (!isCapturing) {
+          if (!isCapturing && !aiThinking) {
             applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
             preDuckUntil = performance.now() + 400;
           }
           speechTicks += 1;
           lastVoiceAt = performance.now();
-          if (isCapturing) activeTicks += 1;
+          if (isCapturing) {
+            activeTicks += 1;
+            if (rms > peakRmsInTurn) peakRmsInTurn = rms;
+          }
           if (speechTicks >= needed) {
             if (aiBusy) {
               stopRobotSpeech();
