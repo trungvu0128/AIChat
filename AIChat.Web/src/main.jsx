@@ -34,6 +34,7 @@ import {
   MUSIC_DUCK_SPEAKING,
   applyMusicDucking,
   computeMusicDuckRatio,
+  createPreRollRecorder,
   formatCountdown,
   isTypingTarget,
   loadSavedReminders,
@@ -1050,8 +1051,8 @@ function App() {
       voiceVadTimerRef.current = null;
     }
     try {
-      if (voiceRecorderRef.current?.state === "recording") voiceRecorderRef.current.stop();
-    } catch { /* Ignore stop errors. */ }
+      voiceRecorderRef.current?.dispose?.();
+    } catch { /* Ignore recorder dispose errors. */ }
     voiceRecorderRef.current = null;
     if (voiceStreamRef.current) {
       voiceStreamRef.current.getTracks().forEach(track => track.stop());
@@ -1091,7 +1092,7 @@ function App() {
       return;
     }
     if (recording) recorderRef.current?.stop();
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    if (!navigator.mediaDevices?.getUserMedia || !(window.AudioContext || window.webkitAudioContext)) {
       updateSession(sessionKey, { status: "Trình duyệt chưa hỗ trợ ghi âm micro." });
       return;
     }
@@ -1135,8 +1136,11 @@ function App() {
       analyser.fftSize = 1024;
       source.connect(analyser);
       const samples = new Float32Array(analyser.fftSize);
-      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
-        .find(type => MediaRecorder.isTypeSupported(type));
+      const preRollRec = createPreRollRecorder(audioCtx, source, {
+        preRollMs: 650,
+        isMuted: () => voiceMutedRef.current
+      });
+      voiceRecorderRef.current = preRollRec;
 
       let speechTicks = 0;
       let isCapturing = false;
@@ -1145,6 +1149,44 @@ function App() {
       let activeTicksInTurn = 0;
       let noiseFloor = 0.008;
       let preDuckUntil = 0;
+      let activeTurnSeq = 0;
+
+      const finishTurnCapture = async () => {
+        if (!isCapturing) return;
+        const hadEnoughSpeech = activeTicksInTurn >= 2;
+        const turnSeq = activeTurnSeq;
+        isCapturing = false;
+        const blob = preRollRec.stopCapture();
+        if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
+        if (!hadEnoughSpeech || !blob || blob.size < 4000) {
+          setVoicePhase("listening");
+          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+          return;
+        }
+        setVoicePhase("thinking");
+        const sttAc = new AbortController();
+        sttAbortRef.current = sttAc;
+        updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
+        try {
+          const file = new File([blob], `voice-${Date.now()}.wav`, { type: "audio/wav" });
+          const res = await transcribeAudio(file, { language: currentSettings.sttLanguage, signal: sttAc.signal });
+          if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
+          const spoken = (res.text ?? "").trim();
+          if (spoken) {
+            await sendMessageRef.current?.(spoken, { fromVoice: true, detectedLanguage: res.language });
+          } else {
+            setVoicePhase("listening");
+            updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
+          }
+        } catch (err) {
+          if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
+            setVoicePhase("listening");
+            updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
+          }
+        } finally {
+          if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
+        }
+      };
 
       const startTurnCapture = () => {
         if (isCapturing || !voiceChatRef.current) return;
@@ -1153,47 +1195,11 @@ function App() {
         speechStartAt = performance.now();
         lastVoiceAt = speechStartAt;
         activeTicksInTurn = speechTicks;
-        const turnSeq = ++voiceTurnSeqRef.current;
+        activeTurnSeq = ++voiceTurnSeqRef.current;
         sttAbortRef.current?.abort();
         interruptVoiceReply();
         applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
-        const chunks = [];
-        const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-        voiceRecorderRef.current = rec;
-        rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
-        rec.onstop = async () => {
-          const hadEnoughSpeech = activeTicksInTurn >= 2;
-          isCapturing = false;
-          if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
-          const type = rec.mimeType || "audio/webm";
-          const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
-          const blob = new Blob(chunks, { type });
-          if (!hadEnoughSpeech || blob.size < 800) {
-            updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
-            return;
-          }
-          const sttAc = new AbortController();
-          sttAbortRef.current = sttAc;
-          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
-          try {
-            const file = new File([blob], `voice-${Date.now()}.${ext}`, { type });
-            const res = await transcribeAudio(file, { language: currentSettings.sttLanguage, signal: sttAc.signal });
-            if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
-            const spoken = (res.text ?? "").trim();
-            if (spoken) {
-              await sendMessageRef.current?.(spoken, { fromVoice: true, detectedLanguage: res.language });
-            } else {
-              updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
-            }
-          } catch (err) {
-            if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
-              updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
-            }
-          } finally {
-            if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
-          }
-        };
-        rec.start(100);
+        preRollRec.startCapture();
         setVoicePhase("recording");
         updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
       };
@@ -1255,12 +1261,7 @@ function App() {
           if (isCapturing) {
             const now = performance.now();
             if (now - lastVoiceAt >= 750 && now - speechStartAt >= 320) {
-              try {
-                if (voiceRecorderRef.current?.state === "recording") {
-                  setVoicePhase("thinking");
-                  voiceRecorderRef.current.stop();
-                }
-              } catch { isCapturing = false; }
+              finishTurnCapture();
             }
           }
         }

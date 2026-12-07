@@ -265,3 +265,152 @@ export function isTypingTarget(target) {
   const tag = target.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
+
+function encodeWav16k(chunks, totalSamples, inputRate, targetRate) {
+  const merged = new Float32Array(totalSamples);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  let pcmSource = merged;
+  let outLen = totalSamples;
+  if (inputRate !== targetRate && totalSamples > 0) {
+    outLen = Math.max(1, Math.round(totalSamples * targetRate / inputRate));
+    const resampled = new Float32Array(outLen);
+    const ratio = inputRate / targetRate;
+    for (let i = 0; i < outLen; i++) {
+      const srcIdx = i * ratio;
+      const i0 = Math.floor(srcIdx);
+      const i1 = Math.min(totalSamples - 1, i0 + 1);
+      const frac = srcIdx - i0;
+      resampled[i] = merged[i0] + (merged[i1] - merged[i0]) * frac;
+    }
+    pcmSource = resampled;
+  }
+
+  const buffer = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buffer);
+  const writeStr = (pos, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, outLen * 2, true);
+
+  let dataPos = 44;
+  for (let i = 0; i < outLen; i++) {
+    const sample = Math.max(-1, Math.min(1, pcmSource[i]));
+    view.setInt16(dataPos, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    dataPos += 2;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+/**
+ * Continuously buffers recent microphone PCM audio so that speech captured right
+ * before VAD onset (and MediaRecorder startup delay) is preserved at the start
+ * of each voice utterance.
+ */
+export function createPreRollRecorder(audioCtx, sourceNode, options = {}) {
+  const {
+    preRollMs = 650,
+    maxDurationMs = 30000,
+    targetSampleRate = 16000,
+    isMuted = null
+  } = options;
+
+  const sampleRate = audioCtx.sampleRate || 48000;
+  const maxPreRollSamples = Math.ceil(sampleRate * preRollMs / 1000);
+  const maxActiveSamples = Math.ceil(sampleRate * maxDurationMs / 1000);
+
+  const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+  const silentGain = audioCtx.createGain();
+  silentGain.gain.value = 0;
+  sourceNode.connect(processor);
+  processor.connect(silentGain);
+  silentGain.connect(audioCtx.destination);
+
+  let preRollChunks = [];
+  let preRollSamples = 0;
+  let activeChunks = [];
+  let activeSamples = 0;
+  let capturing = false;
+  let disposed = false;
+
+  processor.onaudioprocess = ev => {
+    if (disposed) return;
+    if (typeof isMuted === "function" && isMuted()) {
+      if (!capturing) {
+        preRollChunks.length = 0;
+        preRollSamples = 0;
+      }
+      return;
+    }
+    const input = ev.inputBuffer.getChannelData(0);
+    const chunk = new Float32Array(input);
+    if (capturing) {
+      if (activeSamples < maxActiveSamples) {
+        activeChunks.push(chunk);
+        activeSamples += chunk.length;
+      }
+    } else {
+      preRollChunks.push(chunk);
+      preRollSamples += chunk.length;
+      while (preRollChunks.length > 0 && preRollSamples - preRollChunks[0].length >= maxPreRollSamples) {
+        const shifted = preRollChunks.shift();
+        preRollSamples -= shifted.length;
+      }
+    }
+  };
+
+  return {
+    startCapture() {
+      if (disposed || capturing) return;
+      activeChunks = preRollChunks;
+      activeSamples = preRollSamples;
+      preRollChunks = [];
+      preRollSamples = 0;
+      capturing = true;
+    },
+    stopCapture() {
+      if (!capturing) return null;
+      capturing = false;
+      const chunks = activeChunks;
+      const samples = activeSamples;
+      activeChunks = [];
+      activeSamples = 0;
+      if (samples === 0) return null;
+      return encodeWav16k(chunks, samples, audioCtx.sampleRate || 48000, targetSampleRate);
+    },
+    cancelCapture() {
+      capturing = false;
+      activeChunks = [];
+      activeSamples = 0;
+    },
+    isCapturing() {
+      return capturing;
+    },
+    dispose() {
+      disposed = true;
+      capturing = false;
+      processor.onaudioprocess = null;
+      try { sourceNode.disconnect(processor); } catch { /* Ignore disconnect errors. */ }
+      try { processor.disconnect(); } catch { /* Ignore disconnect errors. */ }
+      try { silentGain.disconnect(); } catch { /* Ignore disconnect errors. */ }
+      preRollChunks = [];
+      activeChunks = [];
+    }
+  };
+}
