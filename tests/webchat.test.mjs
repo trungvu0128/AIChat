@@ -34,6 +34,7 @@ import {
 } from "../AIChat.Web/src/robot-helpers.js";
 import {
   FULL_DUPLEX_MIC_CONSTRAINTS,
+  preloadVoiceVad,
   PTT_MIC_CONSTRAINTS
 } from "../AIChat.Web/src/voice-vad.js";
 
@@ -946,4 +947,6 @@ test("voice VAD mic constraints and Float32 16kHz WAV encoder", async () => {
 
   const resampled = encodeFloat32Wav16k(new Float32Array(4800), 48000);
   assert.equal(resampled.size, 44 + 1600 * 2);
+
+  await assert.doesNotReject(() => preloadVoiceVad());
 });

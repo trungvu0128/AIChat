@@ -33,13 +33,40 @@ const SILERO_VAD_OPTIONS = {
   model: "v5",
   baseAssetPath: "/vad/",
   onnxWASMBasePath: "/vad/",
-  positiveSpeechThreshold: 0.6,
-  negativeSpeechThreshold: 0.42,
-  redemptionMs: 750,
-  preSpeechPadMs: 320,
-  minSpeechMs: 224,
+  positiveSpeechThreshold: 0.45,
+  negativeSpeechThreshold: 0.30,
+  redemptionMs: 800,
+  preSpeechPadMs: 360,
+  minSpeechMs: 128,
   submitUserSpeechOnPause: false
 };
+
+let vadPreloadPromise = null;
+
+/**
+ * Idempotently preloads @ricky0123/vad-web and its ONNX/WASM/Worklet assets into browser cache
+ * so opening Voice Conversation Mode starts listening without a multi-second cold-fetch delay.
+ */
+export function preloadVoiceVad() {
+  if (typeof window === "undefined") return Promise.resolve();
+  if (vadPreloadPromise) return vadPreloadPromise;
+  vadPreloadPromise = (async () => {
+    try {
+      await import("@ricky0123/vad-web");
+      if (typeof fetch === "function") {
+        await Promise.allSettled([
+          fetch("/vad/silero_vad_v5.onnx", { cache: "force-cache" }),
+          fetch("/vad/vad.worklet.bundle.min.js", { cache: "force-cache" }),
+          fetch("/vad/ort-wasm-simd-threaded.mjs", { cache: "force-cache" }),
+          fetch("/vad/ort-wasm-simd-threaded.wasm", { cache: "force-cache" })
+        ]);
+      }
+    } catch {
+      /* Ignore preload failures; createVoiceSession handles runtime fallback cleanly. */
+    }
+  })();
+  return vadPreloadPromise;
+}
 
 function computeFrameRms(samples) {
   if (!samples || samples.length === 0) return 0;
@@ -234,6 +261,8 @@ export async function createVoiceSession(stream, callbacks = {}) {
   let softDucked = false;
   let hardInterrupted = false;
   let realSpeechActive = false;
+  let deferredSpeechStart = false;
+  let bargeInStrongFrames = 0;
   let flushing = false;
   let suppressedByMuteOrGrace = false;
 
@@ -258,23 +287,58 @@ export async function createVoiceSession(stream, callbacks = {}) {
           ort.env.wasm.numThreads = 1;
         }
       },
-      onFrameProcessed: (_probs, frame) => {
+      onFrameProcessed: (probs, frame) => {
         if (disposed) return;
         if (typeof isMuted === "function" && isMuted()) {
+          bargeInStrongFrames = 0;
           onLevel?.(0);
           return;
         }
         const state = getAudioState?.() ?? {};
-        if (state.isAssistantPlaying) {
-          onLevel?.(0.6);
+        const isPlaying = Boolean(state.isAssistantPlaying);
+        if (!isPlaying) {
+          bargeInStrongFrames = 0;
+          if (deferredSpeechStart && !realSpeechActive && !suppressedByMuteOrGrace) {
+            deferredSpeechStart = false;
+            realSpeechActive = true;
+            onSpeechStart?.();
+          }
+          onLevel?.(Math.min(1, computeFrameRms(frame) * 10));
           return;
         }
-        onLevel?.(Math.min(1, computeFrameRms(frame) * 10));
+
+        onLevel?.(0.6);
+        const playStartedAt = Number(state.playStartedAt) || 0;
+        const withinEchoGrace = playStartedAt > 0 && performance.now() - playStartedAt < ECHO_GRACE_MS;
+        if (withinEchoGrace) {
+          bargeInStrongFrames = 0;
+          return;
+        }
+
+        const speechProb = Number(probs?.isSpeech) || 0;
+        if (speechProb >= 0.65) {
+          bargeInStrongFrames += 1;
+          if (bargeInStrongFrames >= 2 && !softDucked && !hardInterrupted) {
+            softDucked = true;
+            onSoftDuck?.();
+          }
+          if (bargeInStrongFrames >= 6 && !hardInterrupted && !suppressedByMuteOrGrace) {
+            softDucked = false;
+            deferredSpeechStart = false;
+            hardInterrupted = true;
+            realSpeechActive = true;
+            onHardInterrupt?.();
+            onSpeechStart?.();
+          }
+        } else if (speechProb < 0.45) {
+          bargeInStrongFrames = 0;
+        }
       },
       onSpeechStart: () => {
         if (disposed) return;
         hardInterrupted = false;
         realSpeechActive = false;
+        deferredSpeechStart = false;
         softDucked = false;
         suppressedByMuteOrGrace = Boolean(typeof isMuted === "function" && isMuted());
         if (suppressedByMuteOrGrace) return;
@@ -305,12 +369,27 @@ export async function createVoiceSession(stream, callbacks = {}) {
         const state = getAudioState?.() ?? {};
         const isPlaying = Boolean(state.isAssistantPlaying);
 
-        if (isPlaying || softDucked) {
+        if (isPlaying) {
+          if (bargeInStrongFrames >= 6 && !hardInterrupted) {
+            softDucked = false;
+            deferredSpeechStart = false;
+            hardInterrupted = true;
+            realSpeechActive = true;
+            onHardInterrupt?.();
+            onSpeechStart?.();
+          } else if (!hardInterrupted) {
+            deferredSpeechStart = true;
+          }
+          return;
+        }
+
+        if (softDucked) {
           softDucked = false;
           hardInterrupted = true;
           onHardInterrupt?.();
         }
 
+        deferredSpeechStart = false;
         realSpeechActive = true;
         onSpeechStart?.();
       },
@@ -319,6 +398,8 @@ export async function createVoiceSession(stream, callbacks = {}) {
         const wasSuppressed = suppressedByMuteOrGrace;
         suppressedByMuteOrGrace = false;
         realSpeechActive = false;
+        deferredSpeechStart = false;
+        bargeInStrongFrames = 0;
         if (softDucked && !hardInterrupted) {
           softDucked = false;
           onDuckRestore?.();
@@ -333,12 +414,14 @@ export async function createVoiceSession(stream, callbacks = {}) {
         const wasSuppressed = suppressedByMuteOrGrace;
         const wasFlushing = flushing;
         realSpeechActive = false;
+        deferredSpeechStart = false;
+        bargeInStrongFrames = 0;
         suppressedByMuteOrGrace = false;
         softDucked = false;
         hardInterrupted = false;
         flushing = false;
 
-        if (wasSuppressed || (!wasReal && !wasFlushing) || !audioFloat32 || audioFloat32.length < 3200) {
+        if (wasSuppressed || (!wasReal && !wasFlushing) || !audioFloat32 || audioFloat32.length < 2400) {
           if (!wasSuppressed) onSpeechMisfire?.();
           return;
         }
@@ -357,6 +440,10 @@ export async function createVoiceSession(stream, callbacks = {}) {
         audioContext.close().catch(() => {});
       }
       return { engine: "silero", flushCapture() {}, async dispose() {} };
+    }
+
+    if (audioContext && audioContext.state === "suspended") {
+      await audioContext.resume().catch(() => {});
     }
 
     return {

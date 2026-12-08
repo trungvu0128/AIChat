@@ -46,6 +46,7 @@ import {
 import {
   createVoiceSession,
   FULL_DUPLEX_MIC_CONSTRAINTS,
+  preloadVoiceVad,
   PTT_MIC_CONSTRAINTS
 } from "./voice-vad";
 
@@ -679,6 +680,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     unlockMusicAudioContext();
     unlockMediaElement(robotAudioPlayerRef.current);
     warmupVoiceEngine();
+    preloadVoiceVad();
     if (!navigator.mediaDevices?.getUserMedia || !(window.AudioContext || window.webkitAudioContext)) {
       setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
       return;
@@ -702,8 +704,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotVoiceRef.current = true;
       robotVoiceMutedRef.current = false;
       setRobotVoiceMuted(false);
-      setRobotVoicePhase("listening");
-      setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
+      setRobotVoicePhase("thinking");
+      setRobotVoiceStatus("Đang khởi động bộ nhận diện giọng nói…");
       setRobotVoiceCaption({ user: "", assistant: "" });
       setRobotVoiceSources([]);
       setRobotVoiceOpen(true);
@@ -802,6 +804,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotFinishCaptureRef.current = () => {
         vadSession.flushCapture();
       };
+      setRobotVoicePhase("listening");
+      setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
     } catch {
       stopRobotVoiceMode();
       setError("Không mở được micro cho chế độ trò chuyện.");
@@ -1117,6 +1121,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                       unlockMusicAudioContext();
                       unlockMediaElement(robotAudioPlayerRef.current);
                       warmupVoiceEngine();
+                      preloadVoiceVad();
                       setRobotVoicePickerOpen(true);
                     }
                   }}
@@ -1617,6 +1622,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }}
         onOpenVoicePicker={() => {
           warmupVoiceEngine();
+          preloadVoiceVad();
           setRobotVoicePickerOpen(true);
         }}
         reminderAlert={reminderAlert}

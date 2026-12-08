@@ -189,6 +189,10 @@ internal static class WebChat
                     ContentTypeProvider = contentTypes,
                     OnPrepareResponse = async ctx =>
                     {
+                        if (ctx.Context.Request.Path.StartsWithSegments("/vad", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ctx.Context.Response.Headers["Cache-Control"] = "public, max-age=604800, immutable";
+                        }
                         if (string.Equals(ctx.Context.Request.Path.Value, "/widget.html", StringComparison.OrdinalIgnoreCase))
                         {
                             string? siteKey = CatalogData.Clean(ctx.Context.Request.Query["siteKey"].ToString());

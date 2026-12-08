@@ -53,6 +53,7 @@ import {
 import {
   createVoiceSession,
   FULL_DUPLEX_MIC_CONSTRAINTS,
+  preloadVoiceVad,
   PTT_MIC_CONSTRAINTS
 } from "./voice-vad";
 import { ProductCards, QuoteDialog } from "./ProductCards";
@@ -1168,6 +1169,7 @@ function App() {
     unlockMusicAudioContext();
     unlockMediaElement(chatAudioPlayerRef.current);
     warmupVoiceEngine();
+    preloadVoiceVad();
     // Unlock a reusable Audio element synchronously inside the user gesture for mobile/browser autoplay.
     if (!voicePlayerRef.current) voicePlayerRef.current = new Audio();
     try {
@@ -1188,12 +1190,12 @@ function App() {
       voiceChatRef.current = true;
       voiceMutedRef.current = false;
       setVoiceMuted(false);
-      setVoicePhase("listening");
+      setVoicePhase("thinking");
       setVoiceCaption({ user: "", assistant: "" });
       setVoiceExtras({ sources: [], products: [] });
       setVoiceChatActive(true);
       applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_LISTENING, chatMusicBaseVolRef.current);
-      updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
+      updateSession(targetSession, { status: "Đang khởi động bộ nhận diện giọng nói…" });
 
       if (!audioCtx) throw new Error("AudioContext unavailable");
       if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
@@ -1288,6 +1290,8 @@ function App() {
       voiceFinishCaptureRef.current = () => {
         vadSession.flushCapture();
       };
+      setVoicePhase("listening");
+      updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
     } catch (error) {
       stopVoiceChat();
       updateSession(targetSession, {
@@ -1754,6 +1758,7 @@ function App() {
                     unlockMusicAudioContext();
                     unlockMediaElement(chatAudioPlayerRef.current);
                     warmupVoiceEngine();
+                    preloadVoiceVad();
                     setVoicePickerOpen(true);
                   }
                 }}>
@@ -1860,6 +1865,7 @@ function App() {
       }}
       onOpenVoicePicker={() => {
         warmupVoiceEngine();
+        preloadVoiceVad();
         setVoicePickerOpen(true);
       }}
       reminderAlert={chatReminderAlert}
