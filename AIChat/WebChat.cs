@@ -1406,9 +1406,10 @@ internal static class WebChat
         {
             var cause = ex.GetBaseException();
             loggers.CreateLogger("AIChat.STT").LogWarning(
-                "Speech transcription failed. HTTP={Status} Cause={Cause}",
+                "Speech transcription failed. HTTP={Status} Cause={Cause} Message={Message}",
                 (ex as HttpRequestException)?.StatusCode,
-                cause is SocketException socket ? socket.SocketErrorCode.ToString() : cause.GetType().Name);
+                cause is SocketException socket ? socket.SocketErrorCode.ToString() : cause.GetType().Name,
+                ex.Message);
             return Results.Json(new { error = "Dịch vụ nhận diện giọng nói (STT) chưa trả kết quả. Hãy thử lại." },
                 statusCode: StatusCodes.Status502BadGateway);
         }

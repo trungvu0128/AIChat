@@ -88,14 +88,16 @@ public sealed class GatewaySpeechToTextClient(
                 endpoint, apiKey, model, audioBytes, fileName, request.ContentType, language, request.Prompt, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested
-            && (ex is HttpRequestException or JsonException or InvalidDataException)
+            && (ex is HttpRequestException or JsonException or InvalidDataException or OperationCanceledException)
             && fallbackEndpoint is not null
-            && fallbackEndpoint != endpoint)
+            && (fallbackEndpoint != endpoint
+                || !string.Equals(CatalogData.Clean(fallbackModel) ?? "groq/whisper-large-v3-turbo", model, StringComparison.OrdinalIgnoreCase)))
         {
+            string resolvedFallbackModel = CatalogData.Clean(fallbackModel) ?? "groq/whisper-large-v3-turbo";
             return await SendTranscribeAsync(
                 fallbackEndpoint,
                 fallbackApiKey ?? apiKey,
-                CatalogData.Clean(fallbackModel) ?? "groq/whisper-large-v3-turbo",
+                resolvedFallbackModel,
                 audioBytes,
                 fileName,
                 request.ContentType,
@@ -152,7 +154,16 @@ public sealed class GatewaySpeechToTextClient(
             httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", targetApiKey);
 
         using var response = await httpClient.SendAsync(httpRequest, linked.Token);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            string body = "";
+            try { body = await response.Content.ReadAsStringAsync(linked.Token); } catch { }
+            string snippet = body.Length > 240 ? body[..240] : body;
+            throw new HttpRequestException(
+                $"STT gateway returned {(int)response.StatusCode} for {targetModel}: {snippet}",
+                null,
+                response.StatusCode);
+        }
 
         var payload = await response.Content.ReadFromJsonAsync<TranscriptionPayload>(linked.Token)
             ?? throw new InvalidDataException("Gateway returned an empty transcription payload.");
@@ -201,14 +212,20 @@ public sealed class GatewaySpeechToTextClient(
         string model = CatalogData.Clean(AppSettings.Get("Stt:Model", "AICHAT_STT_MODEL")) ?? "deepgram/nova-3";
         string? defaultLanguage = CatalogData.Clean(AppSettings.Get("Stt:Language", "AICHAT_STT_LANGUAGE")) ?? "vi";
         string gatewayApiKey = AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey") ?? "local";
-        string apiKey = AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY", "AICHAT_STT_KEY")
-            ?? AppSettings.Get("WebSearch:ApiKey", "AICHAT_WEB_SEARCH_API_KEY")
-            ?? gatewayApiKey;
+        bool usingCustomEndpoint = endpoint != gatewaySttEndpoint;
+        string apiKey = usingCustomEndpoint
+            ? (AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY", "AICHAT_STT_KEY")
+                ?? AppSettings.Get("WebSearch:ApiKey", "AICHAT_WEB_SEARCH_API_KEY")
+                ?? gatewayApiKey)
+            : gatewayApiKey;
 
-        Uri? fallbackEndpoint = !string.IsNullOrWhiteSpace(configuredEndpoint) && endpoint != gatewaySttEndpoint
+        string? rawFallback = AppSettings.Get("Stt:FallbackModel", "AICHAT_STT_FALLBACK_MODEL");
+        string fallbackModel = CatalogData.Clean(rawFallback) ?? "groq/whisper-large-v3-turbo";
+        bool fallbackDisabled = string.Equals(rawFallback?.Trim(), "none", StringComparison.OrdinalIgnoreCase);
+        Uri? fallbackEndpoint = !fallbackDisabled
+            && (usingCustomEndpoint || !string.Equals(fallbackModel, model, StringComparison.OrdinalIgnoreCase))
             ? gatewaySttEndpoint
             : null;
-        string fallbackModel = CatalogData.Clean(AppSettings.Get("Stt:FallbackModel", "AICHAT_STT_FALLBACK_MODEL")) ?? "groq/whisper-large-v3-turbo";
 
         string timeoutRaw = AppSettings.Get("Stt:TimeoutSeconds", "AICHAT_STT_TIMEOUT_SECONDS") ?? "45";
         if (!int.TryParse(timeoutRaw, out int timeoutSeconds) || timeoutSeconds is < 1 or > 120)

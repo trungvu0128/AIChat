@@ -292,9 +292,33 @@ await sttClient.TranscribeAsync(new SpeechTranscriptionRequest(audioStream2, "au
 Check(!sttHandler.LastBody.Contains("name=\"language\"") && !sttHandler.LastBody.Contains("name=language"),
     "Language 'auto' must omit explicit language parameter so Whisper auto-detects.");
 Environment.SetEnvironmentVariable("AICHAT_STT_MODEL", null);
-var defaultSttClient = GatewaySpeechToTextClient.TryCreate(sttHttp)!;
-Check(defaultSttClient.Model == "deepgram/nova-3",
-    "GatewaySpeechToTextClient.TryCreate must default to deepgram/nova-3 when env var is unset.");
+string? prevApiKey = Environment.GetEnvironmentVariable("AICHAT_API_KEY");
+string? prevSttKey = Environment.GetEnvironmentVariable("AICHAT_STT_KEY");
+string? prevSttEp = Environment.GetEnvironmentVariable("AICHAT_STT_ENDPOINT");
+try
+{
+    Environment.SetEnvironmentVariable("AICHAT_STT_ENDPOINT", null);
+    Environment.SetEnvironmentVariable("AICHAT_API_KEY", "gateway-9router-key");
+    Environment.SetEnvironmentVariable("AICHAT_STT_KEY", "stale-modal-key");
+    var defaultSttClient = GatewaySpeechToTextClient.TryCreate(sttHttp)!;
+    Check(defaultSttClient.Model == "deepgram/nova-3",
+        "GatewaySpeechToTextClient.TryCreate must default to deepgram/nova-3 when env var is unset.");
+
+    sttHandler.FailFirst = true;
+    await using var audioStream3 = new MemoryStream([1, 2, 3, 4]);
+    var fallbackSttRes = await defaultSttClient.TranscribeAsync(
+        new SpeechTranscriptionRequest(audioStream3, "fallback.wav", "audio/wav"), default);
+    Check(fallbackSttRes.Model == "groq/whisper-large-v3-turbo"
+        && sttHandler.LastBody.Contains("groq/whisper-large-v3-turbo")
+        && sttHandler.LastAuth == "Bearer gateway-9router-key",
+        "GatewaySpeechToTextClient must send AICHAT_API_KEY to 9router and fall back from deepgram/nova-3 to groq/whisper-large-v3-turbo.");
+}
+finally
+{
+    Environment.SetEnvironmentVariable("AICHAT_API_KEY", prevApiKey);
+    Environment.SetEnvironmentVariable("AICHAT_STT_KEY", prevSttKey);
+    Environment.SetEnvironmentVariable("AICHAT_STT_ENDPOINT", prevSttEp);
+}
 Console.WriteLine("Speech-to-text client passed.");
 
 var ttsHandler = new FakeTtsHandler();
@@ -590,10 +614,21 @@ sealed class FakeTtsHandler : HttpMessageHandler
 sealed class FakeSttHandler : HttpMessageHandler
 {
     public string LastBody { get; private set; } = "";
+    public string? LastAuth { get; private set; }
+    public bool FailFirst { get; set; }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         LastBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+        LastAuth = request.Headers.Authorization?.ToString();
+        if (FailFirst)
+        {
+            FailFirst = false;
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway)
+            {
+                Content = new StringContent("""{"error":"upstream failed"}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        }
         return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
             Content = new StringContent("""{"text":"  Xin chào trợ lý  ","language":"vi"}""", System.Text.Encoding.UTF8, "application/json")
