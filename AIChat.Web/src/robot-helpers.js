@@ -432,6 +432,15 @@ function encodeWav16k(chunks, totalSamples, inputRate, targetRate) {
 }
 
 /**
+ * Encodes a mono Float32Array PCM buffer at `inputRate` Hz into a 16kHz 16-bit PCM WAV Blob.
+ */
+export function encodeFloat32Wav16k(samples, inputRate = 16000) {
+  if (!samples || samples.length === 0) return null;
+  const chunk = samples instanceof Float32Array ? samples : new Float32Array(samples);
+  return encodeWav16k([chunk], chunk.length, inputRate, 16000);
+}
+
+/**
  * Continuously buffers recent microphone PCM audio so that speech captured right
  * before VAD onset (and MediaRecorder startup delay) is preserved at the start
  * of each voice utterance.

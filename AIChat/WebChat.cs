@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -177,10 +178,15 @@ internal static class WebChat
             if (staticRoot is not null)
             {
                 var fileProvider = new PhysicalFileProvider(staticRoot);
+                var contentTypes = new FileExtensionContentTypeProvider();
+                contentTypes.Mappings[".onnx"] = "application/octet-stream";
+                contentTypes.Mappings[".wasm"] = "application/wasm";
+                contentTypes.Mappings[".mjs"] = "text/javascript";
                 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
                 app.UseStaticFiles(new StaticFileOptions
                 {
                     FileProvider = fileProvider,
+                    ContentTypeProvider = contentTypes,
                     OnPrepareResponse = async ctx =>
                     {
                         if (string.Equals(ctx.Context.Request.Path.Value, "/widget.html", StringComparison.OrdinalIgnoreCase))

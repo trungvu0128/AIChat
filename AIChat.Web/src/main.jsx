@@ -37,7 +37,6 @@ import {
   VOICE_CUE_ECHO_GRACE_MS,
   applyMusicDucking,
   computeMusicDuckRatio,
-  createPreRollRecorder,
   formatCountdown,
   formatReminderSpeech,
   isTypingTarget,
@@ -48,10 +47,14 @@ import {
   playRecordingCue,
   recordUserMusicVolume,
   saveReminders,
-  shouldFinishVoiceTurn,
   unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
+import {
+  createVoiceSession,
+  FULL_DUPLEX_MIC_CONSTRAINTS,
+  PTT_MIC_CONSTRAINTS
+} from "./voice-vad";
 import { ProductCards, QuoteDialog } from "./ProductCards";
 import { isSupportedImage, readImage } from "./image-file";
 import { quoteDraftFromMessage } from "./quote-draft";
@@ -307,8 +310,7 @@ function App() {
   const voiceMutedRef = useRef(false);
   const voiceStreamRef = useRef(null);
   const voiceAudioCtxRef = useRef(null);
-  const voiceVadTimerRef = useRef(null);
-  const voiceRecorderRef = useRef(null);
+  const voiceVadSessionRef = useRef(null);
   const voiceAudioElRef = useRef(null);
   const voicePlayerRef = useRef(null);
   const voicePlayStartedAtRef = useRef(0);
@@ -920,9 +922,7 @@ function App() {
     setMicStarting(true);
     applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
+      const stream = await navigator.mediaDevices.getUserMedia(PTT_MIC_CONSTRAINTS);
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
         .find(type => MediaRecorder.isTypeSupported(type));
       const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
@@ -1046,6 +1046,7 @@ function App() {
           audio.onerror = () => finish(new Error("Không phát được audio TTS trên trình duyệt."));
           audio.onpause = () => { if (audio.ended || ttsGenRef.current !== gen) finish(); };
           audio.src = url;
+          audio.volume = 1;
           voicePlayStartedAtRef.current = performance.now();
           setVoicePhase("speaking");
           applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
@@ -1109,21 +1110,23 @@ function App() {
     voiceFinishCaptureRef.current = null;
     sttAbortRef.current?.abort();
     sttAbortRef.current = null;
-    if (voiceVadTimerRef.current) {
-      clearInterval(voiceVadTimerRef.current);
-      voiceVadTimerRef.current = null;
+    if (voiceVadSessionRef.current) {
+      const session = voiceVadSessionRef.current;
+      voiceVadSessionRef.current = null;
+      session.dispose?.().catch(() => {});
     }
-    try {
-      voiceRecorderRef.current?.dispose?.();
-    } catch { /* Ignore recorder dispose errors. */ }
-    voiceRecorderRef.current = null;
     if (voiceStreamRef.current) {
       voiceStreamRef.current.getTracks().forEach(track => track.stop());
       voiceStreamRef.current = null;
     }
     if (voiceAudioCtxRef.current) {
-      voiceAudioCtxRef.current.close().catch(() => {});
+      if (voiceAudioCtxRef.current.state !== "closed") {
+        voiceAudioCtxRef.current.close().catch(() => {});
+      }
       voiceAudioCtxRef.current = null;
+    }
+    if (voicePlayerRef.current) {
+      voicePlayerRef.current.volume = 1;
     }
     interruptVoiceReply();
     if (pendingChatMusicRef.current) {
@@ -1180,9 +1183,7 @@ function App() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
+      const stream = await navigator.mediaDevices.getUserMedia(FULL_DUPLEX_MIC_CONSTRAINTS);
       voiceStreamRef.current = stream;
       voiceChatRef.current = true;
       voiceMutedRef.current = false;
@@ -1196,170 +1197,97 @@ function App() {
 
       if (!audioCtx) throw new Error("AudioContext unavailable");
       if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      source.connect(analyser);
-      const samples = new Float32Array(analyser.fftSize);
-      const preRollRec = createPreRollRecorder(audioCtx, source, {
-        preRollMs: 650,
-        isMuted: () => voiceMutedRef.current
-      });
-      voiceRecorderRef.current = preRollRec;
 
-      let speechTicks = 0;
-      let isCapturing = false;
-      let speechStartAt = 0;
-      let lastVoiceAt = 0;
-      let activeTicksInTurn = 0;
-      let noiseFloor = 0.008;
-      let preDuckUntil = 0;
       let cueEchoGraceUntil = 0;
-      let activeTurnSeq = 0;
-      let peakRmsInTurn = 0;
-      let triggerPeakRms = 0;
 
-      const finishTurnCapture = async () => {
-        if (!isCapturing) return;
-        const hadEnoughSpeech = activeTicksInTurn >= 2 && peakRmsInTurn >= 0.018;
-        const turnSeq = activeTurnSeq;
-        isCapturing = false;
-        const blob = preRollRec.stopCapture();
-        if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
-        if (!hadEnoughSpeech || !blob || blob.size < 4000) {
-          setVoicePhase("listening");
-          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
-          return;
-        }
-        playRecordingCue("end");
-        cueEchoGraceUntil = performance.now() + VOICE_CUE_ECHO_GRACE_MS;
-        setVoicePhase("thinking");
-        const sttAc = new AbortController();
-        sttAbortRef.current = sttAc;
-        updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
-        try {
-          const file = new File([blob], `voice-${Date.now()}.wav`, { type: "audio/wav" });
-          const res = await transcribeAudio(file, { language: voiceSettingsRef.current.sttLanguage, signal: sttAc.signal });
-          if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
-          const spoken = (res.text ?? "").trim();
-          if (spoken) {
-            await sendMessageRef.current?.(spoken, { fromVoice: true, detectedLanguage: res.language });
-          } else {
+      const vadSession = await createVoiceSession(stream, {
+        audioContext: audioCtx,
+        getAudioState: () => ({
+          isAssistantPlaying: Boolean(voiceAudioElRef.current) || ttsDrainingRef.current,
+          playStartedAt: voicePlayStartedAtRef.current,
+          cueEchoGraceUntil
+        }),
+        isMuted: () => voiceMutedRef.current,
+        onLevel: level => {
+          voiceLevelRef.current = level;
+        },
+        onSoftDuck: () => {
+          if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 0.15;
+          applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
+        },
+        onDuckRestore: () => {
+          if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 1;
+          const targetRatio = voiceAudioElRef.current ? MUSIC_DUCK_SPEAKING : chatMusicDuckRatioRef.current;
+          applyMusicDucking(chatAudioPlayerRef.current, targetRatio, chatMusicBaseVolRef.current);
+        },
+        onHardInterrupt: () => {
+          if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 1;
+          sttAbortRef.current?.abort();
+          interruptVoiceReply();
+        },
+        onSpeechStart: () => {
+          if (!voiceChatRef.current) return;
+          voiceTurnSeqRef.current += 1;
+          applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
+          playRecordingCue("start");
+          setVoicePhase("recording");
+          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
+        },
+        onSpeechMisfire: () => {
+          if (!voiceChatRef.current) return;
+          const activeTarget = voiceSessionRef.current ?? targetSession;
+          const isBusy = Boolean(voiceAudioElRef.current) || ttsDrainingRef.current
+            || requests.current.has(activeTarget) || Boolean(sttAbortRef.current);
+          if (!isBusy) {
             setVoicePhase("listening");
-            updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
-          }
-        } catch (err) {
-          if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
-            setVoicePhase("listening");
-            updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
-          }
-        } finally {
-          if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
-        }
-      };
-      voiceFinishCaptureRef.current = finishTurnCapture;
-
-      const startTurnCapture = (initialPeakRms = 0) => {
-        if (isCapturing || !voiceChatRef.current) return;
-        isCapturing = true;
-        preDuckUntil = 0;
-        speechStartAt = performance.now();
-        lastVoiceAt = speechStartAt;
-        activeTicksInTurn = speechTicks;
-        peakRmsInTurn = Math.max(triggerPeakRms, initialPeakRms);
-        triggerPeakRms = 0;
-        activeTurnSeq = ++voiceTurnSeqRef.current;
-        sttAbortRef.current?.abort();
-        interruptVoiceReply();
-        applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
-        preRollRec.startCapture();
-        playRecordingCue("start");
-        setVoicePhase("recording");
-        updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nghe bạn nói…" });
-      };
-
-      voiceVadTimerRef.current = setInterval(() => {
-        if (!voiceChatRef.current) return;
-        const speakerPlaying = Boolean(voiceAudioElRef.current);
-        const aiThinking = !speakerPlaying && (ttsDrainingRef.current || requests.current.has(voiceSessionRef.current ?? targetSession) || Boolean(sttAbortRef.current));
-        const aiBusy = speakerPlaying || aiThinking;
-        if (voiceMutedRef.current) {
-          voiceLevelRef.current = 0;
-          speechTicks = 0;
-          triggerPeakRms = 0;
-          if (isCapturing) {
-            isCapturing = false;
-            activeTicksInTurn = 0;
-            peakRmsInTurn = 0;
-            preRollRec.cancelCapture();
-            if (!speakerPlaying && !aiBusy) {
-              setVoicePhase("listening");
-            }
-          }
-          return;
-        }
-        if (audioCtx.state === "suspended") {
-          audioCtx.resume().catch(() => {});
-        }
-        analyser.getFloatTimeDomainData(samples);
-        let sum = 0;
-        for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
-        const rms = Math.sqrt(sum / samples.length);
-        const musicPlaying = Boolean(chatAudioPlayerRef.current && !chatAudioPlayerRef.current.paused && !chatAudioPlayerRef.current.ended);
-        voiceLevelRef.current = speakerPlaying ? 0.6 : Math.min(1, rms * 10);
-        if (!isCapturing && !speakerPlaying && !aiBusy) {
-          setVoicePhase("listening");
-          if (rms < (musicPlaying ? 0.045 : 0.03)) {
-            noiseFloor = Math.max(0.004, Math.min(musicPlaying ? 0.03 : 0.02, noiseFloor * 0.92 + rms * 0.08));
-          }
-        } else if (!isCapturing && !speakerPlaying && aiBusy && !ttsDrainingRef.current) {
-          setVoicePhase("thinking");
-        }
-        const listenThreshold = musicPlaying
-          ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
-          : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
-        const nowMs = performance.now();
-        const inEchoGrace = (speakerPlaying && nowMs - voicePlayStartedAtRef.current < 400)
-          || (!isCapturing && nowMs < cueEchoGraceUntil);
-        const ttsDraining = ttsDrainingRef.current;
-        const threshold = (speakerPlaying || ttsDraining)
-          ? Math.max(0.065, listenThreshold * 2.8)
-          : aiThinking
-            ? Math.max(0.085, listenThreshold * 3.5)
-            : listenThreshold;
-        const neededTicks = (speakerPlaying || ttsDraining) ? 4 : aiThinking ? 6 : 2;
-
-        if (!inEchoGrace && rms > threshold) {
-          if (!isCapturing && !aiThinking) {
-            applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
-            preDuckUntil = performance.now() + 400;
-          }
-          speechTicks += 1;
-          if (rms > triggerPeakRms) triggerPeakRms = rms;
-          lastVoiceAt = performance.now();
-          if (isCapturing) {
-            activeTicksInTurn += 1;
-            if (rms > peakRmsInTurn) peakRmsInTurn = rms;
-          }
-          if (speechTicks >= neededTicks) {
-            if (aiBusy) interruptVoiceReply();
-            if (!isCapturing) startTurnCapture(rms);
-          }
-        } else {
-          speechTicks = 0;
-          triggerPeakRms = 0;
-          if (!isCapturing && !aiBusy && preDuckUntil > 0 && performance.now() >= preDuckUntil) {
-            preDuckUntil = 0;
             applyMusicDucking(chatAudioPlayerRef.current, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+            updateSession(activeTarget, { status: "Đang lắng nghe… Nói để trò chuyện" });
           }
-          if (isCapturing) {
-            const now = performance.now();
-            if (shouldFinishVoiceTurn(now, lastVoiceAt, speechStartAt)) {
-              finishTurnCapture();
+        },
+        onSpeechEnd: async wavBlob => {
+          const turnSeq = voiceTurnSeqRef.current;
+          if (!voiceChatRef.current) return;
+          playRecordingCue("end");
+          cueEchoGraceUntil = performance.now() + VOICE_CUE_ECHO_GRACE_MS;
+          setVoicePhase("thinking");
+          const sttAc = new AbortController();
+          sttAbortRef.current = sttAc;
+          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
+          try {
+            const file = new File([wavBlob], `voice-${Date.now()}.wav`, { type: "audio/wav" });
+            const res = await transcribeAudio(file, { language: voiceSettingsRef.current.sttLanguage, signal: sttAc.signal });
+            if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
+            const spoken = (res.text ?? "").trim();
+            if (spoken) {
+              await sendMessageRef.current?.(spoken, { fromVoice: true, detectedLanguage: res.language });
+            } else {
+              setVoicePhase("listening");
+              updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
             }
+          } catch (err) {
+            if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
+              setVoicePhase("listening");
+              updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
+            }
+          } finally {
+            if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
           }
+        },
+        onDeviceLost: () => {
+          if (!voiceChatRef.current) return;
+          stopVoiceChat();
+          updateSession(voiceSessionRef.current ?? targetSession, { status: "Micro đã bị ngắt kết nối." });
         }
-      }, 60);
+      });
+
+      if (!voiceChatRef.current) {
+        await vadSession.dispose();
+        return;
+      }
+      voiceVadSessionRef.current = vadSession;
+      voiceFinishCaptureRef.current = () => {
+        vadSession.flushCapture();
+      };
     } catch (error) {
       stopVoiceChat();
       updateSession(targetSession, {

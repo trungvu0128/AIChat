@@ -26,11 +26,16 @@ import {
   VOICE_VAD_SILENCE_MS,
   applyMusicDucking,
   computeMusicDuckRatio,
+  encodeFloat32Wav16k,
   formatReminderSpeech,
   playRecordingCue,
   recordUserMusicVolume,
   shouldFinishVoiceTurn
 } from "../AIChat.Web/src/robot-helpers.js";
+import {
+  FULL_DUPLEX_MIC_CONSTRAINTS,
+  PTT_MIC_CONSTRAINTS
+} from "../AIChat.Web/src/voice-vad.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const mock = http.createServer();
@@ -900,4 +905,45 @@ test("voice VAD waits for wider pause before finishing and plays distinct start/
     if (hadWindow) globalThis.window = prevWindow;
     else delete globalThis.window;
   }
+});
+
+test("voice VAD mic constraints and Float32 16kHz WAV encoder", async () => {
+  assert.deepEqual(FULL_DUPLEX_MIC_CONSTRAINTS, {
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+      sampleRate: { ideal: 16000 }
+    }
+  });
+  assert.deepEqual(PTT_MIC_CONSTRAINTS, {
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 1,
+      sampleRate: { ideal: 16000 }
+    }
+  });
+
+  assert.equal(encodeFloat32Wav16k(new Float32Array(0)), null);
+  assert.equal(encodeFloat32Wav16k(null), null);
+
+  const pcm = new Float32Array(1600);
+  pcm[0] = 0.5;
+  pcm[1] = -0.5;
+  const wav = encodeFloat32Wav16k(pcm, 16000);
+  assert.ok(wav instanceof Blob);
+  assert.equal(wav.type, "audio/wav");
+  assert.equal(wav.size, 44 + 1600 * 2);
+
+  const view = new DataView(await wav.arrayBuffer());
+  assert.equal(String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3)), "RIFF");
+  assert.equal(String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11)), "WAVE");
+  assert.equal(view.getUint32(24, true), 16000);
+  assert.equal(view.getUint16(22, true), 1);
+
+  const resampled = encodeFloat32Wav16k(new Float32Array(4800), 48000);
+  assert.equal(resampled.size, 44 + 1600 * 2);
 });

@@ -24,7 +24,6 @@ import {
   VOICE_CUE_ECHO_GRACE_MS,
   applyMusicDucking,
   computeMusicDuckRatio,
-  createPreRollRecorder,
   formatCountdown,
   formatReminderSpeech,
   isTypingTarget,
@@ -41,10 +40,14 @@ import {
   saveRobotSttLanguage,
   saveRobotTtsModel,
   saveRobotWebSearch,
-  shouldFinishVoiceTurn,
   unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
+import {
+  createVoiceSession,
+  FULL_DUPLEX_MIC_CONSTRAINTS,
+  PTT_MIC_CONSTRAINTS
+} from "./voice-vad";
 
 const ROBOT_SAMPLES = [
   "Mở bài nhạc Sơn Tùng M-TP trên YouTube",
@@ -153,8 +156,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVoiceMutedRef = useRef(false);
   const robotVoiceStreamRef = useRef(null);
   const robotVoiceCtxRef = useRef(null);
-  const robotVoiceVadRef = useRef(null);
-  const robotVoiceRecRef = useRef(null);
+  const robotVadSessionRef = useRef(null);
   const robotVoiceSttAbortRef = useRef(null);
   const robotVoiceSeqRef = useRef(0);
   const robotFinishCaptureRef = useRef(null);
@@ -485,6 +487,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           audio.onerror = () => finish(new Error("Không phát được audio TTS trên trình duyệt."));
           audio.onpause = () => { if (audio.ended || robotTtsGenRef.current !== gen) finish(); };
           audio.src = url;
+          audio.volume = 1;
           robotPlayStartedAtRef.current = performance.now();
           robotSpeakingRef.current = true;
           setRobotSpeaking(true);
@@ -562,21 +565,23 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     robotFinishCaptureRef.current = null;
     robotVoiceSttAbortRef.current?.abort();
     robotVoiceSttAbortRef.current = null;
-    if (robotVoiceVadRef.current) {
-      clearInterval(robotVoiceVadRef.current);
-      robotVoiceVadRef.current = null;
+    if (robotVadSessionRef.current) {
+      const session = robotVadSessionRef.current;
+      robotVadSessionRef.current = null;
+      session.dispose?.().catch(() => {});
     }
-    try {
-      robotVoiceRecRef.current?.dispose?.();
-    } catch { /* Ignore recorder dispose errors. */ }
-    robotVoiceRecRef.current = null;
     if (robotVoiceStreamRef.current) {
       robotVoiceStreamRef.current.getTracks().forEach(t => t.stop());
       robotVoiceStreamRef.current = null;
     }
     if (robotVoiceCtxRef.current) {
-      robotVoiceCtxRef.current.close().catch(() => {});
+      if (robotVoiceCtxRef.current.state !== "closed") {
+        robotVoiceCtxRef.current.close().catch(() => {});
+      }
       robotVoiceCtxRef.current = null;
+    }
+    if (robotAudioRef.current) {
+      robotAudioRef.current.volume = 1;
     }
     stopRobotSpeech();
     abortRef.current?.abort();
@@ -692,9 +697,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
+      const stream = await navigator.mediaDevices.getUserMedia(FULL_DUPLEX_MIC_CONSTRAINTS);
       robotVoiceStreamRef.current = stream;
       robotVoiceRef.current = true;
       robotVoiceMutedRef.current = false;
@@ -708,178 +711,97 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
       if (!ctx) throw new Error("AudioContext unavailable");
       if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
-      src.connect(analyser);
-      analyser.connect(silentGain);
-      silentGain.connect(ctx.destination);
-      const samples = new Float32Array(analyser.fftSize);
-      const preRollRec = createPreRollRecorder(ctx, src, {
-        preRollMs: 650,
-        isMuted: () => robotVoiceMutedRef.current
-      });
-      robotVoiceRecRef.current = preRollRec;
 
-      let speechTicks = 0;
-      let isCapturing = false;
-      let speechStartAt = 0;
-      let lastVoiceAt = 0;
-      let activeTicks = 0;
-      let noiseFloor = 0.008;
-      let preDuckUntil = 0;
       let cueEchoGraceUntil = 0;
-      let activeTurnSeq = 0;
-      let peakRmsInTurn = 0;
-      let triggerPeakRms = 0;
 
-      const finishCapture = async () => {
-        if (!isCapturing) return;
-        const okTicks = activeTicks >= 2 && peakRmsInTurn >= 0.018;
-        const turnSeq = activeTurnSeq;
-        isCapturing = false;
-        const blob = preRollRec.stopCapture();
-        if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
-        if (!okTicks || !blob || blob.size < 4000) {
-          setRobotVoicePhase("listening");
-          setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
-          return;
-        }
-        playRecordingCue("end");
-        cueEchoGraceUntil = performance.now() + VOICE_CUE_ECHO_GRACE_MS;
-        const sttAc = new AbortController();
-        robotVoiceSttAbortRef.current = sttAc;
-        setRobotVoicePhase("thinking");
-        setRobotVoiceStatus("Đang nhận diện giọng nói…");
-        try {
-          const file = new File([blob], `robot-voice-${Date.now()}.wav`, { type: "audio/wav" });
-          const res = await transcribeAudio(file, { language: robotSttLanguageRef.current, signal: sttAc.signal });
-          if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
-          const spoken = (res.text ?? "").trim();
-          if (spoken) {
-            await runRobotVoiceTurn(spoken, res.language);
-          } else {
+      const vadSession = await createVoiceSession(stream, {
+        audioContext: ctx,
+        getAudioState: () => ({
+          isAssistantPlaying: robotSpeakingRef.current || robotTtsDrainingRef.current,
+          playStartedAt: robotPlayStartedAtRef.current,
+          cueEchoGraceUntil
+        }),
+        isMuted: () => robotVoiceMutedRef.current,
+        onLevel: level => {
+          robotVoiceLevelRef.current = level;
+        },
+        onSoftDuck: () => {
+          if (robotAudioRef.current) robotAudioRef.current.volume = 0.15;
+          applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
+        },
+        onDuckRestore: () => {
+          if (robotAudioRef.current) robotAudioRef.current.volume = 1;
+          const targetRatio = robotSpeakingRef.current ? MUSIC_DUCK_SPEAKING : robotMusicDuckRatioRef.current;
+          applyMusicDucking(robotAudioPlayerRef.current, targetRatio, robotMusicBaseVolRef.current);
+        },
+        onHardInterrupt: () => {
+          if (robotAudioRef.current) robotAudioRef.current.volume = 1;
+          robotVoiceSttAbortRef.current?.abort();
+          stopRobotSpeech();
+          abortRef.current?.abort();
+        },
+        onSpeechStart: () => {
+          if (!robotVoiceRef.current) return;
+          robotVoiceSeqRef.current += 1;
+          applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
+          playRecordingCue("start");
+          setRobotVoicePhase("recording");
+          setRobotVoiceStatus("Đang nghe bạn nói…");
+        },
+        onSpeechMisfire: () => {
+          if (!robotVoiceRef.current) return;
+          const isBusy = robotSpeakingRef.current || robotTtsDrainingRef.current
+            || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
+          if (!isBusy) {
             setRobotVoicePhase("listening");
-            setRobotVoiceStatus("Không nghe rõ chữ — mời bạn nói lại…");
-          }
-        } catch (err) {
-          if (err?.name !== "AbortError" && robotVoiceRef.current) {
-            setRobotVoicePhase("listening");
-            setRobotVoiceStatus(err?.message || "Lỗi nhận diện giọng nói.");
-          }
-        } finally {
-          if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
-        }
-      };
-      robotFinishCaptureRef.current = finishCapture;
-
-      const startCapture = (initialPeakRms = 0) => {
-        if (isCapturing || !robotVoiceRef.current) return;
-        isCapturing = true;
-        preDuckUntil = 0;
-        speechStartAt = performance.now();
-        lastVoiceAt = speechStartAt;
-        activeTicks = speechTicks;
-        peakRmsInTurn = Math.max(triggerPeakRms, initialPeakRms);
-        triggerPeakRms = 0;
-        activeTurnSeq = ++robotVoiceSeqRef.current;
-        robotVoiceSttAbortRef.current?.abort();
-        stopRobotSpeech();
-        abortRef.current?.abort();
-        applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
-        preRollRec.startCapture();
-        playRecordingCue("start");
-        setRobotVoicePhase("recording");
-        setRobotVoiceStatus("Đang nghe bạn nói…");
-      };
-
-      robotVoiceVadRef.current = setInterval(() => {
-        if (!robotVoiceRef.current) return;
-        const playing = robotSpeakingRef.current;
-        const aiThinking = !playing && (robotTtsDrainingRef.current || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current));
-        const aiBusy = playing || aiThinking;
-        if (robotVoiceMutedRef.current) {
-          robotVoiceLevelRef.current = 0;
-          speechTicks = 0;
-          triggerPeakRms = 0;
-          if (isCapturing) {
-            isCapturing = false;
-            activeTicks = 0;
-            peakRmsInTurn = 0;
-            preRollRec.cancelCapture();
-            if (!playing && !aiBusy) {
-              setRobotVoicePhase("listening");
-            }
-          }
-          return;
-        }
-        if (ctx.state === "suspended") {
-          ctx.resume().catch(() => {});
-        }
-        analyser.getFloatTimeDomainData(samples);
-        let sum = 0;
-        for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
-        const rms = Math.sqrt(sum / samples.length);
-        const musicPlaying = Boolean(robotAudioPlayerRef.current && !robotAudioPlayerRef.current.paused && !robotAudioPlayerRef.current.ended);
-        robotVoiceLevelRef.current = playing ? 0.6 : Math.min(1, rms * 10);
-        if (!isCapturing && !playing && !aiBusy) {
-          setRobotVoicePhase("listening");
-          if (rms < (musicPlaying ? 0.045 : 0.03)) {
-            noiseFloor = Math.max(0.004, Math.min(musicPlaying ? 0.03 : 0.02, noiseFloor * 0.92 + rms * 0.08));
-          }
-        } else if (!isCapturing && !playing && aiBusy && !robotTtsDrainingRef.current) {
-          setRobotVoicePhase("thinking");
-        }
-        const listenThreshold = musicPlaying
-          ? Math.max(0.018, Math.min(0.042, noiseFloor * 2.2))
-          : Math.max(0.014, Math.min(0.032, noiseFloor * 2.4));
-        const nowMs = performance.now();
-        const inEchoGrace = (playing && nowMs - robotPlayStartedAtRef.current < 400)
-          || (!isCapturing && nowMs < cueEchoGraceUntil);
-        const ttsDraining = robotTtsDrainingRef.current;
-        const threshold = (playing || ttsDraining)
-          ? Math.max(0.065, listenThreshold * 2.8)
-          : aiThinking
-            ? Math.max(0.085, listenThreshold * 3.5)
-            : listenThreshold;
-        const needed = (playing || ttsDraining) ? 4 : aiThinking ? 6 : 2;
-
-        if (!inEchoGrace && rms > threshold) {
-          if (!isCapturing && !aiThinking) {
-            applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
-            preDuckUntil = performance.now() + 400;
-          }
-          speechTicks += 1;
-          if (rms > triggerPeakRms) triggerPeakRms = rms;
-          lastVoiceAt = performance.now();
-          if (isCapturing) {
-            activeTicks += 1;
-            if (rms > peakRmsInTurn) peakRmsInTurn = rms;
-          }
-          if (speechTicks >= needed) {
-            if (aiBusy) {
-              stopRobotSpeech();
-              abortRef.current?.abort();
-            }
-            if (!isCapturing) startCapture(rms);
-          }
-        } else {
-          speechTicks = 0;
-          triggerPeakRms = 0;
-          if (!isCapturing && !aiBusy && preDuckUntil > 0 && performance.now() >= preDuckUntil) {
-            preDuckUntil = 0;
             applyMusicDucking(robotAudioPlayerRef.current, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+            setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
           }
-          if (isCapturing) {
-            const now = performance.now();
-            if (shouldFinishVoiceTurn(now, lastVoiceAt, speechStartAt)) {
-              finishCapture();
+        },
+        onSpeechEnd: async wavBlob => {
+          const turnSeq = robotVoiceSeqRef.current;
+          if (!robotVoiceRef.current) return;
+          playRecordingCue("end");
+          cueEchoGraceUntil = performance.now() + VOICE_CUE_ECHO_GRACE_MS;
+          const sttAc = new AbortController();
+          robotVoiceSttAbortRef.current = sttAc;
+          setRobotVoicePhase("thinking");
+          setRobotVoiceStatus("Đang nhận diện giọng nói…");
+          try {
+            const file = new File([wavBlob], `robot-voice-${Date.now()}.wav`, { type: "audio/wav" });
+            const res = await transcribeAudio(file, { language: robotSttLanguageRef.current, signal: sttAc.signal });
+            if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
+            const spoken = (res.text ?? "").trim();
+            if (spoken) {
+              await runRobotVoiceTurn(spoken, res.language);
+            } else {
+              setRobotVoicePhase("listening");
+              setRobotVoiceStatus("Không nghe rõ chữ — mời bạn nói lại…");
             }
+          } catch (err) {
+            if (err?.name !== "AbortError" && robotVoiceRef.current) {
+              setRobotVoicePhase("listening");
+              setRobotVoiceStatus(err?.message || "Lỗi nhận diện giọng nói.");
+            }
+          } finally {
+            if (robotVoiceSttAbortRef.current === sttAc) robotVoiceSttAbortRef.current = null;
           }
+        },
+        onDeviceLost: () => {
+          if (!robotVoiceRef.current) return;
+          stopRobotVoiceMode();
+          setError("Micro đã bị ngắt kết nối.");
         }
-      }, 60);
+      });
+
+      if (!robotVoiceRef.current) {
+        await vadSession.dispose();
+        return;
+      }
+      robotVadSessionRef.current = vadSession;
+      robotFinishCaptureRef.current = () => {
+        vadSession.flushCapture();
+      };
     } catch {
       stopRobotVoiceMode();
       setError("Không mở được micro cho chế độ trò chuyện.");
@@ -1059,7 +981,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotMicStarting(true);
     applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const stream = await navigator.mediaDevices.getUserMedia(PTT_MIC_CONSTRAINTS);
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
       const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       const chunks = [];
