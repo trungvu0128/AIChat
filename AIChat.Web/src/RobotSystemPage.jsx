@@ -153,6 +153,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotTtsQueueRef = useRef([]);
   const robotTtsDrainingRef = useRef(false);
   const robotTtsGenRef = useRef(0);
+  const robotTtsPausedRef = useRef(false);
+  const robotTtsResumeWaiterRef = useRef(null);
   const robotVoiceRef = useRef(false);
   const robotVoiceMutedRef = useRef(false);
   const robotVoiceStreamRef = useRef(null);
@@ -436,6 +438,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   }
 
   function stopRobotSpeech() {
+    robotTtsPausedRef.current = false;
+    const resolveWaiter = robotTtsResumeWaiterRef.current;
+    robotTtsResumeWaiterRef.current = null;
+    resolveWaiter?.();
     robotTtsGenRef.current += 1;
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
@@ -455,6 +461,52 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotSpeaking(false);
   }
 
+  function pauseRobotSpeech() {
+    robotTtsPausedRef.current = true;
+    const player = robotAudioRef.current;
+    if (player && !player.paused) {
+      try {
+        player.pause();
+      } catch { /* Ignore pause errors. */ }
+    }
+  }
+
+  function resumeRobotSpeech() {
+    if (!robotTtsPausedRef.current) return false;
+    robotTtsPausedRef.current = false;
+    const resolveWaiter = robotTtsResumeWaiterRef.current;
+    robotTtsResumeWaiterRef.current = null;
+    resolveWaiter?.();
+
+    const activeAudio = robotAudioRef.current;
+    if (activeAudio && activeAudio.paused && !activeAudio.ended) {
+      activeAudio.volume = 1;
+      robotPlayStartedAtRef.current = performance.now();
+      robotSpeakingRef.current = true;
+      setRobotSpeaking(true);
+      applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
+      if (robotVoiceRef.current) {
+        setRobotVoicePhase("speaking");
+        setRobotVoiceStatus("Đang nói… (nói chen để ngắt)");
+      }
+      activeAudio.play().catch(() => {});
+      return true;
+    }
+
+    if (robotTtsDrainingRef.current || robotTtsQueueRef.current.length > 0 || Boolean(abortRef.current)) {
+      if (robotVoiceRef.current) {
+        setRobotVoicePhase("thinking");
+        setRobotVoiceStatus("Đang tạo giọng nói…");
+      }
+      if (!robotTtsDrainingRef.current && robotTtsQueueRef.current.length > 0) {
+        drainRobotTtsQueue();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   async function drainRobotTtsQueue() {
     if (robotTtsDrainingRef.current) return;
     robotTtsDrainingRef.current = true;
@@ -463,7 +515,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       while (robotTtsGenRef.current === gen && robotTtsQueueRef.current.length > 0) {
         const item = robotTtsQueueRef.current.shift();
         if (!item || item.gen !== gen) continue;
-        if (!robotSpeakingRef.current && robotVoiceRef.current) {
+        if (!robotSpeakingRef.current && !robotTtsPausedRef.current && robotVoiceRef.current) {
           setRobotVoicePhase("thinking");
           setRobotVoiceStatus("Đang tạo giọng nói…");
         }
@@ -489,15 +541,30 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           audio.onpause = () => { if (audio.ended || robotTtsGenRef.current !== gen) finish(); };
           audio.src = url;
           audio.volume = 1;
-          robotPlayStartedAtRef.current = performance.now();
-          robotSpeakingRef.current = true;
-          setRobotSpeaking(true);
-          applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
-          if (robotVoiceRef.current) {
-            setRobotVoicePhase("speaking");
-            setRobotVoiceStatus("Đang nói… (nói chen để ngắt)");
+
+          const startChunkPlayback = () => {
+            if (robotTtsGenRef.current !== gen) {
+              finish();
+              return;
+            }
+            robotPlayStartedAtRef.current = performance.now();
+            robotSpeakingRef.current = true;
+            setRobotSpeaking(true);
+            applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
+            if (robotVoiceRef.current) {
+              setRobotVoicePhase("speaking");
+              setRobotVoiceStatus("Đang nói… (nói chen để ngắt)");
+            }
+            audio.play().catch(err => finish(err));
+          };
+
+          if (robotTtsPausedRef.current) {
+            new Promise(waitResolve => {
+              robotTtsResumeWaiterRef.current = waitResolve;
+            }).then(startChunkPlayback);
+          } else {
+            startChunkPlayback();
           }
-          audio.play().catch(err => finish(err));
         });
       }
     } catch (err) {
@@ -511,7 +578,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         if (robotTtsQueueRef.current.length === 0) ttsAbortRef.current = null;
         robotSpeakingRef.current = false;
         setRobotSpeaking(false);
-        if (robotVoiceRef.current && !abortRef.current) {
+        if (robotVoiceRef.current && !robotTtsPausedRef.current && !robotVoiceSttAbortRef.current && !abortRef.current) {
           setRobotVoicePhase("listening");
           setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
         }
@@ -719,7 +786,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       const vadSession = await createVoiceSession(stream, {
         audioContext: ctx,
         getAudioState: () => ({
-          isAssistantPlaying: robotSpeakingRef.current || robotTtsDrainingRef.current,
+          isAssistantPlaying: !robotTtsPausedRef.current && (robotSpeakingRef.current || robotTtsDrainingRef.current),
           playStartedAt: robotPlayStartedAtRef.current,
           cueEchoGraceUntil
         }),
@@ -739,8 +806,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         onHardInterrupt: () => {
           if (robotAudioRef.current) robotAudioRef.current.volume = 1;
           robotVoiceSttAbortRef.current?.abort();
-          stopRobotSpeech();
-          abortRef.current?.abort();
+          pauseRobotSpeech();
         },
         onSpeechStart: () => {
           if (!robotVoiceRef.current) return;
@@ -752,6 +818,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         },
         onSpeechMisfire: () => {
           if (!robotVoiceRef.current) return;
+          if (resumeRobotSpeech()) return;
           const isBusy = robotSpeakingRef.current || robotTtsDrainingRef.current
             || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
           if (!isBusy) {
@@ -775,13 +842,17 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
             const spoken = (res.text ?? "").trim();
             if (spoken) {
+              stopRobotSpeech();
+              abortRef.current?.abort();
               await runRobotVoiceTurn(spoken, res.language);
             } else {
+              if (resumeRobotSpeech()) return;
               setRobotVoicePhase("listening");
               setRobotVoiceStatus("Không nghe rõ chữ — mời bạn nói lại…");
             }
           } catch (err) {
             if (err?.name !== "AbortError" && robotVoiceRef.current) {
+              if (resumeRobotSpeech()) return;
               setRobotVoicePhase("listening");
               setRobotVoiceStatus(err?.message || "Lỗi nhận diện giọng nói.");
             }

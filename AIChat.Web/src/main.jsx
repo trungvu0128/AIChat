@@ -322,6 +322,8 @@ function App() {
   const ttsQueueRef = useRef([]);
   const ttsDrainingRef = useRef(false);
   const ttsGenRef = useRef(0);
+  const ttsPausedRef = useRef(false);
+  const ttsResumeWaiterRef = useRef(null);
   const voiceSessionRef = useRef(null);
   const voiceFinishCaptureRef = useRef(null);
   const sendMessageRef = useRef(null);
@@ -988,6 +990,10 @@ function App() {
   }
 
   function stopTtsPlayback() {
+    ttsPausedRef.current = false;
+    const resolveWaiter = ttsResumeWaiterRef.current;
+    ttsResumeWaiterRef.current = null;
+    resolveWaiter?.();
     ttsGenRef.current += 1;
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
@@ -1007,6 +1013,47 @@ function App() {
     ttsDrainingRef.current = false;
   }
 
+  function pauseTtsPlayback() {
+    ttsPausedRef.current = true;
+    const player = voiceAudioElRef.current;
+    if (player && !player.paused) {
+      try {
+        player.pause();
+      } catch { /* Ignore pause errors. */ }
+    }
+  }
+
+  function resumeTtsPlayback(targetSession) {
+    if (!ttsPausedRef.current) return false;
+    ttsPausedRef.current = false;
+    const resolveWaiter = ttsResumeWaiterRef.current;
+    ttsResumeWaiterRef.current = null;
+    resolveWaiter?.();
+
+    const activeTarget = targetSession ?? voiceSessionRef.current ?? sessionKey;
+    const activeAudio = voiceAudioElRef.current;
+    if (activeAudio && activeAudio.paused && !activeAudio.ended) {
+      activeAudio.volume = 1;
+      voicePlayStartedAtRef.current = performance.now();
+      setVoicePhase("speaking");
+      applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
+      updateSession(activeTarget, { status: "Đang nói… (nói chen để ngắt)" });
+      activeAudio.play().catch(() => {});
+      return true;
+    }
+
+    if (ttsDrainingRef.current || ttsQueueRef.current.length > 0 || requests.current.has(activeTarget)) {
+      setVoicePhase("thinking");
+      updateSession(activeTarget, { status: "Đang tạo giọng nói…" });
+      if (!ttsDrainingRef.current && ttsQueueRef.current.length > 0) {
+        drainTtsQueue(activeTarget);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   function interruptVoiceReply() {
     stopTtsPlayback();
     const activeReqKey = voiceSessionRef.current ?? sessionKey;
@@ -1021,7 +1068,7 @@ function App() {
       while (voiceChatRef.current && ttsGenRef.current === gen && ttsQueueRef.current.length > 0) {
         const item = ttsQueueRef.current.shift();
         if (!item || item.gen !== gen) continue;
-        if (!voiceAudioElRef.current) {
+        if (!voiceAudioElRef.current && !ttsPausedRef.current) {
           updateSession(targetSession, { status: "Đang tạo giọng nói…" });
         }
         const blob = await item.promise;
@@ -1048,11 +1095,26 @@ function App() {
           audio.onpause = () => { if (audio.ended || ttsGenRef.current !== gen) finish(); };
           audio.src = url;
           audio.volume = 1;
-          voicePlayStartedAtRef.current = performance.now();
-          setVoicePhase("speaking");
-          applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
-          updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
-          audio.play().catch(err => finish(err));
+
+          const startChunkPlayback = () => {
+            if (!voiceChatRef.current || ttsGenRef.current !== gen) {
+              finish();
+              return;
+            }
+            voicePlayStartedAtRef.current = performance.now();
+            setVoicePhase("speaking");
+            applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
+            updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
+            audio.play().catch(err => finish(err));
+          };
+
+          if (ttsPausedRef.current) {
+            new Promise(waitResolve => {
+              ttsResumeWaiterRef.current = waitResolve;
+            }).then(startChunkPlayback);
+          } else {
+            startChunkPlayback();
+          }
         });
       }
     } catch (error) {
@@ -1063,7 +1125,7 @@ function App() {
       if (ttsGenRef.current === gen) {
         ttsDrainingRef.current = false;
         if (ttsQueueRef.current.length === 0) ttsAbortRef.current = null;
-        if (voiceChatRef.current && !requests.current.has(targetSession)) {
+        if (voiceChatRef.current && !ttsPausedRef.current && !sttAbortRef.current && !requests.current.has(targetSession)) {
           setVoicePhase("listening");
           updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
         }
@@ -1205,7 +1267,7 @@ function App() {
       const vadSession = await createVoiceSession(stream, {
         audioContext: audioCtx,
         getAudioState: () => ({
-          isAssistantPlaying: Boolean(voiceAudioElRef.current) || ttsDrainingRef.current,
+          isAssistantPlaying: !ttsPausedRef.current && (Boolean(voiceAudioElRef.current) || ttsDrainingRef.current),
           playStartedAt: voicePlayStartedAtRef.current,
           cueEchoGraceUntil
         }),
@@ -1225,7 +1287,7 @@ function App() {
         onHardInterrupt: () => {
           if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 1;
           sttAbortRef.current?.abort();
-          interruptVoiceReply();
+          pauseTtsPlayback();
         },
         onSpeechStart: () => {
           if (!voiceChatRef.current) return;
@@ -1238,6 +1300,7 @@ function App() {
         onSpeechMisfire: () => {
           if (!voiceChatRef.current) return;
           const activeTarget = voiceSessionRef.current ?? targetSession;
+          if (resumeTtsPlayback(activeTarget)) return;
           const isBusy = Boolean(voiceAudioElRef.current) || ttsDrainingRef.current
             || requests.current.has(activeTarget) || Boolean(sttAbortRef.current);
           if (!isBusy) {
@@ -1254,22 +1317,26 @@ function App() {
           setVoicePhase("thinking");
           const sttAc = new AbortController();
           sttAbortRef.current = sttAc;
-          updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang nhận diện giọng nói…" });
+          const activeTarget = voiceSessionRef.current ?? targetSession;
+          updateSession(activeTarget, { status: "Đang nhận diện giọng nói…" });
           try {
             const file = new File([wavBlob], `voice-${Date.now()}.wav`, { type: "audio/wav" });
             const res = await transcribeAudio(file, { language: voiceSettingsRef.current.sttLanguage, signal: sttAc.signal });
             if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
             const spoken = (res.text ?? "").trim();
             if (spoken) {
+              interruptVoiceReply();
               await sendMessageRef.current?.(spoken, { fromVoice: true, detectedLanguage: res.language });
             } else {
+              if (resumeTtsPlayback(activeTarget)) return;
               setVoicePhase("listening");
-              updateSession(voiceSessionRef.current ?? targetSession, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
+              updateSession(activeTarget, { status: "Không nghe rõ chữ — mời bạn nói lại…" });
             }
           } catch (err) {
             if (err?.name !== "AbortError" && voiceChatRef.current && turnSeq === voiceTurnSeqRef.current) {
+              if (resumeTtsPlayback(activeTarget)) return;
               setVoicePhase("listening");
-              updateSession(voiceSessionRef.current ?? targetSession, { status: err.message });
+              updateSession(activeTarget, { status: err.message });
             }
           } finally {
             if (sttAbortRef.current === sttAc) sttAbortRef.current = null;
