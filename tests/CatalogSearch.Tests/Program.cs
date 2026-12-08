@@ -291,21 +291,25 @@ await using var audioStream2 = new MemoryStream([1, 2, 3, 4]);
 await sttClient.TranscribeAsync(new SpeechTranscriptionRequest(audioStream2, "auto.mp3", "audio/mpeg", Language: "auto"), default);
 Check(!sttHandler.LastBody.Contains("name=\"language\"") && !sttHandler.LastBody.Contains("name=language"),
     "Language 'auto' must omit explicit language parameter so Whisper auto-detects.");
+Environment.SetEnvironmentVariable("AICHAT_STT_MODEL", null);
+var defaultSttClient = GatewaySpeechToTextClient.TryCreate(sttHttp)!;
+Check(defaultSttClient.Model == "deepgram/nova-3",
+    "GatewaySpeechToTextClient.TryCreate must default to deepgram/nova-3 when env var is unset.");
 Console.WriteLine("Speech-to-text client passed.");
 
 var ttsHandler = new FakeTtsHandler();
 using var ttsHttp = new HttpClient(ttsHandler);
-var ttsClient = new GatewayTextToSpeechClient(ttsHttp, new Uri("http://localhost/v1/audio/speech"), "secret", "edge-tts/vi-VN-HoaiMyNeural");
+var ttsClient = new GatewayTextToSpeechClient(ttsHttp, new Uri("http://localhost/v1/audio/speech"), "secret");
 var ttsRes = await ttsClient.SynthesizeAsync(new SpeechSynthesisRequest("Hello voice"), default);
 Check(ttsRes.AudioBytes.SequenceEqual(new byte[] { 73, 68, 51 })
     && ttsRes.ContentType == "audio/mpeg"
-    && ttsHandler.LastBody.Contains("edge-tts/vi-VN-HoaiMyNeural")
+    && ttsHandler.LastBody.Contains("edge-tts/vi-VN-NamMinhNeural")
     && ttsHandler.LastBody.Contains("Hello voice"),
-    "GatewayTextToSpeechClient must post JSON model/input and return audio bytes.");
+    "GatewayTextToSpeechClient must post JSON model/input using default male Edge TTS voice and return audio bytes.");
 ttsHandler.FailFirst = true;
 var ttsFallbackRes = await ttsClient.SynthesizeAsync(new SpeechSynthesisRequest("Fallback test", Model: "gemini/Kore"), default);
-Check(ttsFallbackRes.Model == "edge-tts/vi-VN-HoaiMyNeural"
-    && ttsHandler.LastBody.Contains("edge-tts/vi-VN-HoaiMyNeural"),
+Check(ttsFallbackRes.Model == "edge-tts/vi-VN-NamMinhNeural"
+    && ttsHandler.LastBody.Contains("edge-tts/vi-VN-NamMinhNeural"),
     "GatewayTextToSpeechClient must fall back to fallbackModel when primary model fails.");
 var bilingualTts = new GatewayTextToSpeechClient(ttsHttp, new Uri("http://localhost/v1/audio/speech"), "secret",
     "selfhosted-tts/vieneu-tts/NgocHuyen", fallbackModel: "edge-tts/vi-VN-HoaiMyNeural", englishModel: "selfhosted-tts/kokoro/af_heart");
@@ -330,6 +334,11 @@ var edgeBilingualTts = GatewayTextToSpeechClient.TryCreate(ttsHttp)!;
 Check(edgeBilingualTts.EnglishModel == "edge-tts/en-US-AriaNeural",
     "TryCreate must enable EnglishModel for Vietnamese Edge TTS voices as well as VieNeu-TTS.");
 Environment.SetEnvironmentVariable("AICHAT_TTS_MODEL", null);
+Environment.SetEnvironmentVariable("AICHAT_TTS_FALLBACK_MODEL", null);
+var defaultTts = GatewayTextToSpeechClient.TryCreate(ttsHttp)!;
+Check(defaultTts.Model == "edge-tts/vi-VN-NamMinhNeural"
+    && defaultTts.FallbackModel == "edge-tts/vi-VN-NamMinhNeural",
+    "TryCreate must default to edge-tts/vi-VN-NamMinhNeural for both primary and fallback TTS models.");
 Console.WriteLine("Text-to-speech client passed.");
 
 string ddl = PostgresSchema.BuildDdl();

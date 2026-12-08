@@ -54,7 +54,7 @@ public sealed class GatewaySpeechToTextClient(
     HttpClient httpClient,
     Uri endpoint,
     string apiKey,
-    string model = "groq/whisper-large-v3-turbo",
+    string model = "deepgram/nova-3",
     string? defaultLanguage = "vi",
     TimeSpan? timeout = null,
     Uri? fallbackEndpoint = null,
@@ -198,10 +198,10 @@ public sealed class GatewaySpeechToTextClient(
             ? new Uri(configuredEndpoint.Trim())
             : gatewaySttEndpoint;
 
-        string model = CatalogData.Clean(AppSettings.Get("Stt:Model", "AICHAT_STT_MODEL")) ?? "groq/whisper-large-v3-turbo";
+        string model = CatalogData.Clean(AppSettings.Get("Stt:Model", "AICHAT_STT_MODEL")) ?? "deepgram/nova-3";
         string? defaultLanguage = CatalogData.Clean(AppSettings.Get("Stt:Language", "AICHAT_STT_LANGUAGE")) ?? "vi";
         string gatewayApiKey = AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey") ?? "local";
-        string apiKey = AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY")
+        string apiKey = AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY", "AICHAT_STT_KEY")
             ?? AppSettings.Get("WebSearch:ApiKey", "AICHAT_WEB_SEARCH_API_KEY")
             ?? gatewayApiKey;
 

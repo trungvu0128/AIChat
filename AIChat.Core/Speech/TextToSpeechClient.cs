@@ -23,9 +23,9 @@ public sealed class GatewayTextToSpeechClient(
     HttpClient httpClient,
     Uri endpoint,
     string apiKey,
-    string model = "edge-tts/vi-VN-HoaiMyNeural",
+    string model = "edge-tts/vi-VN-NamMinhNeural",
     TimeSpan? timeout = null,
-    string? fallbackModel = "edge-tts/vi-VN-HoaiMyNeural",
+    string? fallbackModel = "edge-tts/vi-VN-NamMinhNeural",
     string? englishModel = null) : ITextToSpeechClient
 {
     private readonly TimeSpan requestTimeout = timeout ?? TimeSpan.FromSeconds(30);
@@ -59,7 +59,7 @@ public sealed class GatewayTextToSpeechClient(
                     ? model
                     : (CatalogData.Clean(fallbackModel) is { } fb && !IsEnglishVoiceModel(fb)
                         ? fb
-                        : "edge-tts/vi-VN-HoaiMyNeural");
+                        : "edge-tts/vi-VN-NamMinhNeural");
             }
         }
         else if (!string.Equals(effectiveLanguage, "vi", StringComparison.OrdinalIgnoreCase)
@@ -92,8 +92,8 @@ public sealed class GatewayTextToSpeechClient(
             && !string.Equals(fallback, failedModel, StringComparison.OrdinalIgnoreCase)
             && !(isVietnamese && IsEnglishVoiceModel(fallback)))
             return fallback;
-        if (isVietnamese && !string.Equals(failedModel, "edge-tts/vi-VN-HoaiMyNeural", StringComparison.OrdinalIgnoreCase))
-            return "edge-tts/vi-VN-HoaiMyNeural";
+        if (isVietnamese && !string.Equals(failedModel, "edge-tts/vi-VN-NamMinhNeural", StringComparison.OrdinalIgnoreCase))
+            return "edge-tts/vi-VN-NamMinhNeural";
         return null;
     }
 
@@ -210,11 +210,11 @@ public sealed class GatewayTextToSpeechClient(
             ? new Uri(configuredEndpoint.Trim())
             : new Uri(ChatClientFactory.Endpoint.ToString().TrimEnd('/') + "/audio/speech");
 
-        string model = CatalogData.Clean(AppSettings.Get("Tts:Model", "AICHAT_TTS_MODEL")) ?? "edge-tts/vi-VN-HoaiMyNeural";
+        string model = CatalogData.Clean(AppSettings.Get("Tts:Model", "AICHAT_TTS_MODEL")) ?? "edge-tts/vi-VN-NamMinhNeural";
         string? rawFallback = AppSettings.Get("Tts:FallbackModel", "AICHAT_TTS_FALLBACK_MODEL");
         string? fallbackModel = string.Equals(rawFallback?.Trim(), "none", StringComparison.OrdinalIgnoreCase)
             ? null
-            : CatalogData.Clean(rawFallback) ?? "edge-tts/vi-VN-HoaiMyNeural";
+            : CatalogData.Clean(rawFallback) ?? "edge-tts/vi-VN-NamMinhNeural";
         string apiKey = AppSettings.Get("Tts:ApiKey", "AICHAT_TTS_API_KEY")
             ?? AppSettings.Get("Stt:ApiKey", "AICHAT_STT_API_KEY")
             ?? AppSettings.Get("Chat:ApiKey", "AICHAT_API_KEY", "OpenAIKey")

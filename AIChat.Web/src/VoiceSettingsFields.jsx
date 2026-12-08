@@ -5,8 +5,8 @@ export const TTS_VOICE_GROUPS = [
   {
     label: "Edge TTS (Free, không cần key)",
     options: [
-      { value: "edge-tts/vi-VN-HoaiMyNeural", label: "Hoài My — Nữ (Tiếng Việt)" },
       { value: "edge-tts/vi-VN-NamMinhNeural", label: "Nam Minh — Nam (Tiếng Việt)" },
+      { value: "edge-tts/vi-VN-HoaiMyNeural", label: "Hoài My — Nữ (Tiếng Việt)" },
       { value: "edge-tts/en-US-AriaNeural", label: "Aria — Nữ (Tiếng Anh)" }
     ]
   },
@@ -119,7 +119,7 @@ export default function VoiceSettingsFields({
         onChangeTtsModel(val === "__custom__" ? (allPresetValues.has(ttsModel) || !ttsModel ? "el/eleven_flash_v2_5/" : ttsModel) : val);
       }}
     >
-      <option value="">Mặc định hệ thống ({capabilities?.ttsModel ?? "edge-tts/vi-VN-HoaiMyNeural"})</option>
+      <option value="">Mặc định hệ thống ({capabilities?.ttsModel ?? "edge-tts/vi-VN-NamMinhNeural"})</option>
       <optgroup label="VieNeu-TTS (Modal GPU · tự fallback về Edge TTS)">
         {colabOptions.map(opt => (
           <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -248,7 +248,7 @@ export default function VoiceSettingsFields({
     {cloneNote && <p className="panel-note" role="status">{cloneNote}</p>}
     {ttsError && <p className="panel-error" role="alert">{ttsError}</p>}
     <p className="panel-muted">
-      Nếu giọng chính lỗi hoặc hết quota, hệ thống tự fallback về <code>{capabilities?.ttsFallbackModel ?? "edge-tts/vi-VN-HoaiMyNeural"}</code>.
+      Nếu giọng chính lỗi hoặc hết quota, hệ thống tự fallback về <code>{capabilities?.ttsFallbackModel ?? "edge-tts/vi-VN-NamMinhNeural"}</code>.
     </p>
   </>;
 }

@@ -114,7 +114,7 @@ before(async () => {
     const rawBody = Buffer.concat(chunks);
     if (req.url === "/v1/audio/transcriptions") {
       const formText = rawBody.toString("utf8");
-      if (!/name="?file"?/i.test(formText) || !formText.includes("groq/whisper-large-v3-turbo")) {
+      if (!/name="?file"?/i.test(formText) || !formText.includes("deepgram/nova-3")) {
         res.writeHead(400, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: { message: "Missing STT fields" } }));
       }
@@ -508,7 +508,7 @@ test("STT capabilities and /api/chat/stt audio transcription work end-to-end", a
   assert.equal(capRes.status, 200);
   const caps = await capRes.json();
   assert.equal(caps.sttAvailable, true);
-  assert.equal(caps.sttModel, "groq/whisper-large-v3-turbo");
+  assert.equal(caps.sttModel, "deepgram/nova-3");
   assert.equal(caps.sttLanguage, "vi");
 
   const validForm = new FormData();
@@ -517,7 +517,7 @@ test("STT capabilities and /api/chat/stt audio transcription work end-to-end", a
   const sttRes = await fetch(url + "/api/chat/stt", { method: "POST", body: validForm });
   assert.equal(sttRes.status, 200);
   const stt = await sttRes.json();
-  assert.deepEqual(stt, { text: "Xin chào robot AI", model: "groq/whisper-large-v3-turbo", language: "vi" });
+  assert.deepEqual(stt, { text: "Xin chào robot AI", model: "deepgram/nova-3", language: "vi" });
 
   const badForm = new FormData();
   badForm.append("file", new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }), "photo.png");

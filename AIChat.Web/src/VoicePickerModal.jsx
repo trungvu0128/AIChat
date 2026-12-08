@@ -31,7 +31,7 @@ function buildVoiceCatalog(capabilities, colabVoices, currentModel) {
     items.push({ value, name, subtitle, lang });
   };
 
-  const defaultModel = capabilities?.ttsModel || "edge-tts/vi-VN-HoaiMyNeural";
+  const defaultModel = capabilities?.ttsModel || "edge-tts/vi-VN-NamMinhNeural";
   const defaultPreset = PRESET_DESCRIPTIONS[defaultModel];
   pushVoice(
     "",
