@@ -7,8 +7,9 @@ namespace AIChat;
 
 public sealed class PostgresConversationStore(PostgresDatabase database)
 {
-    public async Task<List<ConversationDto>> ListAsync(string? query, CancellationToken token)
+    public async Task<List<ConversationDto>> ListAsync(string? query, CancellationToken token, string[]? allowedSiteKeys = null)
     {
+        if (allowedSiteKeys is { Length: 0 }) return [];
         var dataSource = await database.GetDataSourceAsync(token);
         await using var conn = await dataSource.OpenConnectionAsync(token);
 
@@ -17,30 +18,41 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
 
         string sql = search is null
             ? """
-              SELECT id, title, pinned, context, settings, memory_summary, memory_covered, updated_at
-              FROM conversations
-              ORDER BY pinned DESC, updated_at DESC
+              SELECT c.id, c.title, c.pinned, c.context, c.settings, c.memory_summary, c.memory_covered, c.updated_at
+              FROM conversations c
+              ORDER BY c.pinned DESC, c.updated_at DESC
               LIMIT 200
               """
             : """
               SELECT id, title, pinned, context, settings, memory_summary, memory_covered, updated_at
               FROM conversations c
-              WHERE immutable_unaccent(lower(c.title)) LIKE '%' || immutable_unaccent(lower($1)) || '%'
+              WHERE (immutable_unaccent(lower(c.title)) LIKE '%' || immutable_unaccent(lower($1)) || '%'
                  OR EXISTS (
                      SELECT 1
                      FROM conversation_messages m
                      WHERE m.conversation_id = c.id
                        AND immutable_unaccent(lower(m.text_content)) LIKE '%' || immutable_unaccent(lower($1)) || '%'
-                 )
+                 ))
               ORDER BY c.pinned DESC,
                        similarity(immutable_unaccent(lower(c.title)), immutable_unaccent(lower($1))) DESC,
                        c.updated_at DESC
               LIMIT 200
               """;
 
+        if (allowedSiteKeys is { Length: > 0 })
+        {
+            int tenantParameter = search is null ? 1 : 2;
+            string where = $"(lower(btrim(c.site_key)) = ANY(${tenantParameter}) OR lower(btrim(c.settings->>'siteKey')) = ANY(${tenantParameter}))";
+            if (search is null)
+                sql = sql.Replace("FROM conversations c", $"FROM conversations c WHERE {where}", StringComparison.Ordinal);
+            else
+                sql = sql.Replace("WHERE (immutable_unaccent", $"WHERE {where} AND (immutable_unaccent", StringComparison.Ordinal);
+        }
+
         await using (var cmd = new NpgsqlCommand(sql, conn))
         {
             if (search is not null) cmd.Parameters.AddWithValue(search);
+            if (allowedSiteKeys is { Length: > 0 }) cmd.Parameters.AddWithValue(allowedSiteKeys);
             await using var reader = await cmd.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
             {
@@ -186,7 +198,11 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
         }
         if (patch.Pinned is { } pinned) AddParam("pinned", pinned);
         if (patch.Context is { } context) AddParam("context", context.Length > 4000 ? context[..4000] : context);
-        if (patch.Settings is { } settings) AddParam("settings", settings.GetRawText(), NpgsqlDbType.Jsonb);
+        if (patch.Settings is { } settings)
+        {
+            AddParam("settings", settings.GetRawText(), NpgsqlDbType.Jsonb);
+            AddParam("site_key", SiteKeyFromSettings(settings) ?? (object)DBNull.Value);
+        }
         if (patch.ClearMemory == true)
         {
             sets.Add("memory_summary = NULL");
@@ -224,13 +240,14 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
     {
         await using (var cmd = new NpgsqlCommand(
             """
-            INSERT INTO conversations (id, title, pinned, context, settings, memory_summary, memory_covered, updated_at)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+            INSERT INTO conversations (id, title, pinned, context, settings, site_key, memory_summary, memory_covered, updated_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 pinned = EXCLUDED.pinned,
                 context = EXCLUDED.context,
                 settings = EXCLUDED.settings,
+                site_key = EXCLUDED.site_key,
                 memory_summary = EXCLUDED.memory_summary,
                 memory_covered = EXCLUDED.memory_covered,
                 updated_at = EXCLUDED.updated_at
@@ -245,6 +262,7 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
                 Value = chat.Settings is { } s ? s.GetRawText() : "{}",
                 NpgsqlDbType = NpgsqlDbType.Jsonb
             });
+            cmd.Parameters.AddWithValue((object?)ConversationSiteKey(chat) ?? DBNull.Value);
             cmd.Parameters.AddWithValue((object?)chat.Memory?.Summary ?? DBNull.Value);
             cmd.Parameters.AddWithValue(chat.Memory?.Covered ?? 0);
             cmd.Parameters.AddWithValue(chat.UpdatedAt.UtcDateTime);
@@ -297,6 +315,20 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
             msgCmd.Parameters.AddWithValue((msg.SentAt ?? chat.UpdatedAt).UtcDateTime);
             await msgCmd.ExecuteNonQueryAsync(token);
         }
+    }
+
+    internal static string? ConversationSiteKey(ConversationDto chat)
+    {
+        return chat.Settings is { } settings ? SiteKeyFromSettings(settings) : null;
+    }
+
+    internal static string? SiteKeyFromSettings(JsonElement settings)
+    {
+        if (settings.ValueKind != JsonValueKind.Object
+            || !settings.TryGetProperty("siteKey", out var siteKey)
+            || siteKey.ValueKind != JsonValueKind.String
+            || !PostgresShopStore.TryNormalizeSiteKey(siteKey.GetString(), out string normalized)) return null;
+        return normalized;
     }
 
     private static ConversationDto NormalizeConversation(ConversationDto chat)

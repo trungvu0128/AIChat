@@ -78,6 +78,13 @@ internal static class ShowroomEndpoints
     {
         if (!await WebChat.IsWidgetOriginAllowedAsync(http, request.SiteKey, token))
             return Results.StatusCode(StatusCodes.Status403Forbidden);
+        string? siteKey = null;
+        if (!string.IsNullOrWhiteSpace(request.SiteKey))
+        {
+            if (!PostgresShopStore.TryNormalizeSiteKey(request.SiteKey, out string normalizedSiteKey))
+                return Results.BadRequest(new { error = "Mã shop (siteKey) không hợp lệ." });
+            siteKey = normalizedSiteKey;
+        }
         var name = request.Name?.Trim();
         var contact = request.Contact?.Trim();
         var notes = request.Notes?.Trim() ?? "";
@@ -92,10 +99,10 @@ internal static class ShowroomEndpoints
         if (await inbox.ReadAsync(request.RequestId, token) is { } existing) return Accepted(existing);
 
         CatalogItem[] records;
-        if (!string.IsNullOrWhiteSpace(request.SiteKey)
+        if (siteKey is not null
             && http.RequestServices.GetService<PostgresShopStore>() is { } shopStore)
         {
-            records = await shopStore.LoadCatalogAsync(request.SiteKey, token);
+            records = await shopStore.LoadCatalogAsync(siteKey, token);
         }
         else
         {
@@ -107,10 +114,10 @@ internal static class ShowroomEndpoints
             return Results.BadRequest(new { error = "Mẫu đã chọn không còn trong catalog. Hãy tải lại trang." });
 
         var quote = new SavedQuote(request.RequestId, DateTimeOffset.UtcNow, name, contact, request.BudgetVnd,
-            notes, skus.Select(sku => catalog[sku]).ToArray(), request.ImageData);
+            notes, skus.Select(sku => catalog[sku]).ToArray(), request.ImageData, siteKey);
         return Accepted(await inbox.SaveAsync(quote, token));
 
-        IResult Accepted(SavedQuote saved) => saved.Matches(name, contact, request.BudgetVnd, notes, skus, request.ImageData)
+        IResult Accepted(SavedQuote saved) => saved.Matches(name, contact, request.BudgetVnd, notes, skus, request.ImageData, siteKey)
             ? Results.Ok(new { id = saved.Id })
             : Results.Conflict(new { error = "Mã này đã dùng cho một yêu cầu khác. Hãy mở lại biểu mẫu." });
     }
@@ -123,14 +130,22 @@ internal static class ShowroomEndpoints
     {
         http.Response.Headers.CacheControl = "no-store";
         if (await CheckStaffAsync(http, token) is { } error) return error;
-        return Results.Ok(await inbox.ListAsync(token));
+        var session = http.Items["AdminSession"] as AdminSessionState;
+        string[]? allowedSiteKeys = session is { } admin && !AdminAuthService.IsSuperAdmin(admin)
+            ? admin.User?.SiteKeys ?? []
+            : null;
+        var quotes = await inbox.ListAsync(token, allowedSiteKeys);
+        return Results.Ok(quotes);
     }
 
     private static async Task<IResult> ReadQuoteAsync(Guid id, IQuoteInbox inbox, HttpContext http, CancellationToken token)
     {
         http.Response.Headers.CacheControl = "no-store";
         if (await CheckStaffAsync(http, token) is { } error) return error;
-        return await inbox.ReadAsync(id, token) is { } quote ? Results.Ok(quote) : Results.NotFound();
+        if (await inbox.ReadAsync(id, token) is not { } quote) return Results.NotFound();
+        if (http.Items["AdminSession"] is AdminSessionState session && !AdminAuthService.CanAccessShop(session, quote.SiteKey))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(quote);
     }
 
     private static async Task<IResult?> CheckStaffAsync(HttpContext http, CancellationToken token)
@@ -139,7 +154,10 @@ internal static class ShowroomEndpoints
         {
             var session = await adminAuth.ResolveSessionAsync(http, token);
             if (session is { Enabled: true, Authenticated: true })
+            {
+                http.Items["AdminSession"] = session;
                 return null;
+            }
         }
 
         var key = AppSettings.Get("Showroom:StaffKey", "AICHAT_SHOWROOM_STAFF_KEY");

@@ -422,8 +422,8 @@ var csvData = CatalogData.ParseCsv("\uFEFFkind,sku,title,text,category,price,cur
 Check(csvData.Versioned && csvData.Records.Length == 2
     && csvData.Records[0].Title == "Laptop Nova \"Pro\", 16 inch"
     && csvData.Records[0].Attributes!["ram"] == "16GB"
-    && csvData.Records[0].Attributes["warranty"] == "24 tháng"
-    && !csvData.Records[0].Attributes.ContainsKey("size")
+    && csvData.Records[0].Attributes!["warranty"] == "24 tháng"
+    && !csvData.Records[0].Attributes!.ContainsKey("size")
     && csvData.Records[1].Attributes!["size"] == "M"
     && csvData.Records[1].Price == new CatalogPrice(350000, "VND"),
     "CatalogData.ParseCsv must handle BOM, quoted commas/quotes, default currency, and industry attributes.");
@@ -512,6 +512,28 @@ Check(PostgresSchema.BuildDdl().Contains("allowed_origins JSONB NOT NULL DEFAULT
     "Postgres schema must include allowed_origins column on shops.");
 Check(PostgresSchema.BuildDdl().Contains("CREATE TABLE IF NOT EXISTS admin_users"),
     "Postgres schema must include admin_users table.");
+string securityDdl = PostgresSchema.BuildDdl();
+Check(securityDdl.Contains("ALTER TABLE quotes ADD COLUMN IF NOT EXISTS site_key VARCHAR(64) NULL")
+    && securityDdl.Contains("ALTER TABLE quotes ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'new'")
+    && securityDdl.Contains("idx_quotes_site_created")
+    && securityDdl.Contains("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS site_key VARCHAR(64) NULL")
+    && securityDdl.Contains("idx_conversations_site_updated"),
+    "Postgres migrations must add indexed tenant keys and quote status to existing databases.");
+
+var quoteProduct = new CatalogProduct("SKU-1", "Lamp", null, null, null, null, null);
+var tenantQuote = new SavedQuote(Guid.NewGuid(), DateTimeOffset.UtcNow, "Name", "mail@example.com", null,
+    "", [quoteProduct], null, "shop-a");
+Check(tenantQuote.Status == "new"
+    && tenantQuote.Matches("Name", "mail@example.com", null, "", ["SKU-1"], null, "SHOP-A")
+    && !tenantQuote.Matches("Name", "mail@example.com", null, "", ["SKU-1"], null, "shop-b")
+    && !tenantQuote.Matches("Name", "mail@example.com", null, "", ["SKU-1"], null, null),
+    "Quote idempotency must include tenant identity while preserving default status.");
+using var tenantSettings = System.Text.Json.JsonDocument.Parse("""{"siteKey":" Shop-A "}""");
+var tenantChat = new ConversationDto(Guid.NewGuid(), "Tenant chat", false, "", tenantSettings.RootElement.Clone(),
+    null, DateTimeOffset.UtcNow, []);
+Check(PostgresConversationStore.ConversationSiteKey(tenantChat) == "shop-a"
+    && PostgresConversationStore.ConversationSiteKey(tenantChat with { Settings = null }) is null,
+    "Conversation tenant lookup must normalize settings.siteKey and treat absent metadata as unscoped.");
 
 string pwHash = PostgresAdminStore.HashPassword("StrongPass#2026");
 Check(PostgresAdminStore.VerifyPassword("StrongPass#2026", pwHash)

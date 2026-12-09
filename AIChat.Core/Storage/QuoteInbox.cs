@@ -6,7 +6,7 @@ public interface IQuoteInbox
 {
     Task<SavedQuote> SaveAsync(SavedQuote quote, CancellationToken token);
     Task<SavedQuote?> ReadAsync(Guid id, CancellationToken token);
-    Task<List<QuotePreview>> ListAsync(CancellationToken token);
+    Task<List<QuotePreview>> ListAsync(CancellationToken token, string[]? allowedSiteKeys = null);
 }
 
 public sealed class QuoteInbox : IQuoteInbox
@@ -45,15 +45,23 @@ public sealed class QuoteInbox : IQuoteInbox
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    public async Task<List<QuotePreview>> ListAsync(CancellationToken token)
+    public async Task<List<QuotePreview>> ListAsync(CancellationToken token, string[]? allowedSiteKeys = null)
     {
         var quotes = new List<QuotePreview>();
-        if (!Directory.Exists(directory)) return quotes;
-        var files = Directory.EnumerateFiles(directory, "*.json").OrderByDescending(File.GetLastWriteTimeUtc).Take(50);
+        if (allowedSiteKeys is { Length: 0 } || !Directory.Exists(directory)) return quotes;
+        var allowed = allowedSiteKeys is { Length: > 0 }
+            ? new HashSet<string>(allowedSiteKeys.Select(k => k.Trim()), StringComparer.OrdinalIgnoreCase)
+            : null;
+        var files = Directory.EnumerateFiles(directory, "*.json").OrderByDescending(File.GetLastWriteTimeUtc);
         foreach (string path in files)
         {
+            if (quotes.Count >= 50) break;
             if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && await ReadAsync(id, token) is { } quote)
-                quotes.Add(new(quote.Id, quote.CreatedAt, quote.Name, quote.BudgetVnd, quote.Products.Select(item => item.Title).ToArray()));
+            {
+                if (allowed is not null && (string.IsNullOrWhiteSpace(quote.SiteKey) || !allowed.Contains(quote.SiteKey.Trim())))
+                    continue;
+                quotes.Add(new(quote.Id, quote.CreatedAt, quote.Name, quote.BudgetVnd, quote.Products.Select(item => item.Title).ToArray(), quote.SiteKey, quote.Status));
+            }
         }
         return quotes;
     }
@@ -62,11 +70,13 @@ public sealed class QuoteInbox : IQuoteInbox
 }
 
 public sealed record SavedQuote(Guid Id, DateTimeOffset CreatedAt, string Name, string Contact, int? BudgetVnd,
-    string Notes, CatalogProduct[] Products, string? ImageData)
+    string Notes, CatalogProduct[] Products, string? ImageData, string? SiteKey = null, string Status = "new")
 {
-    public bool Matches(string name, string contact, int? budget, string notes, string[] skus, string? image) =>
+    public bool Matches(string name, string contact, int? budget, string notes, string[] skus, string? image, string? siteKey = null) =>
         Name == name && Contact == contact && BudgetVnd == budget && Notes == notes && ImageData == image
+        && string.Equals(SiteKey, siteKey, StringComparison.OrdinalIgnoreCase)
         && Products.Select(product => product.Sku).SequenceEqual(skus, StringComparer.OrdinalIgnoreCase);
 }
 
-public sealed record QuotePreview(Guid Id, DateTimeOffset CreatedAt, string Name, int? BudgetVnd, string[] Products);
+public sealed record QuotePreview(Guid Id, DateTimeOffset CreatedAt, string Name, int? BudgetVnd, string[] Products,
+    string? SiteKey = null, string Status = "new");

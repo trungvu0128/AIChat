@@ -1,6 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -86,7 +87,7 @@ async function startApp(catalogPath, extraEnv = {}) {
   child.stderr.on("data", chunk => { logs += chunk; });
   for (let i = 0; i < 100; i++) {
     if (child.exitCode !== null) throw Error(logs);
-    try { if ((await fetch(address)).status === 404) return { child, address }; } catch { }
+    try { if ((await fetch(address + "/api/__ready")).status === 404) return { child, address }; } catch { }
     await delay(100);
   }
   await stopApp(child);
@@ -535,6 +536,143 @@ test("postgres capabilities and unconfigured /api/chats fallback return clean st
   assert.equal(chatsRes.status, 503);
   const body = await chatsRes.json();
   assert.match(body.error, /PostgreSQL/);
+});
+test("widget static response gets awaited CSP frame ancestors", async () => {
+  const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
+    AICHAT_SERVE_STATIC: "true",
+    AICHAT_ALLOWED_ORIGINS: "https://server.example"
+  });
+  try {
+    const response = await fetch(address + "/widget.html?siteKey=tenant-a");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-security-policy"), "frame-ancestors *");
+  } finally { await stopApp(child); }
+});
+
+test("forwarded headers drive client IP and secure admin cookies", async () => {
+  const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
+    AICHAT_TRUST_PROXY_HEADERS: "true",
+    AICHAT_ADMIN_KEY: "forwarding-secret",
+    AICHAT_RATE_LIMIT_CHAT_IP: "1"
+  });
+  try {
+    const login = await fetch(address + "/api/admin/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "http://localhost:5074", "X-Forwarded-Proto": "https" },
+      body: JSON.stringify({ key: "forwarding-secret" })
+    });
+    assert.equal(login.status, 200);
+    assert.match(login.headers.get("set-cookie") ?? "", /; secure/i);
+
+    const sendChat = ip => fetch(address + "/api/chat?useCatalog=false", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+      body: JSON.stringify({ messages: [user("hello")] })
+    });
+    assert.equal((await sendChat("203.0.113.10")).status, 200);
+    assert.equal((await sendChat("203.0.113.10")).status, 429);
+    assert.equal((await sendChat("203.0.113.11")).status, 200);
+  } finally { await stopApp(child); }
+});
+
+test("chat requests with siteKey share an aggregate shop limit", async () => {
+  const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
+    AICHAT_TRUST_PROXY_HEADERS: "true",
+    AICHAT_RATE_LIMIT_CHAT_IP: "20",
+    AICHAT_RATE_LIMIT_CHAT_SHOP: "1"
+  });
+  try {
+    const sendChat = ip => fetch(address + "/api/chat?useCatalog=false&siteKey=aggregate-shop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+      body: JSON.stringify({ messages: [user("hello")] })
+    });
+    assert.equal((await sendChat("203.0.113.20")).status, 200);
+    assert.equal((await sendChat("203.0.113.21")).status, 429);
+  } finally { await stopApp(child); }
+});
+
+test("quotes and conversations stay within an assigned shop", { skip: !process.env.AICHAT_TEST_POSTGRES_CONNECTION_STRING }, async () => {
+  const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
+    AICHAT_POSTGRES_CONNECTION_STRING: process.env.AICHAT_TEST_POSTGRES_CONNECTION_STRING
+  });
+  const origin = "http://localhost:5074";
+  const headers = (cookie, extra = {}) => ({ Origin: origin, ...(cookie ? { Cookie: cookie } : {}), ...extra });
+  const cookieFrom = response => (response.headers.get("set-cookie") ?? "").split(";")[0];
+  const json = value => ({ "Content-Type": "application/json", ...value });
+  try {
+    const bootstrap = await fetch(address + "/api/admin/bootstrap", {
+      method: "POST", headers: json({ Origin: origin }),
+      body: JSON.stringify({ username: "tenant-super-" + Date.now(), password: "StrongPass#2026", displayName: "Tenant Super" })
+    });
+    assert.equal(bootstrap.status, 200, "AICHAT_TEST_POSTGRES_CONNECTION_STRING must point to a fresh isolated test database");
+    const superCookie = cookieFrom(bootstrap);
+    const suffix = Date.now().toString(36);
+    const siteA = "tenant-a-" + suffix;
+    const siteB = "tenant-b-" + suffix;
+    const createShop = async siteKey => fetch(address + "/api/shops", {
+      method: "POST", headers: json(headers(superCookie)),
+      body: JSON.stringify({ siteKey, name: siteKey, industry: "general" })
+    });
+    assert.equal((await createShop(siteA)).status, 200);
+    assert.equal((await createShop(siteB)).status, 200);
+    for (const siteKey of [siteA, siteB]) {
+      const imported = await fetch(address + `/api/shops/${siteKey}/catalog/import`, {
+        method: "POST", headers: json(headers(superCookie)),
+        body: JSON.stringify({ format: "csv", replaceAll: true, content: "kind,sku,title,text,price\nproduct,LAMP-1,Lamp,Desk lamp,1000" })
+      });
+      assert.equal(imported.status, 200);
+    }
+
+    const quoteAId = randomUUID();
+    const quoteBId = randomUUID();
+    const createQuote = (siteKey, requestId) => fetch(address + "/api/showroom/quotes", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId, skus: ["LAMP-1"], name: "Buyer", contact: "buyer@example.com", siteKey })
+    });
+    assert.equal((await createQuote(siteA, quoteAId)).status, 200);
+    assert.equal((await createQuote(siteB, quoteBId)).status, 200);
+
+    const userName = "tenant-shop-" + suffix;
+    assert.equal((await fetch(address + "/api/admin/users", {
+      method: "POST", headers: json(headers(superCookie)),
+      body: JSON.stringify({ username: userName, password: "StrongPass#2026", displayName: "Shop Admin", role: "shop_owner", siteKeys: [siteA] })
+    })).status, 200);
+    const shopLogin = await fetch(address + "/api/admin/login", {
+      method: "POST", headers: json({ Origin: origin }),
+      body: JSON.stringify({ username: userName, password: "StrongPass#2026" })
+    });
+    assert.equal(shopLogin.status, 200);
+    const shopCookie = cookieFrom(shopLogin);
+
+    const quoteList = await (await fetch(address + "/api/showroom/quotes", { headers: headers(shopCookie) })).json();
+    assert.deepEqual(quoteList.map(quote => quote.id), [quoteAId]);
+    assert.equal((await fetch(address + `/api/showroom/quotes/${quoteBId}`, { headers: headers(shopCookie) })).status, 403);
+
+    const chatA = randomUUID();
+    const chatB = randomUUID();
+    const upsert = (id, siteKey) => fetch(address + `/api/chats/${id}`, {
+      method: "PUT", headers: json(headers(superCookie)),
+      body: JSON.stringify({ id, name: siteKey, pinned: false, context: "", settings: { siteKey }, updatedAt: new Date().toISOString(), messages: [] })
+    });
+    assert.equal((await upsert(chatA, siteA)).status, 200);
+    assert.equal((await upsert(chatB, siteB)).status, 200);
+    const chatList = await (await fetch(address + "/api/chats", { headers: headers(shopCookie) })).json();
+    assert.deepEqual(chatList.chats.map(chat => chat.id), [chatA]);
+    assert.equal((await fetch(address + `/api/chats/${chatB}`, {
+      method: "PATCH", headers: json(headers(shopCookie)), body: JSON.stringify({ pinned: true })
+    })).status, 403);
+    assert.equal((await fetch(address + `/api/chats/${chatB}`, { method: "DELETE", headers: headers(shopCookie) })).status, 403);
+    assert.equal((await fetch(address + `/api/chats/${chatB}`, {
+      method: "PUT", headers: json(headers(shopCookie)),
+      body: JSON.stringify({ id: chatB, name: "move", pinned: false, context: "", settings: { siteKey: siteA }, updatedAt: new Date().toISOString(), messages: [] })
+    })).status, 403);
+
+    const superQuotes = await (await fetch(address + "/api/showroom/quotes", { headers: headers(superCookie) })).json();
+    const superChats = await (await fetch(address + "/api/chats", { headers: headers(superCookie) })).json();
+    assert.ok(superQuotes.some(quote => quote.id === quoteAId) && superQuotes.some(quote => quote.id === quoteBId));
+    assert.ok(superChats.chats.some(chat => chat.id === chatA) && superChats.chats.some(chat => chat.id === chatB));
+  } finally { await stopApp(child); }
 });
 test("/api/robot/chat isolates robot tools from sales catalog and emits structured actions", async () => {
   const countBefore = calls.length;

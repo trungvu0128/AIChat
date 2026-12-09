@@ -13,8 +13,8 @@ public sealed class PostgresQuoteInbox(PostgresDatabase database) : IQuoteInbox
 
         await using var cmd = new NpgsqlCommand(
             """
-            INSERT INTO quotes (id, created_at, name, contact, budget_vnd, notes, products, image_data)
-            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+            INSERT INTO quotes (id, created_at, name, contact, budget_vnd, notes, products, image_data, site_key, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
             ON CONFLICT (id) DO NOTHING
             """, conn);
         cmd.Parameters.AddWithValue(quote.Id);
@@ -25,6 +25,8 @@ public sealed class PostgresQuoteInbox(PostgresDatabase database) : IQuoteInbox
         cmd.Parameters.AddWithValue(quote.Notes);
         cmd.Parameters.Add(new NpgsqlParameter { Value = JsonSerializer.Serialize(quote.Products, JsonSerializerOptions.Web), NpgsqlDbType = NpgsqlDbType.Jsonb });
         cmd.Parameters.AddWithValue((object?)quote.ImageData ?? DBNull.Value);
+        cmd.Parameters.AddWithValue((object?)quote.SiteKey ?? DBNull.Value);
+        cmd.Parameters.AddWithValue(quote.Status);
 
         int rows = await cmd.ExecuteNonQueryAsync(token);
         if (rows == 0 && await ReadAsync(quote.Id, token) is { } existing)
@@ -39,7 +41,7 @@ public sealed class PostgresQuoteInbox(PostgresDatabase database) : IQuoteInbox
 
         await using var cmd = new NpgsqlCommand(
             """
-            SELECT id, created_at, name, contact, budget_vnd, notes, products, image_data
+            SELECT id, created_at, name, contact, budget_vnd, notes, products, image_data, site_key, status
             FROM quotes
             WHERE id = $1
             """, conn);
@@ -57,21 +59,35 @@ public sealed class PostgresQuoteInbox(PostgresDatabase database) : IQuoteInbox
             reader.IsDBNull(4) ? null : reader.GetInt32(4),
             reader.GetString(5),
             products,
-            reader.IsDBNull(7) ? null : reader.GetString(7));
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.GetString(9));
     }
 
-    public async Task<List<QuotePreview>> ListAsync(CancellationToken token)
+    public async Task<List<QuotePreview>> ListAsync(CancellationToken token, string[]? allowedSiteKeys = null)
     {
+        if (allowedSiteKeys is { Length: 0 }) return [];
         var dataSource = await database.GetDataSourceAsync(token);
         await using var conn = await dataSource.OpenConnectionAsync(token);
 
-        await using var cmd = new NpgsqlCommand(
-            """
-            SELECT id, created_at, name, budget_vnd, products
-            FROM quotes
-            ORDER BY created_at DESC
-            LIMIT 50
-            """, conn);
+        string sql = allowedSiteKeys is { Length: > 0 }
+            ? """
+              SELECT id, created_at, name, budget_vnd, products, site_key, status
+              FROM quotes
+              WHERE lower(btrim(site_key)) = ANY($1)
+              ORDER BY created_at DESC
+              LIMIT 50
+              """
+            : """
+              SELECT id, created_at, name, budget_vnd, products, site_key, status
+              FROM quotes
+              ORDER BY created_at DESC
+              LIMIT 50
+              """;
+
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        if (allowedSiteKeys is { Length: > 0 })
+            cmd.Parameters.AddWithValue(allowedSiteKeys.Select(k => k.Trim().ToLowerInvariant()).ToArray());
 
         var quotes = new List<QuotePreview>();
         await using var reader = await cmd.ExecuteReaderAsync(token);
@@ -83,7 +99,8 @@ public sealed class PostgresQuoteInbox(PostgresDatabase database) : IQuoteInbox
                 reader.GetFieldValue<DateTimeOffset>(1),
                 reader.GetString(2),
                 reader.IsDBNull(3) ? null : reader.GetInt32(3),
-                products.Select(item => item.Title).ToArray()));
+                products.Select(item => item.Title).ToArray(),
+                reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetString(6)));
         }
         return quotes;
     }

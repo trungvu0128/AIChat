@@ -26,6 +26,28 @@ internal static class WebChat
         if (OperatingSystem.IsWindows())
             builder.Logging.AddFilter<EventLogLoggerProvider>(null, LogLevel.None);
         var security = SecurityOptions.FromSettings();
+        PartitionedRateLimiter<HttpContext>? chatLimiter = null;
+        if (security.RateLimitEnabled)
+        {
+            chatLimiter = PartitionedRateLimiter.CreateChained(
+                PartitionedRateLimiter.Create<HttpContext, string>(http =>
+                    RateLimitPartition.GetSlidingWindowLimiter(ClientIp(http), _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = security.ChatPerMinutePerIp,
+                        Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 4, QueueLimit = 0
+                    })),
+                PartitionedRateLimiter.Create<HttpContext, string>(http =>
+                {
+                    string? siteKey = ChatSiteKey(http);
+                    return siteKey is null
+                        ? RateLimitPartition.GetNoLimiter("no-site")
+                        : RateLimitPartition.GetSlidingWindowLimiter(siteKey, _ => new SlidingWindowRateLimiterOptions
+                        {
+                            PermitLimit = security.ChatPerMinutePerShop,
+                            Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 4, QueueLimit = 0
+                        });
+                }));
+        }
         builder.Services.AddSingleton(security);
         builder.Services.AddSingleton<AdminAuthService>();
         builder.Services.AddMemoryCache();
@@ -44,20 +66,6 @@ internal static class WebChat
                         new { error = "Bạn gửi yêu cầu quá nhanh. Vui lòng chờ một lát rồi thử lại." },
                         token);
                 };
-
-                options.AddPolicy("chat", http =>
-                {
-                    string ip = ClientIp(http);
-                    string siteKey = http.Request.Query["siteKey"].ToString().Trim().ToLowerInvariant();
-                    string partition = string.IsNullOrEmpty(siteKey) ? ip : $"{ip}:{siteKey}";
-                    return RateLimitPartition.GetSlidingWindowLimiter(partition, _ => new SlidingWindowRateLimiterOptions
-                    {
-                        PermitLimit = security.ChatPerMinutePerIp,
-                        Window = TimeSpan.FromMinutes(1),
-                        SegmentsPerWindow = 4,
-                        QueueLimit = 0
-                    });
-                });
 
                 options.AddPolicy("expensive", http =>
                     RateLimitPartition.GetFixedWindowLimiter(ClientIp(http), _ => new FixedWindowRateLimiterOptions
@@ -129,10 +137,14 @@ internal static class WebChat
         await using var app = builder.Build();
         if (security.TrustProxyHeaders)
         {
-            app.UseForwardedHeaders(new ForwardedHeadersOptions
+            var forwardedOptions = new ForwardedHeadersOptions
             {
-                ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
-            });
+                ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+                ForwardLimit = 2
+            };
+            forwardedOptions.KnownIPNetworks.Clear();
+            forwardedOptions.KnownProxies.Clear();
+            app.UseForwardedHeaders(forwardedOptions);
         }
         if (app.Services.GetService<PostgresDatabase>() is { } postgres)
         {
@@ -153,7 +165,7 @@ internal static class WebChat
                 {
                     http.Response.Headers.AccessControlAllowOrigin = origin;
                     http.Response.Headers.AccessControlAllowCredentials = "true";
-                    http.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization, X-Embed-Origin";
+                    http.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization, X-Embed-Origin, X-Site-Key";
                     http.Response.Headers.AccessControlAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
                     http.Response.Headers.Append("Vary", "Origin");
                 }
@@ -172,6 +184,32 @@ internal static class WebChat
             app.UseRateLimiter();
         }
 
+        if (chatLimiter is not null)
+        {
+            app.Use(async (http, next) =>
+            {
+                bool isChat = HttpMethods.IsPost(http.Request.Method)
+                    && (http.Request.Path.Equals("/api/chat", StringComparison.OrdinalIgnoreCase)
+                        || http.Request.Path.Equals("/api/robot/chat", StringComparison.OrdinalIgnoreCase));
+                if (isChat)
+                {
+                    using var lease = await chatLimiter.AcquireAsync(http, 1, http.RequestAborted);
+                    if (!lease.IsAcquired)
+                    {
+                        http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                        http.Response.Headers.RetryAfter = lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
+                            ? Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture)
+                            : "15";
+                        await http.Response.WriteAsJsonAsync(
+                            new { error = "Bạn gửi yêu cầu quá nhanh. Vui lòng chờ một lát rồi thử lại." },
+                            http.RequestAborted);
+                        return;
+                    }
+                }
+                await next();
+            });
+        }
+
         if (string.Equals(AppSettings.Get("Server:ServeStatic", "AICHAT_SERVE_STATIC"), "true", StringComparison.OrdinalIgnoreCase))
         {
             string? staticRoot = ResolveStaticWebRoot();
@@ -183,27 +221,30 @@ internal static class WebChat
                 contentTypes.Mappings[".wasm"] = "application/wasm";
                 contentTypes.Mappings[".mjs"] = "text/javascript";
                 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
+                app.Use(async (http, next) =>
+                {
+                    if (string.Equals(http.Request.Path.Value, "/widget.html", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string? siteKey = CatalogData.Clean(http.Request.Query["siteKey"].ToString());
+                        string[]? shopOrigins = null;
+                        if (siteKey is not null && http.RequestServices.GetService<PostgresShopStore>() is { } shopStore)
+                        {
+                            var shop = await shopStore.GetBySiteKeyAsync(siteKey, http.RequestAborted);
+                            shopOrigins = shop?.AllowedOrigins;
+                        }
+                        http.Response.Headers["Content-Security-Policy"] = OriginValidator.BuildFrameAncestors(security.ServerOrigins, shopOrigins);
+                    }
+                    await next();
+                });
                 app.UseStaticFiles(new StaticFileOptions
                 {
                     FileProvider = fileProvider,
                     ContentTypeProvider = contentTypes,
-                    OnPrepareResponse = async ctx =>
+                    OnPrepareResponse = ctx =>
                     {
                         if (ctx.Context.Request.Path.StartsWithSegments("/vad", StringComparison.OrdinalIgnoreCase))
                         {
                             ctx.Context.Response.Headers["Cache-Control"] = "public, max-age=604800, immutable";
-                        }
-                        if (string.Equals(ctx.Context.Request.Path.Value, "/widget.html", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string? siteKey = CatalogData.Clean(ctx.Context.Request.Query["siteKey"].ToString());
-                            string[]? shopOrigins = null;
-                            if (siteKey is not null && ctx.Context.RequestServices.GetService<PostgresShopStore>() is { } shopStore)
-                            {
-                                var shop = await shopStore.GetBySiteKeyAsync(siteKey, ctx.Context.RequestAborted);
-                                shopOrigins = shop?.AllowedOrigins;
-                            }
-                            ctx.Context.Response.Headers["Content-Security-Policy"] =
-                                OriginValidator.BuildFrameAncestors(security.ServerOrigins, shopOrigins);
                         }
                     }
                 });
@@ -294,8 +335,6 @@ internal static class WebChat
         {
             sttEndpoint.RequireRateLimiting("expensive");
             ttsEndpoint.RequireRateLimiting("expensive");
-            chatEndpoint.RequireRateLimiting("chat");
-            robotEndpoint.RequireRateLimiting("chat");
         }
 
         if (app.Services.GetService<ITextToSpeechClient>() is not null && app.Services.GetService<HttpClient>() is { } startupHttp)
@@ -313,6 +352,13 @@ internal static class WebChat
 
     private static string ClientIp(HttpContext http) =>
         http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+    private static string? ChatSiteKey(HttpContext http)
+    {
+        string raw = http.Request.Query["siteKey"].ToString();
+        if (string.IsNullOrWhiteSpace(raw)) raw = http.Request.Headers["X-Site-Key"].ToString();
+        return PostgresShopStore.TryNormalizeSiteKey(raw, out string normalized) ? normalized : null;
+    }
 
     private static bool IsPublicWidgetPath(PathString path, string method) =>
         path.StartsWithSegments("/api/chat") && !path.StartsWithSegments("/api/chat/playground") && !path.StartsWithSegments("/api/chat/prompt-preview")
@@ -672,7 +718,9 @@ internal static class WebChat
 
         try
         {
-            var chats = await store.ListAsync(q, token);
+            var session = GetSession(http);
+            var chats = await store.ListAsync(q, token,
+                AdminAuthService.IsSuperAdmin(session) ? null : session.User?.SiteKeys ?? []);
             return Results.Ok(new { chats });
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
@@ -687,12 +735,18 @@ internal static class WebChat
     {
         if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
             return PostgresUnavailable();
-        if (request.Chats is null || request.Chats.Length > 200)
+        ConversationDto[]? chatsToImport = request.Chats;
+        if (chatsToImport is null || chatsToImport.Length > 200)
             return Results.BadRequest(new { error = "Danh sách import không hợp lệ (tối đa 200 cuộc trò chuyện)." });
+
+        var session = GetSession(http);
+        if (!AdminAuthService.IsSuperAdmin(session)
+            && chatsToImport.Any(chat => !AdminAuthService.CanAccessShop(session, PostgresConversationStore.ConversationSiteKey(chat))))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
 
         try
         {
-            int imported = await store.ImportMissingAsync(request.Chats, token);
+            int imported = await store.ImportMissingAsync(chatsToImport, token);
             return Results.Ok(new { imported });
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
@@ -709,8 +763,14 @@ internal static class WebChat
         if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
             return PostgresUnavailable();
 
+        var session = GetSession(http);
         try
         {
+            var existingChat = await store.GetAsync(id, token);
+            if (!AdminAuthService.IsSuperAdmin(session)
+                && ((existingChat is not null && !AdminAuthService.CanAccessShop(session, PostgresConversationStore.ConversationSiteKey(existingChat)))
+                    || !AdminAuthService.CanAccessShop(session, PostgresConversationStore.ConversationSiteKey(chat))))
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
             var saved = await store.UpsertAsync(chat with { Id = id }, token);
             return Results.Ok(new { chat = saved });
         }
@@ -728,8 +788,19 @@ internal static class WebChat
         if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
             return PostgresUnavailable();
 
+        var session = GetSession(http);
         try
         {
+            var existingChat = await store.GetAsync(id, token);
+            if (existingChat is not null && !AdminAuthService.IsSuperAdmin(session))
+            {
+                string? oldSite = PostgresConversationStore.ConversationSiteKey(existingChat);
+                string? newSite = patch.Settings is { } settings
+                    ? PostgresConversationStore.SiteKeyFromSettings(settings)
+                    : oldSite;
+                if (!AdminAuthService.CanAccessShop(session, oldSite) || !AdminAuthService.CanAccessShop(session, newSite))
+                    return Results.StatusCode(StatusCodes.Status403Forbidden);
+            }
             bool found = await store.PatchAsync(id, patch, token);
             return found ? Results.Ok(new { ok = true }) : Results.NotFound();
         }
@@ -747,8 +818,13 @@ internal static class WebChat
         if (http.RequestServices.GetService<PostgresConversationStore>() is not { } store)
             return PostgresUnavailable();
 
+        var session = GetSession(http);
         try
         {
+            var existingChat = await store.GetAsync(id, token);
+            if (existingChat is not null && !AdminAuthService.IsSuperAdmin(session)
+                && !AdminAuthService.CanAccessShop(session, PostgresConversationStore.ConversationSiteKey(existingChat)))
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
             await store.DeleteAsync(id, token);
             return Results.Ok(new { ok = true });
         }

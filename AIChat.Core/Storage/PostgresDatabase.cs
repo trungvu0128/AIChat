@@ -22,6 +22,7 @@ public static class PostgresSchema
             pinned BOOLEAN NOT NULL DEFAULT FALSE,
             context TEXT NOT NULL DEFAULT '',
             settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+            site_key VARCHAR(64) NULL,
             memory_summary TEXT NULL,
             memory_covered INT NOT NULL DEFAULT 0,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -34,6 +35,9 @@ public static class PostgresSchema
             ON conversations USING gin (immutable_unaccent(lower(title)) gin_trgm_ops);
         CREATE INDEX IF NOT EXISTS idx_conversations_settings_gin
             ON conversations USING gin (settings jsonb_path_ops);
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS site_key VARCHAR(64) NULL;
+        UPDATE conversations SET site_key = NULLIF(lower(btrim(settings->>'siteKey')), '') WHERE site_key IS NULL AND settings ? 'siteKey';
+        CREATE INDEX IF NOT EXISTS idx_conversations_site_updated ON conversations (site_key, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS conversation_messages (
             id BIGSERIAL PRIMARY KEY,
@@ -64,11 +68,17 @@ public static class PostgresSchema
             budget_vnd INT NULL,
             notes TEXT NOT NULL DEFAULT '',
             products JSONB NOT NULL,
-            image_data TEXT NULL
+            image_data TEXT NULL,
+            site_key VARCHAR(64) NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'new'
         );
+
+        ALTER TABLE quotes ADD COLUMN IF NOT EXISTS site_key VARCHAR(64) NULL;
+        ALTER TABLE quotes ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'new';
 
         CREATE INDEX IF NOT EXISTS idx_quotes_created
             ON quotes (created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_quotes_site_created ON quotes (site_key, created_at DESC);
 
         CREATE TABLE IF NOT EXISTS shops (
             id UUID PRIMARY KEY,
