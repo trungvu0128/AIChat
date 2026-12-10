@@ -10,12 +10,13 @@ namespace AIChat;
 
 // A plugin instance belongs to a single reply. Only the embedding cache is shared across chats.
 public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, string? imageSource, ILogger logger,
-    bool versioned = false, Func<string, Task>? onStatus = null, string? sourceKey = null) : IChatPlugin
+    bool versioned = false, Func<string, Task>? onStatus = null, string? sourceKey = null, string? userQuestion = null) : IChatPlugin
 {
     public const int ContextReserve = 3_072;
     string IChatPlugin.Name => "sales_catalog";
     int IChatPlugin.ContextReserve => ContextReserve;
     private const int PageSize = 5;
+    private readonly bool autoIncludeSizeChart = IsSizeChartIntent(userQuestion);
     private readonly CatalogItem[] productRecords = items.Where(item => item.RecordKind == CatalogData.Product).ToArray();
     private readonly List<CatalogImage> images = [];
     private readonly List<CatalogProduct> products = [];
@@ -65,19 +66,21 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
             || string.Equals(item.Sku?.Trim(), key, StringComparison.OrdinalIgnoreCase)).ToArray();
     }
 
-    [Description("List catalog records in source order. Optionally select a record kind, exact titles or an offset, and show photos.")]
+    [Description("List catalog records in source order. Optionally select a record kind, exact titles or an offset, and show product photos or size chart images.")]
     private async Task<JsonElement> ReadCatalogToolAsync(string[]? titles = null, string[]? excludeTitles = null, int offset = 0, bool showImages = false,
-        bool includeNonProducts = false, string? kind = null)
+        bool includeNonProducts = false, string? kind = null, bool showSizeChart = false)
     {
-        await ReportStatusAsync(titles is { Length: > 0 }
-            ? "Đang xem chi tiết sản phẩm trong danh mục…"
-            : offset > 0 ? "Đang đọc tiếp danh mục sản phẩm…" : "Đang xem danh mục sản phẩm…");
-        return ReadCatalog(titles, excludeTitles, offset, showImages, includeNonProducts, kind);
+        await ReportStatusAsync(showSizeChart
+            ? "Đang lấy ảnh bảng size từ danh mục…"
+            : titles is { Length: > 0 }
+                ? "Đang xem chi tiết sản phẩm trong danh mục…"
+                : offset > 0 ? "Đang đọc tiếp danh mục sản phẩm…" : "Đang xem danh mục sản phẩm…");
+        return ReadCatalog(titles, excludeTitles, offset, showImages, includeNonProducts, kind, showSizeChart);
     }
 
-    [Description("List catalog records in source order. Optionally select a record kind, exact titles or an offset, and show photos.")]
+    [Description("List catalog records in source order. Optionally select a record kind, exact titles or an offset, and show product photos or size chart images.")]
     public JsonElement ReadCatalog(string[]? titles = null, string[]? excludeTitles = null, int offset = 0, bool showImages = false,
-        bool includeNonProducts = false, string? kind = null)
+        bool includeNonProducts = false, string? kind = null, bool showSizeChart = false)
     {
         var include = new HashSet<string>(titles ?? [], StringComparer.OrdinalIgnoreCase);
         var exclude = new HashSet<string>(excludeTitles ?? [], StringComparer.OrdinalIgnoreCase);
@@ -89,8 +92,8 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         Fallback = filtered.Length == 0 ? "Không tìm thấy mục phù hợp trong catalog."
             : $"Catalog có {filtered.Length} mục phù hợp." + "\n\n"
                 + string.Join("\n", page.Select(item => $"- **{item.Title}** {Excerpt(item.Text, 180)}"));
-        RecordResults(page, showImages);
-        return Page(filtered, offset);
+        bool attachedSizeChart = RecordResults(page, showImages, showSizeChart || autoIncludeSizeChart);
+        return Page(filtered, offset, sizeChartDisplayed: attachedSizeChart);
     }
 
     [Description("Search product, service or knowledge records. Use a short keyword phrase or structured filters (minPrice/maxPrice, sortBy, category, availability, attributes). Use ReadCatalog for inventory counts.")]
@@ -103,7 +106,8 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         [Description("Exact availability: in_stock, out_of_stock, available, unavailable or on_request.")] string? availability = null,
         [Description("Optional attribute filters, e.g. [{name:'size',value:'II'}].")] CatalogAttributeFilter[]? attributes = null,
         [Description("Minimum price in the specified currency.")] decimal? minPrice = null,
-        [Description("Sort order: relevance (default), price_asc, or price_desc.")] string? sortBy = null)
+        [Description("Sort order: relevance (default), price_asc, or price_desc.")] string? sortBy = null,
+        [Description("Set true when the user asks to view the size chart image for matching products.")] bool showSizeChart = false)
     {
         // Step 1: Chuẩn hóa và kiểm tra hợp lệ các bộ lọc truy vấn (Query Construction validation)
         if (!TryNormalizeFilters(query, kind, category, minPrice, maxPrice, currency, availability, attributes, sortBy,
@@ -112,9 +116,12 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
             return invalidResult;
         }
 
-        await ReportStatusAsync(filters.Query is null
-            ? "Đang lọc sản phẩm trong danh mục…"
-            : $"Đang tìm “{Excerpt(filters.Query, 36)}” trong danh mục…");
+        bool includeSizeChart = showSizeChart || autoIncludeSizeChart || IsSizeChartIntent(filters.Query);
+        await ReportStatusAsync(includeSizeChart
+            ? "Đang tìm sản phẩm và ảnh bảng size trong danh mục…"
+            : filters.Query is null
+                ? "Đang lọc sản phẩm trong danh mục…"
+                : $"Đang tìm “{Excerpt(filters.Query, 36)}” trong danh mục…");
 
         // Step 2: Lọc tập ứng viên theo bộ lọc có cấu trúc (kind, category, giá min/max, tồn kho, thuộc tính)
         var candidates = FilterCandidates(includeNonProducts, filters, relaxSoftFilters: false);
@@ -122,10 +129,10 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         {
             var sorted = CatalogRanker.ApplySort(candidates, filters.SortBy);
             if (sorted.Length > 0 || !filters.HasRelaxableFilters)
-                return RecordMatches(sorted, byImage: false);
+                return RecordMatches(sorted, byImage: false, includeSizeChart: includeSizeChart);
 
             // Step 6 (không có query): Nới nhẹ bộ lọc category/attributes/availability nếu quá chặt
-            return TryRelaxedNoQuerySearch(includeNonProducts, filters);
+            return TryRelaxedNoQuerySearch(includeNonProducts, filters, includeSizeChart);
         }
 
         // Step 3: Ưu tiên khớp chính xác ID / SKU / tiêu đề trong tập ứng viên
@@ -133,14 +140,14 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         {
             var exact = Named(filters.Query).Intersect(candidates).ToArray();
             if (exact.Length > 0)
-                return RecordMatches(CatalogRanker.ApplySort(exact, filters.SortBy), byImage: false);
+                return RecordMatches(CatalogRanker.ApplySort(exact, filters.SortBy), byImage: false, includeSizeChart: includeSizeChart);
 
             // Step 4 & 5: Chạy Hybrid Search (Lexical/Fuzzy + Semantic Vector) rồi trộn điểm bằng RRF + Business Boost
             var hybrid = await RunHybridAndFuseAsync(candidates, filters, cancellationToken);
             if (hybrid.UnavailableResult is { } unavailable)
                 return unavailable;
             if (hybrid.Matches.Length > 0)
-                return RecordMatches(hybrid.Matches, byImage: false);
+                return RecordMatches(hybrid.Matches, byImage: false, includeSizeChart: includeSizeChart);
         }
 
         // Step 6 (Corrective RAG nhẹ): Nếu trả về 0 kết quả và đang có bộ lọc mềm (category/attributes/availability),
@@ -155,7 +162,7 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
                     ? CatalogRanker.ApplySort(exactRelaxed, filters.SortBy)
                     : (await RunHybridAndFuseAsync(relaxedCandidates, filters, cancellationToken)).Matches;
                 if (relaxedMatches.Length > 0)
-                    return RecordRelaxedMatches(relaxedMatches, filters.RelaxedFilterNames());
+                    return RecordRelaxedMatches(relaxedMatches, filters.RelaxedFilterNames(), includeSizeChart);
             }
         }
 
@@ -309,25 +316,26 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         return new(fused, null);
     }
 
-    private JsonElement TryRelaxedNoQuerySearch(bool includeNonProducts, NormalizedSearchFilters filters)
+    private JsonElement TryRelaxedNoQuerySearch(bool includeNonProducts, NormalizedSearchFilters filters, bool includeSizeChart)
     {
         var relaxed = CatalogRanker.ApplySort(
             FilterCandidates(includeNonProducts, filters, relaxSoftFilters: true),
             filters.SortBy);
         return relaxed.Length > 0
-            ? RecordRelaxedMatches(relaxed, filters.RelaxedFilterNames())
+            ? RecordRelaxedMatches(relaxed, filters.RelaxedFilterNames(), includeSizeChart)
             : RecordMatches([], byImage: false);
     }
 
-    private JsonElement RecordRelaxedMatches(CatalogItem[] matches, string[] relaxedFilters)
+    private JsonElement RecordRelaxedMatches(CatalogItem[] matches, string[] relaxedFilters, bool includeSizeChart = false)
     {
-        RecordResults(matches.Take(PageSize), includeImages: false);
+        bool sizeChartDisplayed = RecordResults(matches.Take(PageSize), includeImages: false, includeSizeChart: includeSizeChart);
         Fallback = "Không khớp đủ toàn bộ bộ lọc, gợi ý gần nhất trong catalog: "
             + string.Join(", ", matches.Take(PageSize).Select(item => item.Title)) + ".";
         return JsonSerializer.SerializeToElement(new
         {
             status = "relaxed_match",
             relaxedFilters,
+            sizeChartDisplayed,
             note = "No exact match satisfied all soft filters; showing closest items within the same kind and budget.",
             total = matches.Length,
             nextOffset = PageSize < matches.Length ? (int?)PageSize : null,
@@ -336,8 +344,9 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
                 id = item.RecordId, kind = item.RecordKind, title = item.Title, category = item.Category,
                 description = Excerpt(item.Text, 260),
                 hasImage = !string.IsNullOrWhiteSpace(item.ImageUrl),
+                hasSizeChart = TryGetSizeChartUrl(item) is not null,
                 sku = item.Sku, price = item.Money, priceVnd = item.VndPrice, dimensions = item.Dimensions,
-                availability = item.Availability, attributes = item.Attributes?.Take(5).ToDictionary(pair => pair.Key, pair => pair.Value),
+                availability = item.Availability, attributes = FilterPublicAttributes(item.Attributes, details: false),
                 sourceUrl = item.SourceUrl ?? item.ProductUrl
             })
         }, JsonSerializerOptions.Web);
@@ -369,16 +378,18 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
 
     private readonly record struct HybridSearchOutcome(CatalogItem[] Matches, JsonElement? UnavailableResult);
 
-    [Description("Look up one record by exact id, SKU or title. Supply a kind when the title is ambiguous.")]
-    private async Task<JsonElement> GetRecordToolAsync(string identifier, string? kind = null)
+    [Description("Look up one record by exact id, SKU or title. Set showSizeChart=true when the user asks for a size chart/measurements, or showImages=true to display the product photo.")]
+    private async Task<JsonElement> GetRecordToolAsync(string identifier, string? kind = null, bool showImages = false, bool showSizeChart = false)
     {
         if (!string.IsNullOrWhiteSpace(identifier))
-            await ReportStatusAsync($"Đang tra cứu “{Excerpt(identifier.Trim(), 36)}”…");
-        return GetRecord(identifier, kind);
+            await ReportStatusAsync(showSizeChart
+                ? $"Đang lấy bảng size cho “{Excerpt(identifier.Trim(), 36)}”…"
+                : $"Đang tra cứu “{Excerpt(identifier.Trim(), 36)}”…");
+        return GetRecord(identifier, kind, showImages, showSizeChart);
     }
 
-    [Description("Look up one record by exact id, SKU or title. Supply a kind when the title is ambiguous.")]
-    public JsonElement GetRecord(string identifier, string? kind = null)
+    [Description("Look up one record by exact id, SKU or title. Set showSizeChart=true when the user asks for a size chart/measurements, or showImages=true to display the product photo.")]
+    public JsonElement GetRecord(string identifier, string? kind = null, bool showImages = false, bool showSizeChart = false)
     {
         if (string.IsNullOrWhiteSpace(identifier) || identifier.Length > 200)
             return JsonSerializer.SerializeToElement(new { status = "invalid_identifier" });
@@ -387,7 +398,7 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         if (direct.Length == 1) matches = direct;
         if (matches.Length > 1)
             return Page(matches, 0, includeUrls: false, status: "ambiguous");
-        return RecordMatches(matches, false, details: true);
+        return RecordMatches(matches, showImages, details: true, includeSizeChart: showSizeChart || autoIncludeSizeChart);
     }
 
     [Description("Find visually similar catalog images for the attached image. Defaults to product photos when available.")]
@@ -437,46 +448,110 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         return JsonSerializer.SerializeToElement(new { status = "unavailable", message });
     }
 
-    private JsonElement RecordMatches(CatalogItem[] matches, bool byImage, bool details = false)
+    private JsonElement RecordMatches(CatalogItem[] matches, bool byImage, bool details = false, bool includeSizeChart = false)
     {
-        RecordResults(matches.Take(PageSize), byImage);
+        bool sizeChartDisplayed = RecordResults(matches.Take(PageSize), byImage, includeSizeChart);
         Fallback = matches.Length == 0 ? "Không tìm thấy mục liên quan trong catalog."
             : "Tìm thấy trong catalog: " + string.Join(", ", matches.Take(PageSize).Select(item => item.Title)) + ".";
-        return Page(matches, 0, details: details);
+        return Page(matches, 0, details: details, sizeChartDisplayed: sizeChartDisplayed);
     }
 
-    internal void RecordResults(IEnumerable<CatalogItem> records, bool includeImages)
+    internal bool RecordResults(IEnumerable<CatalogItem> records, bool includeImages, bool includeSizeChart = false)
     {
+        bool attachedSizeChart = false;
         foreach (var item in records)
         {
             if (sources.Count < 15)
                 sources.TryAdd(item.RecordId, new(item.RecordId, item.RecordKind, item.Title!, item.SourceUrl ?? item.ProductUrl));
             if (item.ToProduct() is { } product && products.All(existing => !string.Equals(existing.Sku, product.Sku, StringComparison.OrdinalIgnoreCase)))
                 products.Add(product);
-            if (includeImages && !string.IsNullOrWhiteSpace(item.ImageUrl) && !images.Any(image => image.Url == item.ImageUrl))
-                images.Add(new(item.Title!, item.ImageUrl));
+            if (includeImages && !string.IsNullOrWhiteSpace(item.ImageUrl)
+                && !images.Any(image => string.Equals(image.Url, item.ImageUrl, StringComparison.OrdinalIgnoreCase)))
+            {
+                images.Add(new(item.Title!, item.ImageUrl, item.ProductUrl ?? item.SourceUrl));
+            }
+            if (includeSizeChart && TryGetSizeChartUrl(item) is { } sizeChartUrl)
+            {
+                attachedSizeChart = true;
+                if (!images.Any(image => string.Equals(image.Url, sizeChartUrl, StringComparison.OrdinalIgnoreCase)))
+                {
+                    images.Add(new($"Bảng size — {BaseProductTitle(item)}", sizeChartUrl, item.ProductUrl ?? item.SourceUrl));
+                }
+            }
         }
+        return attachedSizeChart;
     }
 
     private static JsonElement Page(CatalogItem[] records, int offset, bool includeUrls = true, int pageSize = PageSize,
-        bool details = false, string? status = null)
+        bool details = false, string? status = null, bool sizeChartDisplayed = false)
     {
         return JsonSerializer.SerializeToElement(new
         {
             status = status ?? (records.Length == 0 ? "no_match" : "ok"),
             total = records.Length,
             nextOffset = offset + pageSize < records.Length ? (int?)(offset + pageSize) : null,
+            sizeChartDisplayed = sizeChartDisplayed ? (bool?)true : null,
             entries = records.Skip(offset).Take(pageSize).Select(item => new
             {
                 id = item.RecordId, kind = item.RecordKind, title = item.Title, category = item.Category,
                 description = Excerpt(item.Text, details ? 3_000 : 260),
                 hasImage = !string.IsNullOrWhiteSpace(item.ImageUrl),
+                hasSizeChart = TryGetSizeChartUrl(item) is not null,
                 sku = item.Sku, price = item.Money, priceVnd = item.VndPrice, dimensions = item.Dimensions,
-                availability = item.Availability, attributes = details ? item.Attributes
-                    : item.Attributes?.Take(5).ToDictionary(pair => pair.Key, pair => pair.Value),
+                availability = item.Availability, attributes = FilterPublicAttributes(item.Attributes, details),
                 sourceUrl = includeUrls ? item.SourceUrl ?? item.ProductUrl : null
             })
         }, JsonSerializerOptions.Web);
+    }
+
+    private static readonly HashSet<string> HiddenImageUrlAttributeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sizeChartUrl", "size_chart_url", "sizeChartImage", "size_chart_image", "imageUrl", "image_url"
+    };
+
+    private static readonly string[] SizeChartAttributeKeys =
+    [
+        "sizeChartUrl", "size_chart_url", "sizeChartImage", "size_chart_image", "sizeChart"
+    ];
+
+    internal static string? TryGetSizeChartUrl(CatalogItem item)
+    {
+        if (item.Attributes is null || item.Attributes.Count == 0) return null;
+        foreach (string key in SizeChartAttributeKeys)
+        {
+            if (item.Attributes.TryGetValue(key, out string? raw) && CatalogData.Clean(raw) is { } clean && CatalogData.IsHttpUrl(clean))
+                return clean;
+        }
+        return null;
+    }
+
+    internal static bool IsSizeChartIntent(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string folded = CatalogText.Fold(text);
+        return folded.Contains("bang size", StringComparison.Ordinal)
+            || folded.Contains("size chart", StringComparison.Ordinal)
+            || folded.Contains("sizechart", StringComparison.Ordinal)
+            || folded.Contains("so do", StringComparison.Ordinal)
+            || folded.Contains("thong so size", StringComparison.Ordinal)
+            || folded.Contains("huong dan chon size", StringComparison.Ordinal)
+            || folded.Contains("bang chon size", StringComparison.Ordinal);
+    }
+
+    private static Dictionary<string, string>? FilterPublicAttributes(IReadOnlyDictionary<string, string>? attributes, bool details)
+    {
+        if (attributes is null || attributes.Count == 0) return null;
+        var filtered = attributes.Where(pair => !HiddenImageUrlAttributeKeys.Contains(pair.Key));
+        if (!details) filtered = filtered.Take(8);
+        var result = filtered.ToDictionary(pair => pair.Key, pair => pair.Value);
+        return result.Count > 0 ? result : null;
+    }
+
+    private static string BaseProductTitle(CatalogItem item)
+    {
+        string title = (item.Title ?? item.Sku ?? "Sản phẩm").Trim();
+        int dash = title.IndexOf(" - ", StringComparison.Ordinal);
+        return dash > 2 ? title[..dash].Trim() : title;
     }
 
     private static string Excerpt(string? text, int length) =>

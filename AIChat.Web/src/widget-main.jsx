@@ -123,6 +123,7 @@ function ChatWidget() {
   const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
   const [embedBlockedOrigin, setEmbedBlockedOrigin] = useState("");
+  const [zoomImage, setZoomImage] = useState(null);
   const abortRef = useRef(null);
   const listRef = useRef(null);
   const inputRef = useRef(null);
@@ -355,7 +356,8 @@ function ChatWidget() {
         {
           role: "assistant",
           text: finalText,
-          products: result.products ?? []
+          products: result.products ?? [],
+          images: result.images ?? []
         }
       ]);
       setPending(null);
@@ -522,13 +524,48 @@ function ChatWidget() {
                   )}
                 </div>
 
-                {messages.map((msg, index) => (
+                {messages.map((msg, index) => {
+                  const shownProductUrls = new Set((msg.products ?? []).slice(0, 3).map(p => p.imageUrl).filter(Boolean));
+                  const galleryImages = (msg.images ?? []).filter(img => img?.url && !shownProductUrls.has(img.url));
+                  return (
                   <article key={index} className={`nw-msg ${msg.role}`}>
                     <div className="nw-bubble-text">
                       {msg.role === "assistant"
                         ? <ChatMarkdown text={visibleAssistantText(msg.text) || msg.text} />
                         : msg.text}
                     </div>
+                    {galleryImages.length > 0 && (
+                      <div className="nw-images">
+                        {galleryImages.slice(0, 4).map(image => (
+                          <figure className="nw-image-card" key={image.url}>
+                            <button
+                              type="button"
+                              className="nw-image-btn"
+                              onClick={() => setZoomImage(image)}
+                              title="Bấm để phóng to ảnh"
+                            >
+                              <img
+                                src={image.url}
+                                alt={image.title || "Hình ảnh đính kèm"}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                onError={e => {
+                                  const card = e.currentTarget.closest(".nw-image-card");
+                                  if (card) card.style.display = "none";
+                                }}
+                              />
+                              <span className="nw-image-zoom-hint">Phóng to</span>
+                            </button>
+                            {image.title && (
+                              <figcaption className="nw-image-caption">
+                                <span>{image.title}</span>
+                                <a href={image.url} target="_blank" rel="noopener noreferrer">Mở gốc ↗</a>
+                              </figcaption>
+                            )}
+                          </figure>
+                        ))}
+                      </div>
+                    )}
                     {msg.products?.length > 0 && (
                       <div className="nw-products">
                         {msg.products.slice(0, 3).map(product => (
@@ -539,27 +576,44 @@ function ChatWidget() {
                                 alt={product.title}
                                 loading="lazy"
                                 referrerPolicy="no-referrer"
+                                onClick={() => setZoomImage({ title: product.title, url: product.imageUrl })}
+                                style={{ cursor: "zoom-in" }}
                                 onError={e => { e.currentTarget.style.display = "none"; }}
                               />
                             )}
                             <div className="nw-product-meta">
                               <strong title={product.title}>{product.title}</strong>
-                              <span>{formatPrice(product)}</span>
+                              <div className="nw-product-footer">
+                                <span className="nw-product-price">{formatPrice(product)}</span>
+                                <div className="nw-product-actions">
+                                  {product.productUrl && (
+                                    <a
+                                      className="nw-product-link"
+                                      href={product.productUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                    >
+                                      Xem ↗
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="nw-product-ask"
+                                    disabled={Boolean(pending)}
+                                    onClick={() => sendMessage(`Tư vấn chi tiết mẫu ${product.title} (${product.sku})`)}
+                                  >
+                                    Hỏi thêm
+                                  </button>
+                                </div>
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              className="nw-product-ask"
-                              disabled={Boolean(pending)}
-                              onClick={() => sendMessage(`Tư vấn chi tiết mẫu ${product.title} (${product.sku})`)}
-                            >
-                              Hỏi thêm
-                            </button>
                           </div>
                         ))}
                       </div>
                     )}
                   </article>
-                ))}
+                  );
+                })}
 
                 {pending && (
                   <article className="nw-msg assistant">
@@ -612,6 +666,29 @@ function ChatWidget() {
           )}
 
           <div className="nw-powered">Powered by Nova AI</div>
+
+          {zoomImage && (
+            <div
+              className="nw-lightbox"
+              role="dialog"
+              aria-modal="true"
+              aria-label={zoomImage.title || "Xem ảnh phóng to"}
+              onClick={() => setZoomImage(null)}
+            >
+              <div className="nw-lightbox-inner" onClick={e => e.stopPropagation()}>
+                <div className="nw-lightbox-bar">
+                  <strong>{zoomImage.title || "Hình ảnh"}</strong>
+                  <div className="nw-lightbox-bar-actions">
+                    <a href={zoomImage.url} target="_blank" rel="noopener noreferrer">Mở tab mới ↗</a>
+                    <button type="button" onClick={() => setZoomImage(null)} aria-label="Đóng ảnh">✕</button>
+                  </div>
+                </div>
+                <div className="nw-lightbox-body">
+                  <img src={zoomImage.url} alt={zoomImage.title || "Hình ảnh phóng to"} referrerPolicy="no-referrer" />
+                </div>
+              </div>
+            </div>
+          )}
         </section>
       )}
 

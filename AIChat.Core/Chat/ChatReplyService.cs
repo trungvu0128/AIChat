@@ -98,7 +98,7 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             string? shopSourceKey = input.Snapshot.Shop is { } activeShop
                 ? PostgresShopStore.SourceKeyFor(activeShop.SiteKey)
                 : null;
-            salesPlugin = new(records, search, input.Image?.Source, log, input.Snapshot.Versioned, onStatus, shopSourceKey);
+            salesPlugin = new(records, search, input.Image?.Source, log, input.Snapshot.Versioned, onStatus, shopSourceKey, input.Turns[^1].Text);
             plugins.Add(salesPlugin);
         }
 

@@ -650,6 +650,58 @@ Check(resilientRes.GetProperty("status").GetString() == "ok" && resilientPlugin.
     "Hybrid search must fall back cleanly to lexical hits when semantic embedding temporarily fails.");
 Console.WriteLine("Hybrid Search, RRF ranking, minPrice/sortBy, and corrective relaxation passed.");
 
+var jeanV1 = new CatalogItem
+{
+    Id = "jean-1", Kind = CatalogData.Product, Sku = "INTU-KNOTT-01-1-I",
+    Title = "THE BACK-BITE JEAN - Xanh nhạt (Size I)", Category = "Bottoms",
+    Text = "Quần jean THE BACK-BITE JEAN size I.", Price = new(950_000m, "VND"),
+    Availability = "in_stock",
+    ImageUrl = "https://storage.intuoo.com/intuo/the-knott/ef1618c99c504e43bb786ec23e997d28.webp",
+    ProductUrl = "https://intuoo.com/product/the-back-bite-jean",
+    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["styleId"] = "the-back-bite-jean",
+        ["collection"] = "The Knott",
+        ["size"] = "I",
+        ["color"] = "Xanh nhạt",
+        ["sizeChartUrl"] = "https://storage.intuoo.com/intuo/the-knott/47c01b676a8f4391af796e7c06716136.webp"
+    }
+};
+var jeanV2 = new CatalogItem
+{
+    Id = "jean-2", Kind = CatalogData.Product, Sku = "INTU-KNOTT-01-2-I",
+    Title = "THE BACK-BITE JEAN - Xanh Navy (Size I)", Category = "Bottoms",
+    Text = "Quần jean THE BACK-BITE JEAN size I.", Price = new(950_000m, "VND"),
+    Availability = "in_stock",
+    ImageUrl = "https://storage.intuoo.com/intuo/the-knott/90361fe32e00410483ade29801813ee4.webp",
+    ProductUrl = "https://intuoo.com/product/the-back-bite-jean",
+    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["styleId"] = "the-back-bite-jean",
+        ["collection"] = "The Knott",
+        ["size"] = "I",
+        ["color"] = "Xanh Navy",
+        ["sizeChartUrl"] = "https://storage.intuoo.com/intuo/the-knott/47c01b676a8f4391af796e7c06716136.webp"
+    }
+};
+var explicitSizeChartPlugin = new CatalogPlugin([jeanV1, jeanV2], null, null, NullLogger.Instance, versioned: true);
+var explicitSizeJson = explicitSizeChartPlugin.GetRecord("INTU-KNOTT-01-2-I", showSizeChart: true).GetRawText();
+Check(explicitSizeJson.Contains("\"hasSizeChart\":true")
+    && explicitSizeJson.Contains("\"sizeChartDisplayed\":true")
+    && !explicitSizeJson.Contains("sizeChartUrl", StringComparison.OrdinalIgnoreCase),
+    "Tool JSON must expose hasSizeChart/sizeChartDisplayed without leaking raw sizeChartUrl to the LLM.");
+Check(explicitSizeChartPlugin.Images.Count == 1
+    && explicitSizeChartPlugin.Images[0].Url == "https://storage.intuoo.com/intuo/the-knott/47c01b676a8f4391af796e7c06716136.webp"
+    && explicitSizeChartPlugin.Images[0].Title == "Bảng size — THE BACK-BITE JEAN",
+    "GetRecord(showSizeChart: true) must attach the deduplicated size chart image with a clean caption.");
+
+var autoSizeChartPlugin = new CatalogPlugin([jeanV1, jeanV2], null, null, NullLogger.Instance, versioned: true, userQuestion: "oke gửi bảng size");
+await autoSizeChartPlugin.SearchCatalog("THE BACK-BITE JEAN", default);
+Check(autoSizeChartPlugin.Images.Count == 1
+    && autoSizeChartPlugin.Images[0].Url == "https://storage.intuoo.com/intuo/the-knott/47c01b676a8f4391af796e7c06716136.webp",
+    "When user explicitly asks for bảng size, SearchCatalog must auto-attach and deduplicate the size chart image.");
+Console.WriteLine("Size chart image attachment and URL hiding passed.");
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
