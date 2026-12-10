@@ -5,11 +5,117 @@ import { fetchShopWidgetConfig, streamReply, visibleAssistantText } from "./chat
 import { BubbleIcon, DEFAULT_WIDGET_CONFIG, normalizeWidgetConfig, parseExplicitWidgetOverrides, parseWidgetConfig, widgetDimensions } from "./widget-presets";
 import "./widget.css";
 
-const STARTER_PROMPTS = [
-  "Có mẫu nào mới bán chạy không em?",
-  "Tư vấn giúp mình chọn size / cấu hình",
-  "Chính sách đổi trả bên shop sao em?"
+const DEFAULT_STARTER_PROMPTS = [
+  "Có mẫu nào mới nổi bật không em?",
+  "Tư vấn sản phẩm phù hợp giúp mình",
+  "Gợi ý sản phẩm theo tầm giá giúp mình"
 ];
+
+const FASHION_STARTER_PROMPTS = [
+  "Có mẫu nào mới nổi bật không em?",
+  "Tư vấn giúp mình chọn size phù hợp",
+  "Gợi ý mẫu dưới 1 triệu giúp mình"
+];
+
+function resolveStarterPrompts(industry, customPrompts) {
+  if (Array.isArray(customPrompts)) {
+    const cleaned = customPrompts
+      .filter(item => typeof item === "string" && item.trim().length > 0)
+      .map(item => item.trim().slice(0, 80))
+      .slice(0, 4);
+    if (cleaned.length > 0) return cleaned;
+  }
+  const normalized = String(industry || "").toLowerCase();
+  if (normalized.includes("thời trang") || normalized.includes("thoi trang")
+    || normalized.includes("fashion") || normalized.includes("apparel")) {
+    return FASHION_STARTER_PROMPTS;
+  }
+  return DEFAULT_STARTER_PROMPTS;
+}
+
+function parseVariantTitle(title) {
+  const raw = String(title || "").trim();
+  const match = raw.match(/^(.+?)\s+-\s+(.+?)\s*\((?:Size\s+)?([^()]+)\)\s*$/i);
+  if (match) {
+    return { baseTitle: match[1].trim(), color: match[2].trim(), size: match[3].trim() };
+  }
+  const dashIdx = raw.indexOf(" - ");
+  if (dashIdx > 2) {
+    return { baseTitle: raw.slice(0, dashIdx).trim(), color: raw.slice(dashIdx + 3).trim(), size: "" };
+  }
+  return { baseTitle: raw, color: "", size: "" };
+}
+
+function productGroupKey(product) {
+  if (product?.productUrl) {
+    try {
+      const url = new URL(product.productUrl);
+      return `url:${url.origin}${url.pathname}`.toLowerCase();
+    } catch { /* fall back to title grouping */ }
+  }
+  const { baseTitle } = parseVariantTitle(product?.title);
+  return `title:${baseTitle.toLowerCase()}`;
+}
+
+function groupDisplayProducts(products, maxCards = 3) {
+  if (!Array.isArray(products) || products.length === 0) return [];
+  const groups = [];
+  const byKey = new Map();
+
+  for (const product of products) {
+    if (!product) continue;
+    const key = productGroupKey(product);
+    const parsed = parseVariantTitle(product.title);
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        primary: product,
+        baseTitle: parsed.baseTitle || product.title,
+        variants: [],
+        colors: [],
+        sizes: [],
+        prices: []
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.variants.push(product);
+    if (parsed.color && !group.colors.includes(parsed.color)) group.colors.push(parsed.color);
+    if (parsed.size && !group.sizes.includes(parsed.size)) group.sizes.push(parsed.size);
+    const amount = Number.isFinite(product?.price?.amount) ? product.price.amount : product?.priceVnd;
+    if (Number.isFinite(amount)) group.prices.push(amount);
+  }
+
+  return groups.slice(0, maxCards).map(group => {
+    const isGrouped = group.variants.length > 1;
+    const parts = [];
+    if (group.colors.length > 0) parts.push(group.colors.join(", "));
+    if (group.sizes.length > 0) parts.push(`Size ${group.sizes.join(", ")}`);
+    const variantSummary = parts.join(" · ");
+
+    let priceLabel = formatPrice(group.primary);
+    if (group.prices.length > 1) {
+      const min = Math.min(...group.prices);
+      const max = Math.max(...group.prices);
+      if (min !== max) {
+        priceLabel = `${formatPrice({ ...group.primary, priceVnd: min, price: group.primary.price ? { ...group.primary.price, amount: min } : null })} – ${formatPrice({ ...group.primary, priceVnd: max, price: group.primary.price ? { ...group.primary.price, amount: max } : null })}`;
+      }
+    }
+
+    return {
+      key: group.primary.sku || group.key,
+      title: isGrouped ? group.baseTitle : group.primary.title,
+      variantSummary: isGrouped ? variantSummary : "",
+      priceLabel,
+      imageUrl: group.primary.imageUrl,
+      productUrl: group.primary.productUrl,
+      askPrompt: isGrouped
+        ? `Tư vấn chi tiết và bảng size mẫu ${group.baseTitle}`
+        : `Tư vấn chi tiết mẫu ${group.primary.title} (${group.primary.sku})`
+    };
+  });
+}
 
 const SALUTATIONS = ["Anh", "Chị", "Bạn"];
 
@@ -124,6 +230,7 @@ function ChatWidget() {
   const [error, setError] = useState("");
   const [embedBlockedOrigin, setEmbedBlockedOrigin] = useState("");
   const [zoomImage, setZoomImage] = useState(null);
+  const [starterPrompts, setStarterPrompts] = useState(() => DEFAULT_STARTER_PROMPTS);
   const abortRef = useRef(null);
   const listRef = useRef(null);
   const inputRef = useRef(null);
@@ -153,6 +260,7 @@ function ChatWidget() {
           siteKey
         });
         setConfig(merged);
+        setStarterPrompts(resolveStarterPrompts(data.industry, saved.starterPrompts));
         if (overrides.open === undefined && typeof saved.open === "boolean") {
           setOpen(saved.open);
         }
@@ -509,7 +617,7 @@ function ChatWidget() {
                   </p>
                   {messages.length === 0 && (
                     <div className="nw-starters">
-                      {STARTER_PROMPTS.map(prompt => (
+                      {starterPrompts.map(prompt => (
                         <button
                           key={prompt}
                           type="button"
@@ -525,7 +633,8 @@ function ChatWidget() {
                 </div>
 
                 {messages.map((msg, index) => {
-                  const shownProductUrls = new Set((msg.products ?? []).slice(0, 3).map(p => p.imageUrl).filter(Boolean));
+                  const displayProducts = groupDisplayProducts(msg.products, 3);
+                  const shownProductUrls = new Set(displayProducts.map(p => p.imageUrl).filter(Boolean));
                   const galleryImages = (msg.images ?? []).filter(img => img?.url && !shownProductUrls.has(img.url));
                   return (
                   <article key={index} className={`nw-msg ${msg.role}`}>
@@ -566,10 +675,10 @@ function ChatWidget() {
                         ))}
                       </div>
                     )}
-                    {msg.products?.length > 0 && (
+                    {displayProducts.length > 0 && (
                       <div className="nw-products">
-                        {msg.products.slice(0, 3).map(product => (
-                          <div className="nw-product-card" key={product.sku}>
+                        {displayProducts.map(product => (
+                          <div className="nw-product-card" key={product.key}>
                             {product.imageUrl && (
                               <img
                                 src={product.imageUrl}
@@ -583,8 +692,11 @@ function ChatWidget() {
                             )}
                             <div className="nw-product-meta">
                               <strong title={product.title}>{product.title}</strong>
+                              {product.variantSummary && (
+                                <span className="nw-product-variants">{product.variantSummary}</span>
+                              )}
                               <div className="nw-product-footer">
-                                <span className="nw-product-price">{formatPrice(product)}</span>
+                                <span className="nw-product-price">{product.priceLabel}</span>
                                 <div className="nw-product-actions">
                                   {product.productUrl && (
                                     <a
@@ -600,7 +712,7 @@ function ChatWidget() {
                                     type="button"
                                     className="nw-product-ask"
                                     disabled={Boolean(pending)}
-                                    onClick={() => sendMessage(`Tư vấn chi tiết mẫu ${product.title} (${product.sku})`)}
+                                    onClick={() => sendMessage(product.askPrompt)}
                                   >
                                     Hỏi thêm
                                   </button>

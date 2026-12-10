@@ -702,6 +702,27 @@ Check(autoSizeChartPlugin.Images.Count == 1
     "When user explicitly asks for bảng size, SearchCatalog must auto-attach and deduplicate the size chart image.");
 Console.WriteLine("Size chart image attachment and URL hiding passed.");
 
+var joggerV1 = new CatalogItem
+{
+    Id = "jogger-1", Kind = CatalogData.Product, Sku = "INTU-KNOTT-09-1-I",
+    Title = "THE REVEAL JOGGER - Xám sáng (Size I)", Category = "Bottoms",
+    Text = "Quần jogger size I.", Price = new(690_000m, "VND"),
+    Availability = "in_stock", ProductUrl = "https://intuoo.com/product/the-reveal-jogger",
+    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["styleId"] = "the-reveal-jogger" }
+};
+var diversified = CatalogRanker.DiversifyByStyle([jeanV1, jeanV2, joggerV1], 3);
+Check(diversified.Select(item => item.RecordId).SequenceEqual(["jean-1", "jogger-1", "jean-2"]),
+    "DiversifyByStyle must surface distinct product styles before repeating variants of the same style.");
+var intuooCsvPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "docs", "intuoo-products-catalog.csv"));
+if (File.Exists(intuooCsvPath))
+{
+    var parsedIntuoo = CatalogData.ParseCsv(await File.ReadAllTextAsync(intuooCsvPath));
+    Check(parsedIntuoo.Records.Count(r => r.RecordKind == CatalogData.Product) == 30
+        && parsedIntuoo.Records.Count(r => r.RecordKind == CatalogData.Knowledge) == 3,
+        "INTUOO catalog CSV must parse cleanly with 30 product variants and 3 size-guide knowledge records.");
+}
+Console.WriteLine("Variant diversity and INTUOO CSV parsing passed.");
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);

@@ -11,8 +11,7 @@ public sealed class CatalogPromptAddOn : IPromptAddOn
         - For policies, FAQs or documentation, call SearchCatalog with kind "knowledge"; for services, use kind "service".
         - Use explicit category, minPrice/maxPrice (with currency), sortBy (price_asc/price_desc), availability and attribute filters when relevant. Prices with different currencies cannot be compared.
         - If SearchCatalog returns status "relaxed_match", clearly tell the customer that no exact item matched every filter (e.g. attribute/category) and present the closest alternatives within their budget.
-        - For a product with a card, the "Yêu cầu báo giá" button opens a form the customer can submit.
-        - For a quote request, use ReadCatalog for the selected product and guide the user to that form. Collect contact details in the form.
+        - When the customer wants to purchase or check out a product, guide them to open the product link (button "Xem ↗" on the product card) or confirm their preferred color and size directly in chat. Do NOT mention a "Yêu cầu báo giá" button unless a quote form is explicitly configured in session context.
         - Use the current conversation to resolve references. Ask when the known items are ambiguous.
         - For text-only entries give their description. Display only images belonging to the answer.
         - Never print raw image URLs or Markdown image tags in your reply; product cards and gallery images are rendered automatically by the interface.

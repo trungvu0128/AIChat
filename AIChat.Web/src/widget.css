@@ -594,6 +594,14 @@ button {
   overflow-wrap: anywhere;
 }
 
+.nw-product-variants {
+  display: block;
+  font-size: .71rem;
+  line-height: 1.3;
+  color: var(--nw-muted);
+  overflow-wrap: anywhere;
+}
+
 .nw-product-footer {
   display: flex;
   align-items: center;

@@ -127,7 +127,7 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         var candidates = FilterCandidates(includeNonProducts, filters, relaxSoftFilters: false);
         if (filters.Query is null)
         {
-            var sorted = CatalogRanker.ApplySort(candidates, filters.SortBy);
+            var sorted = CatalogRanker.DiversifyByStyle(CatalogRanker.ApplySort(candidates, filters.SortBy), candidates.Length);
             if (sorted.Length > 0 || !filters.HasRelaxableFilters)
                 return RecordMatches(sorted, byImage: false, includeSizeChart: includeSizeChart);
 
@@ -318,9 +318,9 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
 
     private JsonElement TryRelaxedNoQuerySearch(bool includeNonProducts, NormalizedSearchFilters filters, bool includeSizeChart)
     {
-        var relaxed = CatalogRanker.ApplySort(
-            FilterCandidates(includeNonProducts, filters, relaxSoftFilters: true),
-            filters.SortBy);
+        var relaxed = CatalogRanker.DiversifyByStyle(
+            CatalogRanker.ApplySort(FilterCandidates(includeNonProducts, filters, relaxSoftFilters: true), filters.SortBy),
+            PageSize);
         return relaxed.Length > 0
             ? RecordRelaxedMatches(relaxed, filters.RelaxedFilterNames(), includeSizeChart)
             : RecordMatches([], byImage: false);

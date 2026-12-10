@@ -93,10 +93,63 @@ public static class CatalogRanker
         var orderedByRelevance = fused
             .OrderByDescending(entry => entry.Score)
             .Select(entry => entry.Item)
-            .Take(limit)
             .ToArray();
 
-        return ApplySort(orderedByRelevance, sortBy);
+        var diversified = DiversifyByStyle(orderedByRelevance, limit);
+        return ApplySort(diversified, sortBy);
+    }
+
+    /// <summary>
+    /// Ensures broad catalog searches show distinct product styles first (round-robin by styleId / productUrl)
+    /// before filling remaining slots with additional color/size variants of the same style.
+    /// </summary>
+    public static CatalogItem[] DiversifyByStyle(IReadOnlyList<CatalogItem> ordered, int limit)
+    {
+        if (ordered.Count <= 1 || limit <= 0)
+            return ordered.Take(Math.Max(0, limit)).ToArray();
+
+        var queues = new List<Queue<CatalogItem>>();
+        var byGroup = new Dictionary<string, Queue<CatalogItem>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in ordered)
+        {
+            string key = StyleGroupKey(item);
+            if (!byGroup.TryGetValue(key, out var queue))
+            {
+                queue = new Queue<CatalogItem>();
+                byGroup[key] = queue;
+                queues.Add(queue);
+            }
+            queue.Enqueue(item);
+        }
+
+        var result = new List<CatalogItem>(Math.Min(limit, ordered.Count));
+        while (result.Count < limit)
+        {
+            bool progressed = false;
+            foreach (var queue in queues)
+            {
+                if (queue.Count == 0) continue;
+                result.Add(queue.Dequeue());
+                progressed = true;
+                if (result.Count >= limit) break;
+            }
+            if (!progressed) break;
+        }
+        return result.ToArray();
+    }
+
+    internal static string StyleGroupKey(CatalogItem item)
+    {
+        if (item.Attributes is not null
+            && item.Attributes.TryGetValue("styleId", out string? styleId)
+            && CatalogData.Clean(styleId) is { } cleanStyle)
+        {
+            return "style:" + cleanStyle.ToLowerInvariant();
+        }
+        if (CatalogData.Clean(item.ProductUrl) is { } url)
+            return "url:" + url.ToLowerInvariant();
+        return "id:" + item.RecordId;
     }
 
     /// <summary>
