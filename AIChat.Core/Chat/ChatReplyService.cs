@@ -25,193 +25,358 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         deadline.CancelAfter(TimeSpan.FromSeconds(150));
         var token = deadline.Token;
 
-        var elapsed = Stopwatch.StartNew();
-        string stage = "catalog";
-        CatalogPlugin? salesPlugin = null;
-        var plugins = new List<IChatPlugin>(3);
-        PreparedChat? prepared = null;
-        bool hasDemoProducts = false;
-        bool wroteText = false;
-        var replyText = new StringBuilder();
+        var state = new ReplyState();
         try
         {
-            bool catalogEnabled = request.UseCatalog != false;
-            var snapshot = await LoadCatalogAsync(catalogEnabled, request.CatalogKinds, request.SiteKey, token);
-            var records = snapshot.Records;
-            bool versioned = snapshot.Versioned;
-            hasDemoProducts = snapshot.HasDemoProducts;
+            // Step 1: Nạp catalog (theo siteKey hoặc file local), chuẩn hóa lịch sử chat và ảnh đính kèm
+            var input = await LoadTurnInputAsync(request, messages, token);
 
-            var turns = messages.Select(m => new ChatMessage(m.Role == "user" ? ChatRole.User : ChatRole.Assistant, m.Text ?? "")).ToArray();
-            var reference = request.ImageData is { } pasted
-                ? new ReferencedImage(new DataContent(pasted), "Image attached to this message.", pasted)
-                : request.ImageReference?.Resolve(records ?? []);
-            if (records is not null)
+            // Step 2: Chọn plugins (Sales / Robot / Music / WebSearch) và xác định pipeline chạy
+            var selection = SelectPluginsAndPipeline(request, input, onStatus, state.Plugins);
+
+            // Step 3: Rẽ nhánh Guardrail — chặn prompt injection / câu hỏi off-topic trước khi gọi LLM
+            if (TryBlockByGuard(selection.Pipeline, input, selection.UseWebSearch, requestId, out string blockedReply))
             {
-                string? shopSourceKey = snapshot.Shop is { } activeShop ? PostgresShopStore.SourceKeyFor(activeShop.SiteKey) : null;
-                salesPlugin = new(records, search, reference?.Source, log, versioned, onStatus, shopSourceKey);
-                plugins.Add(salesPlugin);
+                await onDelta(blockedReply);
+                state.ReplyText.Append(blockedReply);
+                return BuildCompletion(state);
             }
 
-            bool useRobot = request.UseRobot == true;
-            if (useRobot)
-                plugins.Add(new RobotPlugin(log, onStatus, youtubeSearch));
-            else if (request.UseMusic == true)
-                plugins.Add(new RobotPlugin(log, onStatus, youtubeSearch, mediaOnly: true));
-
-            bool useWebSearch = request.UseWebSearch == true;
-            bool hasWebSearch = useWebSearch && webSearch is not null;
-            if (hasWebSearch)
-                plugins.Add(new WebSearchPlugin(webSearch!, log, onStatus));
-
-            var pipeline = PipelineResolver.Resolve(useRobot, catalogEnabled, salesPlugin is not null, request.SiteKey);
-            var guardDecision = guards.InspectInput(new(
-                pipeline,
-                turns[^1].Text ?? "",
-                reference is not null,
-                useWebSearch,
-                snapshot.Shop));
-            if (!guardDecision.Allowed)
+            // Step 4a: Rẽ nhánh trả nhanh Sales — nếu hỏi khớp chính xác 1 mục (tên/SKU/ID) thì trả thẳng không gọi LLM
+            if (TryBuildExactCatalogReply(input, selection.SalesPlugin, out string exactReply))
             {
-                log.LogWarning("Chat {RequestId} blocked by {Pipeline} guard ({Category}: {Reason}).",
-                    requestId, pipeline, guardDecision.Category, guardDecision.Reason);
-                string reply = guardDecision.ReplyMessage ?? "Xin lỗi, yêu cầu này nằm ngoài phạm vi hỗ trợ.";
-                await onDelta(reply);
-                replyText.Append(reply);
-                return Complete();
+                await onDelta(exactReply);
+                return BuildCompletion(state);
             }
 
-            if (reference is null && salesPlugin is not null && salesPlugin.Named(turns[^1].Text) is { Length: 1 } named)
-            {
-                var description = string.Join("\n\n", named.Select(i => $"**{i.Title}**\n\n{i.Text}".TrimEnd()));
-                if (hasDemoProducts && named[0].RecordKind == CatalogData.Product)
-                    description += "\n\nMẫu showroom, giá minh họa.";
-                await onDelta(description);
-                salesPlugin.RecordResults(named, includeImages: true);
-                return Complete();
-            }
+            // Step 4b: Rẽ nhánh trả nhanh Robot/Media (System 1) — lệnh điều khiển nhạc ngắn/rõ chạy tức thì không gọi LLM
+            if (await TryExecuteRobotFastPathAsync(input, selection.RobotPlugin, onDelta, state))
+                return BuildCompletion(state);
 
-            bool serverVision = !string.Equals(AppSettings.Get("Chat:VisionEnabled", "AICHAT_VISION_ENABLED"),
-                "false", StringComparison.OrdinalIgnoreCase);
-            bool vision = reference is not null && serverVision && request.VisionEnabled != false;
-            if (string.IsNullOrWhiteSpace(turns[^1].Text)) turns[^1] = new(ChatRole.User, "Hãy phản hồi về ảnh mình vừa gửi.");
-            int reserve = plugins.Sum(plugin => plugin.ContextReserve)
-                + (reference is null ? 0 : ReferencedImage.ContextReserve);
-            var promptContext = BuildPromptContext(
-                pipeline,
-                request.Context,
-                request.Channel,
-                request.Domain,
-                catalogEnabled,
-                salesPlugin is not null,
-                hasDemoProducts,
-                reference is not null,
-                request.CatalogKinds,
-                useWebSearch,
-                hasWebSearch,
-                useRobot,
-                snapshot.Shop);
-            var instructions = composer.Compose(promptContext, request.AddOns);
-            stage = "context";
-            prepared = await context.PrepareAsync(instructions, request.Summary, turns, client, token, reserve, salesPlugin?.InventoryPreview);
-            if (prepared.SkippedMessages > prepared.SummarizedMessages)
-                log.LogWarning("Chat {RequestId} received an empty summary. Replying with recent turns.", requestId);
-            var options = context.ReplyOptions;
-            var tools = new List<AITool>();
-            foreach (var activePlugin in plugins)
-                tools.AddRange(activePlugin.Tools());
-            options.Tools = tools.Count > 0 ? tools : null;
-            options.AllowMultipleToolCalls = false;
+            // Step 5: Soạn system prompt theo pipeline/shop và nén ngữ cảnh (summary + trừ quota token cho tool/ảnh)
+            state.Stage = "context";
+            state.Prepared = await PrepareContextAsync(request, input, selection, state.Plugins, requestId, token);
 
-            ChatMessage? owner = reference?.Attach(prepared, turns, options, request.ImageData is not null,
-                request.ImageReference?.MessageIndex, vision, onStatus);
+            // Step 6: Gom toàn bộ AITool từ các plugin đã chọn và gắn ảnh (vision) vào ChatOptions
+            var (options, imageOwner) = ConfigureToolsAndVision(request, input, state.Prepared, state.Plugins, onStatus);
 
-            stage = "model";
-            async Task StreamAsync()
-            {
-                await foreach (var chunk in AssistantText.StreamAsync(client, prepared.Messages, options, token))
-                {
-                    await onDelta(chunk);
-                    replyText.Append(chunk);
-                    wroteText = true;
-                }
-            }
+            // Step 7: Gọi LLM stream câu trả lời (tự retry không kèm pixel nếu gateway từ chối ảnh + fallback nếu rỗng)
+            state.Stage = "model";
+            await StreamReplyWithFallbackAsync(state, options, input.Image, imageOwner, onDelta, onStatus, token);
 
-            try { await StreamAsync(); }
-            catch (ClientResultException ex) when (owner is not null && reference is not null && owner.Contents.Contains(reference.Content)
-                && !wroteText && ex.Status is 400 or 415 or 422 && !token.IsCancellationRequested)
-            {
-                if (onStatus is not null) await onStatus("Đang thử lại không kèm dữ liệu ảnh…");
-                owner.Contents.Remove(reference.Content);
-                options.Tools = options.Tools?.Where(tool => tool.Name != "ViewPreviousImage").ToList();
-                owner.Contents.Add(new TextContent("The model endpoint rejected the pixels. Only image metadata is available for description."));
-                log.LogInformation("Retrying without image pixels after HTTP {Status}.", ex.Status);
-                await StreamAsync();
-            }
-            if (!wroteText)
-            {
-                string? fallback = plugins.Select(plugin => plugin.Fallback).FirstOrDefault(text => text is not null);
-                if (fallback is null) throw new InvalidDataException("Empty model reply.");
-                await onDelta(fallback);
-                replyText.Append(fallback);
-            }
-            return Complete();
+            // Step 8: Tổng hợp products, images, sources, actions từ các plugin đã chạy
+            return BuildCompletion(state);
         }
         catch (Exception ex) when (!requestAborted.IsCancellationRequested)
         {
-            var cause = ex.GetBaseException();
-            int? status = ex is ClientResultException { Status: >= 100 } sdk ? sdk.Status : null;
-            string gateway = ChatClientFactory.Endpoint.Authority;
-            string reason = cause is SocketException socket ? socket.SocketErrorCode.ToString() : cause.GetType().Name;
-            log.LogWarning("Chat {RequestId} failed during {Stage} after {Elapsed} ms. Model={Model} Gateway={Gateway} HTTP={Status} Cause={Reason}",
-                requestId, stage, elapsed.ElapsedMilliseconds, ChatClientFactory.Model, gateway, status?.ToString() ?? "none", reason);
-            string error = status switch
-            {
-                401 or 403 => $"Gateway trả HTTP {status}. Kiểm tra khóa API và quyền dùng model.",
-                404 => $"Gateway trả HTTP 404. Kiểm tra đường dẫn API và tên model {ChatClientFactory.Model}.",
-                429 => "Gateway trả HTTP 429. Kiểm tra hạn mức hoặc thử lại sau.",
-                408 or 504 => $"Gateway báo hết thời gian chờ (HTTP {status}).",
-                not null => $"Gateway {gateway} trả lỗi HTTP {status} khi gọi model.",
-                _ when ex is ChatContextLimitException => "Ngữ cảnh và câu hỏi vượt giới hạn của model. Hãy rút ngắn hướng dẫn hoặc chia câu hỏi.",
-                _ when token.IsCancellationRequested || ex is OperationCanceledException or TimeoutException
-                    || cause is OperationCanceledException or TimeoutException => "Đã hết thời gian chờ phản hồi. Bạn có thể thử lại.",
-                _ when cause is SocketException { SocketErrorCode: SocketError.ConnectionRefused } =>
-                    $"Gateway {gateway} từ chối kết nối. Kiểm tra dịch vụ model đang chạy và lắng nghe đúng cổng.",
-                _ when ex is ClientResultException or HttpRequestException || cause is SocketException =>
-                    $"Không nhận được phản hồi HTTP từ gateway {gateway}. Kiểm tra kết nối và cấu hình endpoint.",
-                _ => "Không nhận được phản hồi từ model. Kiểm tra máy chủ và tên model trong cấu hình .NET."
-            };
-            if (plugins.Select(plugin => plugin.Fallback).FirstOrDefault(text => text is not null) is { } result)
-            {
-                await onDelta((wroteText ? "\n\n" : "") + result + "\n\n" + error);
-                return Complete();
-            }
-            throw new ChatReplyException(error, ex);
+            return await HandleReplyErrorAsync(ex, state, requestId, onDelta, token);
         }
+    }
 
-        ChatCompletion Complete()
+    private async Task<TurnInput> LoadTurnInputAsync(ChatRequest request, ChatTurn[] messages, CancellationToken token)
+    {
+        bool catalogEnabled = request.UseCatalog != false;
+        var snapshot = await LoadCatalogAsync(catalogEnabled, request.CatalogKinds, request.SiteKey, token);
+        var turns = messages
+            .Select(m => new ChatMessage(m.Role == "user" ? ChatRole.User : ChatRole.Assistant, m.Text ?? ""))
+            .ToArray();
+        var image = request.ImageData is { } pasted
+            ? new ReferencedImage(new DataContent(pasted), "Image attached to this message.", pasted)
+            : request.ImageReference?.Resolve(snapshot.Records ?? []);
+        return new(catalogEnabled, snapshot, turns, image);
+    }
+
+    private PluginSelection SelectPluginsAndPipeline(
+        ChatRequest request,
+        TurnInput input,
+        Func<string, Task>? onStatus,
+        List<IChatPlugin> plugins)
+    {
+        CatalogPlugin? salesPlugin = null;
+        if (input.Snapshot.Records is { } records)
         {
-            var products = new List<CatalogProduct>();
-            var images = new List<CatalogImage>();
-            var seenImageUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var sources = new List<CatalogSource>();
-            var actions = new List<RobotAction>();
-            foreach (var activePlugin in plugins)
-            {
-                products.AddRange(activePlugin.Products);
-                foreach (var image in activePlugin.Images)
-                {
-                    if (seenImageUrls.Add(image.Url)) images.Add(image);
-                }
-                sources.AddRange(activePlugin.Sources);
-                actions.AddRange(activePlugin.Actions);
-            }
-
-            IReadOnlyList<CatalogProduct> filteredProducts = wroteText && products.Count > 1
-                ? FilterMentionedProducts(products, replyText.ToString())
-                : products;
-            return new(prepared?.Summary, prepared?.SummarizedMessages ?? 0, images,
-                filteredProducts, sources, elapsed.ElapsedMilliseconds, actions);
+            string? shopSourceKey = input.Snapshot.Shop is { } activeShop
+                ? PostgresShopStore.SourceKeyFor(activeShop.SiteKey)
+                : null;
+            salesPlugin = new(records, search, input.Image?.Source, log, input.Snapshot.Versioned, onStatus, shopSourceKey);
+            plugins.Add(salesPlugin);
         }
+
+        RobotPlugin? robotPlugin = null;
+        bool useRobot = request.UseRobot == true;
+        if (useRobot)
+        {
+            robotPlugin = new RobotPlugin(log, onStatus, youtubeSearch);
+            plugins.Add(robotPlugin);
+        }
+        else if (request.UseMusic == true)
+        {
+            robotPlugin = new RobotPlugin(log, onStatus, youtubeSearch, mediaOnly: true);
+            plugins.Add(robotPlugin);
+        }
+
+        bool useWebSearch = request.UseWebSearch == true;
+        bool hasWebSearch = useWebSearch && webSearch is not null;
+        if (hasWebSearch)
+            plugins.Add(new WebSearchPlugin(webSearch!, log, onStatus));
+
+        var pipeline = PipelineResolver.Resolve(useRobot, input.CatalogEnabled, salesPlugin is not null, request.SiteKey);
+        return new(pipeline, salesPlugin, robotPlugin, useRobot, useWebSearch, hasWebSearch);
+    }
+
+    private bool TryBlockByGuard(
+        ChatPipeline pipeline,
+        TurnInput input,
+        bool useWebSearch,
+        string requestId,
+        out string reply)
+    {
+        var decision = guards.InspectInput(new(
+            pipeline,
+            input.Turns[^1].Text ?? "",
+            input.Image is not null,
+            useWebSearch,
+            input.Snapshot.Shop));
+        if (decision.Allowed)
+        {
+            reply = "";
+            return false;
+        }
+
+        log.LogWarning("Chat {RequestId} blocked by {Pipeline} guard ({Category}: {Reason}).",
+            requestId, pipeline, decision.Category, decision.Reason);
+        reply = decision.ReplyMessage ?? "Xin lỗi, yêu cầu này nằm ngoài phạm vi hỗ trợ.";
+        return true;
+    }
+
+    private static bool TryBuildExactCatalogReply(TurnInput input, CatalogPlugin? salesPlugin, out string description)
+    {
+        if (input.Image is not null || salesPlugin is null || salesPlugin.Named(input.Turns[^1].Text) is not { Length: 1 } named)
+        {
+            description = "";
+            return false;
+        }
+
+        description = string.Join("\n\n", named.Select(i => $"**{i.Title}**\n\n{i.Text}".TrimEnd()));
+        if (input.Snapshot.HasDemoProducts && named[0].RecordKind == CatalogData.Product)
+            description += "\n\nMẫu showroom, giá minh họa.";
+        salesPlugin.RecordResults(named, includeImages: true);
+        return true;
+    }
+
+    private static async Task<bool> TryExecuteRobotFastPathAsync(
+        TurnInput input,
+        RobotPlugin? robotPlugin,
+        Func<string, Task> onDelta,
+        ReplyState state)
+    {
+        if (input.Image is not null || robotPlugin is null)
+            return false;
+        if (!RobotCommandFastPath.TryMatch(input.Turns[^1].Text, out var command))
+            return false;
+
+        switch (command.Action)
+        {
+            case RobotFastAction.StopMedia:
+                await robotPlugin.StopMediaAsync();
+                break;
+            case RobotFastAction.PauseMusic:
+                await robotPlugin.PauseMusicAsync();
+                break;
+            case RobotFastAction.ResumeMusic:
+                await robotPlugin.ResumeMusicAsync();
+                break;
+            case RobotFastAction.NextTrack:
+                await robotPlugin.NextTrackAsync();
+                break;
+            default:
+                return false;
+        }
+
+        await onDelta(command.ReplyMessage);
+        state.ReplyText.Append(command.ReplyMessage);
+        return true;
+    }
+
+    private async Task<PreparedChat> PrepareContextAsync(
+        ChatRequest request,
+        TurnInput input,
+        PluginSelection selection,
+        List<IChatPlugin> plugins,
+        string requestId,
+        CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(input.Turns[^1].Text))
+            input.Turns[^1] = new(ChatRole.User, "Hãy phản hồi về ảnh mình vừa gửi.");
+
+        int reserve = plugins.Sum(plugin => plugin.ContextReserve)
+            + (input.Image is null ? 0 : ReferencedImage.ContextReserve);
+        var promptContext = BuildPromptContext(
+            selection.Pipeline,
+            request.Context,
+            request.Channel,
+            request.Domain,
+            input.CatalogEnabled,
+            selection.SalesPlugin is not null,
+            input.Snapshot.HasDemoProducts,
+            input.Image is not null,
+            request.CatalogKinds,
+            selection.UseWebSearch,
+            selection.HasWebSearch,
+            selection.UseRobot,
+            input.Snapshot.Shop);
+        var instructions = composer.Compose(promptContext, request.AddOns);
+
+        var prepared = await context.PrepareAsync(
+            instructions, request.Summary, input.Turns, client, token, reserve, selection.SalesPlugin?.InventoryPreview);
+        if (prepared.SkippedMessages > prepared.SummarizedMessages)
+            log.LogWarning("Chat {RequestId} received an empty summary. Replying with recent turns.", requestId);
+        return prepared;
+    }
+
+    private (ChatOptions Options, ChatMessage? ImageOwner) ConfigureToolsAndVision(
+        ChatRequest request,
+        TurnInput input,
+        PreparedChat prepared,
+        List<IChatPlugin> plugins,
+        Func<string, Task>? onStatus)
+    {
+        bool serverVision = !string.Equals(AppSettings.Get("Chat:VisionEnabled", "AICHAT_VISION_ENABLED"),
+            "false", StringComparison.OrdinalIgnoreCase);
+        bool vision = input.Image is not null && serverVision && request.VisionEnabled != false;
+
+        var options = context.ReplyOptions;
+        var tools = new List<AITool>();
+        foreach (var activePlugin in plugins)
+            tools.AddRange(activePlugin.Tools());
+        options.Tools = tools.Count > 0 ? tools : null;
+        options.AllowMultipleToolCalls = false;
+
+        ChatMessage? imageOwner = input.Image?.Attach(
+            prepared, input.Turns, options, request.ImageData is not null,
+            request.ImageReference?.MessageIndex, vision, onStatus);
+        return (options, imageOwner);
+    }
+
+    private async Task StreamReplyWithFallbackAsync(
+        ReplyState state,
+        ChatOptions options,
+        ReferencedImage? image,
+        ChatMessage? imageOwner,
+        Func<string, Task> onDelta,
+        Func<string, Task>? onStatus,
+        CancellationToken token)
+    {
+        async Task StreamAsync()
+        {
+            await foreach (var chunk in AssistantText.StreamAsync(client, state.Prepared!.Messages, options, token))
+            {
+                await onDelta(chunk);
+                state.ReplyText.Append(chunk);
+                state.WroteText = true;
+            }
+        }
+
+        try
+        {
+            await StreamAsync();
+        }
+        catch (ClientResultException ex) when (imageOwner is not null && image is not null
+            && imageOwner.Contents.Contains(image.Content)
+            && !state.WroteText && ex.Status is 400 or 415 or 422 && !token.IsCancellationRequested)
+        {
+            if (onStatus is not null) await onStatus("Đang thử lại không kèm dữ liệu ảnh…");
+            imageOwner.Contents.Remove(image.Content);
+            options.Tools = options.Tools?.Where(tool => tool.Name != "ViewPreviousImage").ToList();
+            imageOwner.Contents.Add(new TextContent("The model endpoint rejected the pixels. Only image metadata is available for description."));
+            log.LogInformation("Retrying without image pixels after HTTP {Status}.", ex.Status);
+            await StreamAsync();
+        }
+
+        if (!state.WroteText)
+        {
+            string? fallback = state.Plugins.Select(plugin => plugin.Fallback).FirstOrDefault(text => text is not null);
+            if (fallback is null) throw new InvalidDataException("Empty model reply.");
+            await onDelta(fallback);
+            state.ReplyText.Append(fallback);
+        }
+    }
+
+    private async Task<ChatCompletion> HandleReplyErrorAsync(
+        Exception ex,
+        ReplyState state,
+        string requestId,
+        Func<string, Task> onDelta,
+        CancellationToken token)
+    {
+        var cause = ex.GetBaseException();
+        int? status = ex is ClientResultException { Status: >= 100 } sdk ? sdk.Status : null;
+        string gateway = ChatClientFactory.Endpoint.Authority;
+        string reason = cause is SocketException socket ? socket.SocketErrorCode.ToString() : cause.GetType().Name;
+        log.LogWarning("Chat {RequestId} failed during {Stage} after {Elapsed} ms. Model={Model} Gateway={Gateway} HTTP={Status} Cause={Reason}",
+            requestId, state.Stage, state.Elapsed.ElapsedMilliseconds, ChatClientFactory.Model, gateway, status?.ToString() ?? "none", reason);
+
+        string error = FormatReplyError(ex, cause, status, gateway, token);
+        if (state.Plugins.Select(plugin => plugin.Fallback).FirstOrDefault(text => text is not null) is { } result)
+        {
+            await onDelta((state.WroteText ? "\n\n" : "") + result + "\n\n" + error);
+            return BuildCompletion(state);
+        }
+        throw new ChatReplyException(error, ex);
+    }
+
+    private static string FormatReplyError(Exception ex, Exception cause, int? status, string gateway, CancellationToken token) => status switch
+    {
+        401 or 403 => $"Gateway trả HTTP {status}. Kiểm tra khóa API và quyền dùng model.",
+        404 => $"Gateway trả HTTP 404. Kiểm tra đường dẫn API và tên model {ChatClientFactory.Model}.",
+        429 => "Gateway trả HTTP 429. Kiểm tra hạn mức hoặc thử lại sau.",
+        408 or 504 => $"Gateway báo hết thời gian chờ (HTTP {status}).",
+        not null => $"Gateway {gateway} trả lỗi HTTP {status} khi gọi model.",
+        _ when ex is ChatContextLimitException => "Ngữ cảnh và câu hỏi vượt giới hạn của model. Hãy rút ngắn hướng dẫn hoặc chia câu hỏi.",
+        _ when token.IsCancellationRequested || ex is OperationCanceledException or TimeoutException
+            || cause is OperationCanceledException or TimeoutException => "Đã hết thời gian chờ phản hồi. Bạn có thể thử lại.",
+        _ when cause is SocketException { SocketErrorCode: SocketError.ConnectionRefused } =>
+            $"Gateway {gateway} từ chối kết nối. Kiểm tra dịch vụ model đang chạy và lắng nghe đúng cổng.",
+        _ when ex is ClientResultException or HttpRequestException || cause is SocketException =>
+            $"Không nhận được phản hồi HTTP từ gateway {gateway}. Kiểm tra kết nối và cấu hình endpoint.",
+        _ => "Không nhận được phản hồi từ model. Kiểm tra máy chủ và tên model trong cấu hình .NET."
+    };
+
+    private static ChatCompletion BuildCompletion(ReplyState state)
+    {
+        var products = new List<CatalogProduct>();
+        var images = new List<CatalogImage>();
+        var seenImageUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sources = new List<CatalogSource>();
+        var actions = new List<RobotAction>();
+        foreach (var activePlugin in state.Plugins)
+        {
+            products.AddRange(activePlugin.Products);
+            foreach (var image in activePlugin.Images)
+            {
+                if (seenImageUrls.Add(image.Url)) images.Add(image);
+            }
+            sources.AddRange(activePlugin.Sources);
+            actions.AddRange(activePlugin.Actions);
+        }
+
+        IReadOnlyList<CatalogProduct> filteredProducts = state.WroteText && products.Count > 1
+            ? FilterMentionedProducts(products, state.ReplyText.ToString())
+            : products;
+        return new(state.Prepared?.Summary, state.Prepared?.SummarizedMessages ?? 0, images,
+            filteredProducts, sources, state.Elapsed.ElapsedMilliseconds, actions);
+    }
+
+    private sealed record TurnInput(bool CatalogEnabled, CatalogSnapshot Snapshot, ChatMessage[] Turns, ReferencedImage? Image);
+    private sealed record PluginSelection(ChatPipeline Pipeline, CatalogPlugin? SalesPlugin, RobotPlugin? RobotPlugin, bool UseRobot, bool UseWebSearch, bool HasWebSearch);
+    private sealed class ReplyState
+    {
+        public Stopwatch Elapsed { get; } = Stopwatch.StartNew();
+        public string Stage { get; set; } = "catalog";
+        public List<IChatPlugin> Plugins { get; } = new(3);
+        public PreparedChat? Prepared { get; set; }
+        public bool WroteText { get; set; }
+        public StringBuilder ReplyText { get; } = new();
     }
 
     public Task<CatalogSnapshot> LoadCatalogAsync(bool useCatalog, string[]? catalogKinds, CancellationToken token) =>

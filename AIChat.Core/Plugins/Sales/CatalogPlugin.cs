@@ -93,43 +93,281 @@ public sealed class CatalogPlugin(CatalogItem[] items, CatalogSearch? search, st
         return Page(filtered, offset);
     }
 
-    [Description("Search product, service or knowledge records. Use a short keyword phrase or structured filters. Use ReadCatalog for inventory counts.")]
+    [Description("Search product, service or knowledge records. Use a short keyword phrase or structured filters (minPrice/maxPrice, sortBy, category, availability, attributes). Use ReadCatalog for inventory counts.")]
     public async Task<JsonElement> SearchCatalog(string? query = null, CancellationToken cancellationToken = default,
         bool includeNonProducts = false,
         [Description("Record kind: product, service or knowledge.")] string? kind = null,
-        [Description("Exact catalog category.")] string? category = null,
+        [Description("Catalog category (diacritic-insensitive).")] string? category = null,
         [Description("Maximum price in the specified currency.")] decimal? maxPrice = null,
-        [Description("Three-letter currency, e.g. VND. Required with maxPrice.")] string? currency = null,
+        [Description("Three-letter currency, e.g. VND. Required with minPrice or maxPrice.")] string? currency = null,
         [Description("Exact availability: in_stock, out_of_stock, available, unavailable or on_request.")] string? availability = null,
-        [Description("Optional exact attribute filters, e.g. [{name:'size',value:'II'}].")] CatalogAttributeFilter[]? attributes = null)
+        [Description("Optional attribute filters, e.g. [{name:'size',value:'II'}].")] CatalogAttributeFilter[]? attributes = null,
+        [Description("Minimum price in the specified currency.")] decimal? minPrice = null,
+        [Description("Sort order: relevance (default), price_asc, or price_desc.")] string? sortBy = null)
     {
-        query = CatalogData.Clean(query);
-        currency = CatalogData.Clean(currency)?.ToUpperInvariant();
-        if (query?.Length > 500 || maxPrice is < 0 || maxPrice is not null && currency is null
-            || currency is not null && (currency.Length != 3 || !currency.All(char.IsAsciiLetter))
+        // Step 1: Chuẩn hóa và kiểm tra hợp lệ các bộ lọc truy vấn (Query Construction validation)
+        if (!TryNormalizeFilters(query, kind, category, minPrice, maxPrice, currency, availability, attributes, sortBy,
+            out var filters, out var invalidResult))
+        {
+            return invalidResult;
+        }
+
+        await ReportStatusAsync(filters.Query is null
+            ? "Đang lọc sản phẩm trong danh mục…"
+            : $"Đang tìm “{Excerpt(filters.Query, 36)}” trong danh mục…");
+
+        // Step 2: Lọc tập ứng viên theo bộ lọc có cấu trúc (kind, category, giá min/max, tồn kho, thuộc tính)
+        var candidates = FilterCandidates(includeNonProducts, filters, relaxSoftFilters: false);
+        if (filters.Query is null)
+        {
+            var sorted = CatalogRanker.ApplySort(candidates, filters.SortBy);
+            if (sorted.Length > 0 || !filters.HasRelaxableFilters)
+                return RecordMatches(sorted, byImage: false);
+
+            // Step 6 (không có query): Nới nhẹ bộ lọc category/attributes/availability nếu quá chặt
+            return TryRelaxedNoQuerySearch(includeNonProducts, filters);
+        }
+
+        // Step 3: Ưu tiên khớp chính xác ID / SKU / tiêu đề trong tập ứng viên
+        if (candidates.Length > 0)
+        {
+            var exact = Named(filters.Query).Intersect(candidates).ToArray();
+            if (exact.Length > 0)
+                return RecordMatches(CatalogRanker.ApplySort(exact, filters.SortBy), byImage: false);
+
+            // Step 4 & 5: Chạy Hybrid Search (Lexical/Fuzzy + Semantic Vector) rồi trộn điểm bằng RRF + Business Boost
+            var hybrid = await RunHybridAndFuseAsync(candidates, filters, cancellationToken);
+            if (hybrid.UnavailableResult is { } unavailable)
+                return unavailable;
+            if (hybrid.Matches.Length > 0)
+                return RecordMatches(hybrid.Matches, byImage: false);
+        }
+
+        // Step 6 (Corrective RAG nhẹ): Nếu trả về 0 kết quả và đang có bộ lọc mềm (category/attributes/availability),
+        // tự nới lỏng 1 lần (giữ nguyên kind + currency + ngân sách minPrice/maxPrice) để tìm mẫu gần nhất
+        if (filters.HasRelaxableFilters)
+        {
+            var relaxedCandidates = FilterCandidates(includeNonProducts, filters, relaxSoftFilters: true);
+            if (relaxedCandidates.Length > 0)
+            {
+                var exactRelaxed = Named(filters.Query).Intersect(relaxedCandidates).ToArray();
+                var relaxedMatches = exactRelaxed.Length > 0
+                    ? CatalogRanker.ApplySort(exactRelaxed, filters.SortBy)
+                    : (await RunHybridAndFuseAsync(relaxedCandidates, filters, cancellationToken)).Matches;
+                if (relaxedMatches.Length > 0)
+                    return RecordRelaxedMatches(relaxedMatches, filters.RelaxedFilterNames());
+            }
+        }
+
+        return RecordMatches([], byImage: false);
+    }
+
+    private static bool TryNormalizeFilters(
+        string? rawQuery,
+        string? rawKind,
+        string? rawCategory,
+        decimal? minPrice,
+        decimal? maxPrice,
+        string? rawCurrency,
+        string? rawAvailability,
+        CatalogAttributeFilter[]? attributes,
+        string? rawSortBy,
+        out NormalizedSearchFilters filters,
+        out JsonElement errorResult)
+    {
+        string? query = CatalogData.Clean(rawQuery);
+        string? currency = CatalogData.Clean(rawCurrency)?.ToUpperInvariant();
+        string? sortBy = CatalogRanker.NormalizeSortBy(rawSortBy);
+        bool hasPriceBound = minPrice is not null || maxPrice is not null;
+
+        if (query?.Length > 500
+            || minPrice is < 0
+            || maxPrice is < 0
+            || (minPrice is not null && maxPrice is not null && minPrice > maxPrice)
+            || (hasPriceBound && currency is null)
+            || (currency is not null && (currency.Length != 3 || !currency.All(char.IsAsciiLetter)))
+            || sortBy is null
             || attributes is { Length: > 10 }
             || attributes?.Any(filter => filter is null || string.IsNullOrWhiteSpace(filter.Name)
                 || string.IsNullOrWhiteSpace(filter.Value)) == true)
-            return JsonSerializer.SerializeToElement(new { status = "invalid_filters", message = "Use a short query, valid attributes and a currency for a price limit." });
+        {
+            filters = default;
+            errorResult = JsonSerializer.SerializeToElement(new
+            {
+                status = "invalid_filters",
+                message = "Use a short query, valid attributes, valid sortBy (relevance/price_asc/price_desc), and a three-letter currency for minPrice/maxPrice."
+            });
+            return false;
+        }
 
-        await ReportStatusAsync(query is null
-            ? "Đang lọc sản phẩm trong danh mục…"
-            : $"Đang tìm “{Excerpt(query, 36)}” trong danh mục…");
-
-        var candidates = RecordsFor(kind, includeNonProducts).Where(item =>
-            EqualsFilter(item.Category, category) && EqualsFilter(item.Availability, availability)
-            && (currency is null || item.Money?.Currency == currency)
-            && (maxPrice is null || item.Money is { } money && money.Amount <= maxPrice)
-            && (attributes is null || attributes.All(filter => item.Attributes is not null &&
-                item.Attributes.TryGetValue(filter.Name.Trim(), out var value) && EqualsFilter(value, filter.Value)))).ToArray();
-        if (query is null || candidates.Length == 0) return RecordMatches(candidates, false);
-
-        var exact = Named(query).Intersect(candidates).ToArray();
-        if (exact.Length > 0) return RecordMatches(exact, false);
-        var lexical = CatalogText.Match(candidates, query, PageSize);
-        if (lexical.Length > 0 || search is null) return RecordMatches(lexical, false);
-        return await FindAsync(candidates, new(query, null), byImage: false, cancellationToken);
+        filters = new(
+            query,
+            CatalogData.Clean(rawKind),
+            CatalogData.Clean(rawCategory),
+            minPrice,
+            maxPrice,
+            currency,
+            CatalogData.Clean(rawAvailability),
+            attributes,
+            sortBy);
+        errorResult = default;
+        return true;
     }
+
+    private CatalogItem[] FilterCandidates(bool includeNonProducts, NormalizedSearchFilters filters, bool relaxSoftFilters)
+    {
+        return RecordsFor(filters.Kind, includeNonProducts).Where(item =>
+            (filters.Currency is null || string.Equals(item.Money?.Currency, filters.Currency, StringComparison.OrdinalIgnoreCase))
+            && (filters.MinPrice is null || item.Money is { } minMoney && minMoney.Amount >= filters.MinPrice)
+            && (filters.MaxPrice is null || item.Money is { } maxMoney && maxMoney.Amount <= filters.MaxPrice)
+            && (relaxSoftFilters || (
+                CatalogRanker.MatchesAttributeOrCategory(item.Category, filters.Category)
+                && EqualsFilter(item.Availability, filters.Availability)
+                && MatchesAllAttributes(item, filters.Attributes)))).ToArray();
+    }
+
+    private static bool MatchesAllAttributes(CatalogItem item, CatalogAttributeFilter[]? filters)
+    {
+        if (filters is null || filters.Length == 0) return true;
+        if (item.Attributes is null || item.Attributes.Count == 0) return false;
+
+        foreach (var filter in filters)
+        {
+            string wantedKey = filter.Name.Trim();
+            if (!TryGetAttributeValue(item.Attributes, wantedKey, out string? actualValue)
+                || !CatalogRanker.MatchesAttributeOrCategory(actualValue, filter.Value))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryGetAttributeValue(IReadOnlyDictionary<string, string> attributes, string wantedKey, out string? value)
+    {
+        if (attributes.TryGetValue(wantedKey, out value))
+            return true;
+
+        string foldedWanted = CatalogText.Fold(wantedKey);
+        foreach (var pair in attributes)
+        {
+            if (string.Equals(CatalogText.Fold(pair.Key), foldedWanted, StringComparison.Ordinal))
+            {
+                value = pair.Value;
+                return true;
+            }
+        }
+        value = null;
+        return false;
+    }
+
+    private async Task<HybridSearchOutcome> RunHybridAndFuseAsync(
+        CatalogItem[] candidates,
+        NormalizedSearchFilters filters,
+        CancellationToken token)
+    {
+        const int candidatePool = PageSize * 3;
+        string query = filters.Query!;
+
+        // Step 4a: Nhánh Lexical/Fuzzy (System 1) — kết hợp điểm từ khóa + trigram trong RAM và pg_trgm trên Postgres (nếu có)
+        var memoryLexical = CatalogRanker.RankLexical(candidates, query, candidatePool);
+        var pgTrigram = search is not null
+            ? await search.FindLexicalTrigramAsync(candidates, query, candidatePool, token, sourceKey)
+            : null;
+        var lexicalHits = CatalogRanker.CombineLexicalSignals(memoryLexical, pgTrigram, candidatePool);
+
+        // Step 4b: Nhánh Semantic Vector (pgvector / InMemory) chạy song song về mặt kết quả để trộn RRF
+        List<CatalogHit> semanticHits = [];
+        bool semanticFailed = false;
+        if (search is not null)
+        {
+            var elapsed = Stopwatch.StartNew();
+            try
+            {
+                int top = Math.Min(candidates.Length, candidatePool);
+                var rawHits = await search.FindAsync(candidates, new(query, null), top, imagesOnly: false, token, sourceKey);
+                semanticHits = rawHits.Where(hit => hit.Score >= 0.45).ToList();
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                semanticFailed = true;
+                logger.LogWarning("Catalog semantic search failed ({Type}); falling back to lexical hits ({LexicalCount}).",
+                    ex.GetType().Name, lexicalHits.Count);
+            }
+            finally
+            {
+                logger.LogInformation("Catalog hybrid lookup took {ElapsedMs} ms (lexical={Lexical}, semantic={Semantic}).",
+                    elapsed.ElapsedMilliseconds, lexicalHits.Count, semanticHits.Count);
+            }
+        }
+
+        if (lexicalHits.Count == 0 && semanticHits.Count == 0 && semanticFailed)
+            return new([], Unavailable("Tra cứu catalog gặp lỗi. Chưa thể xác nhận kết quả tìm kiếm."));
+
+        // Step 5: RAG Fusion (RRF k=60) + Business Boost (SKU/tiêu đề/tồn kho) + Sắp xếp theo sortBy
+        var fused = CatalogRanker.FuseWithRrf(lexicalHits, semanticHits, query, filters.SortBy, PageSize);
+        return new(fused, null);
+    }
+
+    private JsonElement TryRelaxedNoQuerySearch(bool includeNonProducts, NormalizedSearchFilters filters)
+    {
+        var relaxed = CatalogRanker.ApplySort(
+            FilterCandidates(includeNonProducts, filters, relaxSoftFilters: true),
+            filters.SortBy);
+        return relaxed.Length > 0
+            ? RecordRelaxedMatches(relaxed, filters.RelaxedFilterNames())
+            : RecordMatches([], byImage: false);
+    }
+
+    private JsonElement RecordRelaxedMatches(CatalogItem[] matches, string[] relaxedFilters)
+    {
+        RecordResults(matches.Take(PageSize), includeImages: false);
+        Fallback = "Không khớp đủ toàn bộ bộ lọc, gợi ý gần nhất trong catalog: "
+            + string.Join(", ", matches.Take(PageSize).Select(item => item.Title)) + ".";
+        return JsonSerializer.SerializeToElement(new
+        {
+            status = "relaxed_match",
+            relaxedFilters,
+            note = "No exact match satisfied all soft filters; showing closest items within the same kind and budget.",
+            total = matches.Length,
+            nextOffset = PageSize < matches.Length ? (int?)PageSize : null,
+            entries = matches.Take(PageSize).Select(item => new
+            {
+                id = item.RecordId, kind = item.RecordKind, title = item.Title, category = item.Category,
+                description = Excerpt(item.Text, 260),
+                hasImage = !string.IsNullOrWhiteSpace(item.ImageUrl),
+                sku = item.Sku, price = item.Money, priceVnd = item.VndPrice, dimensions = item.Dimensions,
+                availability = item.Availability, attributes = item.Attributes?.Take(5).ToDictionary(pair => pair.Key, pair => pair.Value),
+                sourceUrl = item.SourceUrl ?? item.ProductUrl
+            })
+        }, JsonSerializerOptions.Web);
+    }
+
+    private readonly record struct NormalizedSearchFilters(
+        string? Query,
+        string? Kind,
+        string? Category,
+        decimal? MinPrice,
+        decimal? MaxPrice,
+        string? Currency,
+        string? Availability,
+        CatalogAttributeFilter[]? Attributes,
+        string SortBy)
+    {
+        public bool HasRelaxableFilters =>
+            Category is not null || Availability is not null || (Attributes is { Length: > 0 });
+
+        public string[] RelaxedFilterNames()
+        {
+            var names = new List<string>(3);
+            if (Category is not null) names.Add("category");
+            if (Availability is not null) names.Add("availability");
+            if (Attributes is { Length: > 0 }) names.Add("attributes");
+            return names.ToArray();
+        }
+    }
+
+    private readonly record struct HybridSearchOutcome(CatalogItem[] Matches, JsonElement? UnavailableResult);
 
     [Description("Look up one record by exact id, SKU or title. Supply a kind when the title is ambiguous.")]
     private async Task<JsonElement> GetRecordToolAsync(string identifier, string? kind = null)

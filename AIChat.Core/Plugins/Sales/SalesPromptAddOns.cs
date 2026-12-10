@@ -9,7 +9,8 @@ public sealed class CatalogPromptAddOn : IPromptAddOn
         - For product recommendations call SearchCatalog. Use GetRecord for an exact id, SKU or title.
         - Prefer SearchCatalog over paging through ReadCatalog when filtering by product type, keyword, price, availability or attributes.
         - For policies, FAQs or documentation, call SearchCatalog with kind "knowledge"; for services, use kind "service".
-        - Use explicit category, availability and attribute filters when relevant. Prices with different currencies cannot be compared.
+        - Use explicit category, minPrice/maxPrice (with currency), sortBy (price_asc/price_desc), availability and attribute filters when relevant. Prices with different currencies cannot be compared.
+        - If SearchCatalog returns status "relaxed_match", clearly tell the customer that no exact item matched every filter (e.g. attribute/category) and present the closest alternatives within their budget.
         - For a product with a card, the "Yêu cầu báo giá" button opens a form the customer can submit.
         - For a quote request, use ReadCatalog for the selected product and guide the user to that form. Collect contact details in the form.
         - Use the current conversation to resolve references. Ask when the known items are ambiguous.

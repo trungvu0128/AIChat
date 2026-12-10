@@ -184,7 +184,7 @@ before(async () => {
       return invoke(res, payload, "Robot-PlayMusic", { query: "lofi chill", mood: "chill" });
     stream(res, { content: "Một câu trả lời bình thường." });
   });
-  ({ child: app, address: url } = await startApp(root + "AIChat/catalog.example.json"));
+  ({ child: app, address: url } = await startApp(root + "AIChat/catalog.example.json", { AICHAT_RATE_LIMIT_CHAT_IP: "200" }));
 });
 after(async () => {
   try {
@@ -697,6 +697,31 @@ test("/api/robot/chat isolates robot tools from sales catalog and emits structur
   assert.ok(!toolNames.some(name => name?.startsWith("Catalog-")));
   assert.match(firstCall.messages[0].content, /<domain_robot>/);
   assert.doesNotMatch(firstCall.messages[0].content, /<domain_catalog>/);
+});
+test("/api/robot/chat executes short media commands via System 1 fast-path without calling upstream LLM", async () => {
+  const countBefore = calls.length;
+  const stopRes = await fetch(url + "/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("Dừng nhạc giúp mình nhé")] })
+  });
+  assert.equal(stopRes.status, 200);
+  const stopEvents = (await stopRes.text()).trim().split("\n").map(line => JSON.parse(line));
+  const stopDone = stopEvents.at(-1);
+  assert.equal(stopDone.done, true);
+  assert.equal(stopDone.actions?.length, 1);
+  assert.equal(stopDone.actions[0].type, "stop_media");
+  assert.equal(calls.length, countBefore, "Short stop command must bypass LLM completely.");
+
+  const nextRes = await fetch(url + "/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("Robot ơi qua bài đi")] })
+  });
+  assert.equal(nextRes.status, 200);
+  const nextEvents = (await nextRes.text()).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(nextEvents.at(-1).actions?.[0]?.type, "next_track");
+  assert.equal(calls.length, countBefore, "Short next-track command must bypass LLM completely.");
 });
 test("/api/robot/chat supports optional Web Search and streamRobotReply forwards useWebSearch and sources", async () => {
   const countBefore = calls.length;

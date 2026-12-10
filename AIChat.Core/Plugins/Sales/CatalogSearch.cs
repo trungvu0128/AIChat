@@ -250,6 +250,67 @@ public sealed class CatalogSearch(
         return hits;
     }
 
+    /// <summary>
+    /// Queries PostgreSQL's pg_trgm GIN index (idx_catalog_search_trgm) for diacritic-insensitive fuzzy matches.
+    /// Returns null when PostgreSQL is not configured so callers fall back cleanly to in-memory lexical scoring.
+    /// </summary>
+    public async Task<List<RankedCatalogHit>?> FindLexicalTrigramAsync(
+        CatalogItem[] catalog, string query, int top, CancellationToken token, string? sourceKeyOverride = null)
+    {
+        if (database is null || catalog.Length == 0 || top <= 0 || string.IsNullOrWhiteSpace(query))
+            return null;
+
+        try
+        {
+            var dataSource = await database.GetDataSourceAsync(token);
+            string sourceKey = !string.IsNullOrWhiteSpace(sourceKeyOverride)
+                ? sourceKeyOverride.Trim()
+                : SourceKeyFor(catalog);
+            var byId = new Dictionary<string, CatalogItem>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in catalog)
+                byId.TryAdd(item.RecordId, item);
+
+            const string sql = """
+                SELECT identifier,
+                       similarity(
+                           immutable_unaccent(lower(title || ' ' || category || ' ' || text_content)),
+                           immutable_unaccent(lower($2))
+                       ) AS score
+                FROM catalog_entries
+                WHERE source_key = $1
+                  AND identifier = ANY($4)
+                  AND (
+                      immutable_unaccent(lower(title || ' ' || category || ' ' || text_content)) % immutable_unaccent(lower($2))
+                      OR immutable_unaccent(lower(title || ' ' || category || ' ' || text_content)) LIKE '%' || immutable_unaccent(lower($2)) || '%'
+                  )
+                ORDER BY score DESC
+                LIMIT $3
+                """;
+
+            var hits = new List<RankedCatalogHit>();
+            await using var conn = await dataSource.OpenConnectionAsync(token);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue(sourceKey);
+            cmd.Parameters.AddWithValue(query.Trim());
+            cmd.Parameters.AddWithValue(top);
+            cmd.Parameters.AddWithValue(catalog.Select(item => item.RecordId).ToArray());
+
+            await using var reader = await cmd.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                string identifier = reader.GetString(0);
+                double score = reader.IsDBNull(1) ? 0d : reader.GetDouble(1);
+                if (byId.TryGetValue(identifier, out var item))
+                    hits.Add(new(item, score));
+            }
+            return hits;
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
     internal static HalfVector ToHalfVector(ReadOnlyMemory<float> vector)
     {
         var span = vector.Span;

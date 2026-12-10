@@ -568,6 +568,88 @@ Check(YouTubeSearchClient.ParseYtDlpOutput("NA\nnot-a-url\n") is null,
     "ParseYtDlpOutput must return null when no HTTP(S) URL is present.");
 Console.WriteLine("YouTube yt-dlp output parser passed.");
 
+Check(RobotCommandFastPath.TryMatch("Dừng nhạc giúp mình nhé", out var stopCmd) && stopCmd.Action == RobotFastAction.StopMedia,
+    "RobotCommandFastPath must match polite Vietnamese stop music commands.");
+Check(RobotCommandFastPath.TryMatch("tạm dừng", out var pauseCmd) && pauseCmd.Action == RobotFastAction.PauseMusic,
+    "RobotCommandFastPath must match pause commands.");
+Check(RobotCommandFastPath.TryMatch("phát tiếp nhạc đi", out var resumeCmd) && resumeCmd.Action == RobotFastAction.ResumeMusic,
+    "RobotCommandFastPath must match resume commands.");
+Check(RobotCommandFastPath.TryMatch("Robot ơi qua bài nhé", out var nextCmd) && nextCmd.Action == RobotFastAction.NextTrack,
+    "RobotCommandFastPath must match next track commands with wake filler.");
+Check(!RobotCommandFastPath.TryMatch("Dừng nhạc rồi tìm tin tức AI hôm nay", out _)
+    && !RobotCommandFastPath.TryMatch("Nếu ồn quá thì tạm dừng nhé", out _)
+    && !RobotCommandFastPath.TryMatch("Mở nhạc Sơn Tùng", out _),
+    "RobotCommandFastPath must ignore compound, conditional, or play-query commands so LLM handles them.");
+Console.WriteLine("Robot media fast-path (System 1) passed.");
+
+var lampLow = new CatalogItem
+{
+    Id = "lamp-low", Kind = CatalogData.Product, Sku = "LMP-01", Title = "Đèn thả bàn ăn Opal",
+    Category = "Đèn trang trí", Text = "Đèn thả thủy tinh ánh sáng ấm cho bàn ăn nhỏ.",
+    Price = new(1_200_000m, "VND"), Availability = "in_stock",
+    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["color"] = "Trắng sữa", ["size"] = "S" }
+};
+var lampMid = new CatalogItem
+{
+    Id = "lamp-mid", Kind = CatalogData.Product, Sku = "LMP-02", Title = "Đèn thả bàn ăn Rattan",
+    Category = "Đèn trang trí", Text = "Đèn mây tre đan thủ công cho phòng ăn.",
+    Price = new(2_500_000m, "VND"), Availability = "out_of_stock",
+    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["color"] = "Nâu tự nhiên", ["size"] = "XS" }
+};
+var lampHigh = new CatalogItem
+{
+    Id = "lamp-high", Kind = CatalogData.Product, Sku = "LMP-03", Title = "Đèn chùm pha lê Aurora",
+    Category = "Đèn trang trí", Text = "Đèn thả phòng khách phong cách hiện đại.",
+    Price = new(4_800_000m, "VND"), Availability = "in_stock",
+    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["color"] = "Đen", ["size"] = "L" }
+};
+CatalogItem[] rankCatalog = [lampLow, lampMid, lampHigh];
+
+var hybridGen = new CountingGenerator
+{
+    Direction = input => input.Text?.Contains("Rattan", StringComparison.Ordinal) == true ? (0.85f, 0.52f)
+        : input.Text?.Contains("Opal", StringComparison.Ordinal) == true ? (0.99f, 0.14f)
+        : input.Text?.Contains("Aurora", StringComparison.Ordinal) == true ? (0.6f, 0.8f)
+        : (1f, 0f)
+};
+var hybridIndex = new CatalogSearch(hybridGen);
+var hybridPlugin = new CatalogPlugin(rankCatalog, hybridIndex, null, NullLogger.Instance, versioned: true);
+var hybridRes = await hybridPlugin.SearchCatalog("den tha ban an", default);
+Check(hybridRes.GetProperty("status").GetString() == "ok"
+    && hybridPlugin.Products.Count >= 2
+    && hybridPlugin.Products[0].Sku == "LMP-01",
+    "Hybrid RRF + availability boost must rank in-stock exact-phrase match LMP-01 first.");
+
+var rangePlugin = new CatalogPlugin(rankCatalog, null, null, NullLogger.Instance, versioned: true);
+var rangeRes = await rangePlugin.SearchCatalog(
+    query: null, cancellationToken: default, kind: "product",
+    minPrice: 1_500_000m, maxPrice: 5_000_000m, currency: "VND", sortBy: "price_desc");
+var rangeIds = rangeRes.GetProperty("entries").EnumerateArray().Select(e => e.GetProperty("sku").GetString()).ToArray();
+Check(rangeIds.SequenceEqual(["LMP-03", "LMP-02"]),
+    "SearchCatalog must apply minPrice/maxPrice bounds and price_desc sorting.");
+
+Check(CatalogRanker.MatchesAttributeOrCategory("Đen", "den nham")
+    && !CatalogRanker.MatchesAttributeOrCategory("XS", "S")
+    && CatalogRanker.MatchesAttributeOrCategory("S", "s"),
+    "Attribute matching must fold Vietnamese diacritics while keeping short size codes exact.");
+
+var relaxPlugin = new CatalogPlugin(rankCatalog, null, null, NullLogger.Instance, versioned: true);
+var relaxRes = await relaxPlugin.SearchCatalog(
+    query: "đèn thả", cancellationToken: default, kind: "product",
+    maxPrice: 3_000_000m, currency: "VND",
+    attributes: [new("color", "Xanh lá")]);
+Check(relaxRes.GetProperty("status").GetString() == "relaxed_match"
+    && relaxRes.GetProperty("relaxedFilters").EnumerateArray().Any(f => f.GetString() == "attributes")
+    && relaxPlugin.Products.All(p => p.PriceVnd <= 3_000_000),
+    "Corrective filter relaxation must drop unmatched soft filters while preserving budget maxPrice.");
+
+var failingSemGen = new CountingGenerator { FailOnce = new EmbeddingInput("den tha ban an", null) };
+var resilientPlugin = new CatalogPlugin(rankCatalog, new CatalogSearch(failingSemGen), null, NullLogger.Instance, versioned: true);
+var resilientRes = await resilientPlugin.SearchCatalog("den tha ban an", default);
+Check(resilientRes.GetProperty("status").GetString() == "ok" && resilientPlugin.Products.Count >= 1,
+    "Hybrid search must fall back cleanly to lexical hits when semantic embedding temporarily fails.");
+Console.WriteLine("Hybrid Search, RRF ranking, minPrice/sortBy, and corrective relaxation passed.");
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
