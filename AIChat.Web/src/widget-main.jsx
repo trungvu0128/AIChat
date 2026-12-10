@@ -112,7 +112,7 @@ function groupDisplayProducts(products, maxCards = 6) {
       productUrl: group.primary.productUrl,
       askPrompt: isGrouped
         ? `Tư vấn chi tiết và bảng size mẫu ${group.baseTitle}`
-        : `Tư vấn chi tiết mẫu ${group.primary.title} (${group.primary.sku})`
+        : `Tư vấn chi tiết mẫu ${group.primary.title}`
     };
   });
 }
