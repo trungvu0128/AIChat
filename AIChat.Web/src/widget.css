@@ -295,7 +295,11 @@ button {
   color: var(--nw-bot-ink);
   border: 1px solid var(--nw-line);
   border-bottom-left-radius: 5px;
-  max-width: 94%;
+  max-width: 100%;
+}
+
+.nw-msg.assistant:has(.nw-products, .nw-images) .nw-bubble-text {
+  width: 100%;
 }
 
 .nw-msg .chat-markdown p {

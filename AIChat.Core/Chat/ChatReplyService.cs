@@ -547,10 +547,26 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         if (products.Count <= 1 || string.IsNullOrWhiteSpace(replyText)) return products;
         string foldedReply = CatalogText.Fold(replyText);
         var mentioned = products.Where(product =>
-            replyText.Contains(product.Sku, StringComparison.OrdinalIgnoreCase)
-            || replyText.Contains(product.Title, StringComparison.OrdinalIgnoreCase)
-            || (CatalogText.Fold(product.Title) is { Length: > 0 } foldedTitle
-                && foldedReply.Contains(foldedTitle, StringComparison.Ordinal))).ToArray();
+        {
+            if (replyText.Contains(product.Sku, StringComparison.OrdinalIgnoreCase)
+                || replyText.Contains(product.Title, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string foldedTitle = CatalogText.Fold(product.Title);
+            if (foldedTitle.Length > 0 && foldedReply.Contains(foldedTitle, StringComparison.Ordinal))
+                return true;
+
+            int dashIdx = product.Title.IndexOf(" - ", StringComparison.Ordinal);
+            if (dashIdx > 2)
+            {
+                string foldedBase = CatalogText.Fold(product.Title[..dashIdx]);
+                if (foldedBase.Length >= 4 && foldedReply.Contains(foldedBase, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }).ToArray();
         if (mentioned.Length > 0) return mentioned;
         return IndicatesNoCatalogMatch(foldedReply) ? [] : products;
     }

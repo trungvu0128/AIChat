@@ -121,6 +121,16 @@ var unfiltered = ChatReplyService.FilterMentionedProducts(browsed, "Đây là c�
 Check(unfiltered.Count == 3, "Generic replies without explicit product names must preserve looked-up products.");
 var noMatchSuppressed = ChatReplyService.FilterMentionedProducts(browsed, "There are currently no lamps in the showroom catalog.");
 Check(noMatchSuppressed.Count == 0, "Replies stating no matching items exist must suppress unrelated browsed product cards.");
+CatalogProduct[] variantBrowsed =
+[
+    new("INTU-KNOTT-15-1-I", "THE TWIN TANKTOP - Trắng (Size I)", "Áo ba lỗ", null, 350000, null, null),
+    new("INTU-KNOTT-05-1-I", "THE CROPPED SUEDE JACKET - Nâu da lộn (Size I)", "Áo khoác", null, 1450000, null, null),
+    new("INTU-KNOTT-06-1-I", "THE LACE SLIP - Trắng (Size I)", "Váy ren", null, 530000, null, null)
+];
+var baseTitleMentioned = ChatReplyService.FilterMentionedProducts(variantBrowsed,
+    "Gợi ý nổi bật: THE TWIN TANKTOP – Áo ba lỗ và THE CROPPED SUEDE JACKET – Áo khoác da lộn.");
+Check(baseTitleMentioned.Select(p => p.Sku).SequenceEqual(["INTU-KNOTT-15-1-I", "INTU-KNOTT-05-1-I"]),
+    "Product card filtering must match base product names even when the LLM omits variant color/size suffixes.");
 Console.WriteLine("Product card filtering passed.");
 
 Check(AssistantText.StripLeakedToolMarkup("< | | DSML | | calls>< | | DSML | | invoke name=\"Catalog-ReadCatalog\"></ | | DSML | | calls>") == "",

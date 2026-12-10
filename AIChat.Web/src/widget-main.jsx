@@ -57,7 +57,7 @@ function productGroupKey(product) {
   return `title:${baseTitle.toLowerCase()}`;
 }
 
-function groupDisplayProducts(products, maxCards = 3) {
+function groupDisplayProducts(products, maxCards = 6) {
   if (!Array.isArray(products) || products.length === 0) return [];
   const groups = [];
   const byKey = new Map();
@@ -633,7 +633,7 @@ function ChatWidget() {
                 </div>
 
                 {messages.map((msg, index) => {
-                  const displayProducts = groupDisplayProducts(msg.products, 3);
+                  const displayProducts = groupDisplayProducts(msg.products, 6);
                   const shownProductUrls = new Set(displayProducts.map(p => p.imageUrl).filter(Boolean));
                   const galleryImages = (msg.images ?? []).filter(img => img?.url && !shownProductUrls.has(img.url));
                   return (
