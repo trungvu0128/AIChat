@@ -14,9 +14,39 @@ public sealed record SpeechSynthesisResult(
     string ContentType,
     string Model);
 
+public sealed class SpeechSynthesisStreamResult(
+    Stream audioStream,
+    string contentType,
+    string model,
+    IDisposable? cleanup = null) : IDisposable, IAsyncDisposable
+{
+    public Stream AudioStream { get; } = audioStream;
+    public string ContentType { get; } = contentType;
+    public string Model { get; } = model;
+
+    public void Dispose()
+    {
+        try { AudioStream.Dispose(); }
+        finally { cleanup?.Dispose(); }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await AudioStream.DisposeAsync(); }
+        finally { cleanup?.Dispose(); }
+    }
+}
+
 public interface ITextToSpeechClient
 {
     Task<SpeechSynthesisResult> SynthesizeAsync(SpeechSynthesisRequest request, CancellationToken cancellationToken);
+
+    async Task<SpeechSynthesisStreamResult> SynthesizeStreamAsync(
+        SpeechSynthesisRequest request, CancellationToken cancellationToken)
+    {
+        var result = await SynthesizeAsync(request, cancellationToken);
+        return new SpeechSynthesisStreamResult(new MemoryStream(result.AudioBytes), result.ContentType, result.Model);
+    }
 }
 
 public sealed class GatewayTextToSpeechClient(
@@ -35,8 +65,8 @@ public sealed class GatewayTextToSpeechClient(
     public string? EnglishModel => englishModel;
     public Uri Endpoint => endpoint;
 
-    public async Task<SpeechSynthesisResult> SynthesizeAsync(
-        SpeechSynthesisRequest request, CancellationToken cancellationToken)
+    private (string Input, string EffectiveModel, string? EffectiveLanguage, bool IsVietnamese, bool IsAutoEnglish) ResolveTarget(
+        SpeechSynthesisRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
         string input = CatalogData.Clean(request.Input)
@@ -72,6 +102,13 @@ public sealed class GatewayTextToSpeechClient(
             effectiveLanguage ??= "en";
         }
 
+        return (input, effectiveModel, effectiveLanguage, isVietnamese, isAutoEnglish);
+    }
+
+    public async Task<SpeechSynthesisResult> SynthesizeAsync(
+        SpeechSynthesisRequest request, CancellationToken cancellationToken)
+    {
+        var (input, effectiveModel, effectiveLanguage, isVietnamese, isAutoEnglish) = ResolveTarget(request);
         try
         {
             return await SendSynthesizeAsync(input, effectiveModel, effectiveLanguage, cancellationToken);
@@ -81,6 +118,22 @@ public sealed class GatewayTextToSpeechClient(
             && ResolveFallbackModel(isAutoEnglish, isVietnamese, effectiveModel) is { } fallback)
         {
             return await SendSynthesizeAsync(input, fallback, effectiveLanguage, cancellationToken);
+        }
+    }
+
+    public async Task<SpeechSynthesisStreamResult> SynthesizeStreamAsync(
+        SpeechSynthesisRequest request, CancellationToken cancellationToken)
+    {
+        var (input, effectiveModel, effectiveLanguage, isVietnamese, isAutoEnglish) = ResolveTarget(request);
+        try
+        {
+            return await SendSynthesizeStreamAsync(input, effectiveModel, effectiveLanguage, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+            && (ex is HttpRequestException or InvalidDataException)
+            && ResolveFallbackModel(isAutoEnglish, isVietnamese, effectiveModel) is { } fallback)
+        {
+            return await SendSynthesizeStreamAsync(input, fallback, effectiveLanguage, cancellationToken);
         }
     }
 
@@ -198,6 +251,51 @@ public sealed class GatewayTextToSpeechClient(
 
         string contentType = response.Content.Headers.ContentType?.MediaType ?? "audio/mpeg";
         return new SpeechSynthesisResult(audioBytes, contentType, effectiveModel);
+    }
+
+    private async Task<SpeechSynthesisStreamResult> SendSynthesizeStreamAsync(
+        string input, string effectiveModel, string? language, CancellationToken cancellationToken)
+    {
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(requestTimeout);
+        var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = JsonContent.Create(new SpeechPayload(
+                effectiveModel,
+                input,
+                CatalogData.Clean(language)))
+        };
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            response = await httpClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, linked.Token);
+            response.EnsureSuccessStatusCode();
+            string contentType = response.Content.Headers.ContentType?.MediaType ?? "audio/mpeg";
+            Stream stream = await response.Content.ReadAsStreamAsync(linked.Token);
+            var cleanup = new CompositeDisposable(response, httpRequest, linked);
+            return new SpeechSynthesisStreamResult(stream, contentType, effectiveModel, cleanup);
+        }
+        catch
+        {
+            response?.Dispose();
+            httpRequest.Dispose();
+            linked.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class CompositeDisposable(params IDisposable[] items) : IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var item in items)
+            {
+                try { item.Dispose(); } catch { }
+            }
+        }
     }
 
     public static GatewayTextToSpeechClient? TryCreate(HttpClient httpClient)

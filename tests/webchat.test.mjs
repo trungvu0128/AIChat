@@ -952,6 +952,10 @@ test("music ducking computes layered ratios, updates element volume directly, an
   assert.equal(computeMusicDuckRatio({ aiSpeaking: true }), MUSIC_DUCK_SPEAKING);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "thinking" }), MUSIC_DUCK_SPEAKING);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "speaking" }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voiceMuted: true, voicePhase: "thinking", aiBusy: true }), 1);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voiceMuted: true, voicePhase: "speaking", aiSpeaking: true }), 1);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voiceMuted: true, voicePhase: "recording" }), 1);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, voiceMuted: true, transcribing: true }), 1);
 
   const el = { volume: 1 };
   const baseRef = { current: 0.8 };
@@ -1000,6 +1004,11 @@ test("bilingual speech helpers detect EN/VI cleanly, split sentences safely, and
   assert.deepEqual(split.chunks, ["Dr. Smith said gold is 3.5% higher."]);
   const flushed = extractReadySpeechChunks("Dr. Smith said gold is 3.5% higher. Want to hear more?", split.nextOffset, { flush: true });
   assert.deepEqual(flushed.chunks, ["Want to hear more?"]);
+
+  const early = extractReadySpeechChunks("Chào bạn, hôm nay thời tiết Hà Nội khoảng 24,5 độ và khá dễ chịu, bạn có kế hoạch gì chưa", 0, { earlyFirstChunk: true });
+  assert.deepEqual(early.chunks, ["Chào bạn, hôm nay thời tiết Hà Nội khoảng 24,5 độ và khá dễ chịu,"]);
+  const earlyRest = extractReadySpeechChunks("Chào bạn, hôm nay thời tiết Hà Nội khoảng 24,5 độ và khá dễ chịu, bạn có kế hoạch gì chưa", early.nextOffset, { flush: true });
+  assert.deepEqual(earlyRest.chunks, ["bạn có kế hoạch gì chưa"]);
 
   assert.equal(formatReminderSpeech("Stretch my shoulders", "auto"), "Reminder: Stretch my shoulders");
   assert.equal(formatReminderSpeech("Uống nước ấm", "auto"), "Đã đến giờ nhắc nhở: Uống nước ấm");

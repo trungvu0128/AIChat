@@ -251,6 +251,7 @@ internal static class WebChat
             }
         }
 
+        app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
         ShowroomEndpoints.Map(app);
         app.Logger.LogInformation("WebChat model: {Model}", ChatClientFactory.Model);
 
@@ -329,6 +330,9 @@ internal static class WebChat
         var robotEndpoint = app.MapPost("/api/robot/chat", (ChatRequest request, HttpContext http, ChatReplyService replies) =>
                 ReplyAsync(request, http, replies, robotProfile: true))
             .AddEndpointFilter(RequireWidgetOriginAsync);
+        app.Map("/api/robot/ws", (HttpContext http, ChatReplyService replies) =>
+                RobotWebSocket.HandleAsync(http, replies, chatLimiter))
+            .AddEndpointFilter(RequireWidgetOriginAsync);
         app.MapGet("/api/robot/youtube-audio/{videoId}", RobotYouTubeAudioAsync)
             .AddEndpointFilter(RequireAdminAuthAsync);
         if (security.RateLimitEnabled)
@@ -363,6 +367,7 @@ internal static class WebChat
     private static bool IsPublicWidgetPath(PathString path, string method) =>
         path.StartsWithSegments("/api/chat") && !path.StartsWithSegments("/api/chat/playground") && !path.StartsWithSegments("/api/chat/prompt-preview")
         || path.StartsWithSegments("/api/robot/chat")
+        || path.StartsWithSegments("/api/robot/ws")
         || path.StartsWithSegments("/api/showroom/quotes") && HttpMethods.IsPost(method)
         || HttpMethods.IsGet(method) && path.Value?.StartsWith("/api/shops/", StringComparison.OrdinalIgnoreCase) == true
             && path.Value.EndsWith("/widget", StringComparison.OrdinalIgnoreCase);
@@ -1507,10 +1512,11 @@ internal static class WebChat
 
         try
         {
-            var result = await tts.SynthesizeAsync(
+            var result = await tts.SynthesizeStreamAsync(
                 new SpeechSynthesisRequest(input, request.Model, request.Language),
                 token);
-            return Results.File(result.AudioBytes, result.ContentType);
+            http.Response.RegisterForDisposeAsync(result);
+            return Results.Stream(result.AudioStream, result.ContentType);
         }
         catch (Exception ex) when (!token.IsCancellationRequested
             && ex is HttpRequestException or InvalidDataException or OperationCanceledException)
@@ -1602,10 +1608,21 @@ internal static class WebChat
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-                using var _ = await client.GetAsync(healthUrl, cts.Token);
+                Task healthTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var _ = await client.GetAsync(healthUrl, cts.Token);
+                    }
+                    catch { /* Best-effort health ping. */ }
+                }, cts.Token);
                 if (cachedTtsVoices is not { Count: > 0 })
                 {
-                    await RefreshTtsVoicesCacheAsync(client, cts.Token);
+                    await Task.WhenAll(healthTask, RefreshTtsVoicesCacheAsync(client, cts.Token));
+                }
+                else
+                {
+                    await healthTask;
                 }
             }
             catch { /* Best-effort background warmup. */ }
@@ -1850,7 +1867,7 @@ internal static class WebChat
         return ChatReplyService.TryValidateCatalogKinds(split, out kinds);
     }
 
-    private static string? ValidateCustomization(string? context, string? channel, string? domain,
+    internal static string? ValidateCustomization(string? context, string? channel, string? domain,
         IReadOnlyList<PromptSection>? addOns, string[]? catalogKinds, string? siteKey = null)
     {
         if (context?.Length > 8_000)

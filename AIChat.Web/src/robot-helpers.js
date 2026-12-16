@@ -124,13 +124,19 @@ export function computeMusicDuckRatio({
   voiceMuted = false,
   pttTempUnmute = false
 } = {}) {
-  if (recording || micStarting || pttTempUnmute || (voiceOpen && voicePhase === "recording")) {
+  if (recording || micStarting || pttTempUnmute) {
+    return MUSIC_DUCK_RECORDING;
+  }
+  if (voiceOpen && voiceMuted) {
+    return 1;
+  }
+  if (voiceOpen && voicePhase === "recording") {
     return MUSIC_DUCK_RECORDING;
   }
   if (transcribing || aiBusy || aiSpeaking || (voiceOpen && (voicePhase === "thinking" || voicePhase === "speaking"))) {
     return MUSIC_DUCK_SPEAKING;
   }
-  if (voiceOpen && !voiceMuted) {
+  if (voiceOpen) {
     return MUSIC_DUCK_LISTENING;
   }
   return 1;

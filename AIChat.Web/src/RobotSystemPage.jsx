@@ -321,6 +321,13 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let spokenOffset = 0;
+    let queuedAnyTts = false;
+    const canSpeak = robotSpeakRef.current && capabilities?.ttsAvailable !== false;
+    if (canSpeak) {
+      stopRobotSpeech();
+      warmupVoiceEngine();
+    }
 
     try {
       let streamed = "";
@@ -330,6 +337,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           streamed += delta;
           setPendingText(streamed);
           setPendingStatus("");
+          if (canSpeak && robotSpeakRef.current && !controller.signal.aborted) {
+            const { chunks, nextOffset } = extractReadySpeechChunks(streamed, spokenOffset, {
+              earlyFirstChunk: spokenOffset === 0
+            });
+            spokenOffset = nextOffset;
+            for (const chunk of chunks) {
+              if (enqueueRobotTts(chunk, { detectedLanguage })) queuedAnyTts = true;
+            }
+          }
         },
         controller.signal,
         status => setPendingStatus(status),
@@ -347,11 +363,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       ]);
       setPendingText("");
       setPendingStatus("");
-      const willSpeak = robotSpeak && Boolean(res.text) && capabilities?.ttsAvailable !== false;
-      executeRobotActions(res.actions, { deferMusic: willSpeak });
-      if (willSpeak) {
-        playRobotSpeech(res.text, { onDone: flushPendingMusic, detectedLanguage });
+      if (canSpeak && robotSpeakRef.current && res.text) {
+        const { chunks } = extractReadySpeechChunks(res.text, spokenOffset, { flush: true });
+        for (const chunk of chunks) {
+          if (enqueueRobotTts(chunk, { detectedLanguage })) queuedAnyTts = true;
+        }
       }
+      const willSpeak = queuedAnyTts || robotTtsDrainingRef.current || robotTtsQueueRef.current.length > 0;
+      executeRobotActions(res.actions, { deferMusic: willSpeak });
+      if (!willSpeak) flushPendingMusic();
     } catch (err) {
       if (err?.name !== "AbortError") {
         setError(err?.message || "Không kết nối được Robot endpoint.");
@@ -484,7 +504,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotPlayStartedAtRef.current = performance.now();
       robotSpeakingRef.current = true;
       setRobotSpeaking(true);
-      applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
+      const resumeDuckRatio = (robotVoiceRef.current && robotVoiceMutedRef.current && !pttTempUnmuteRef.current)
+        ? 1
+        : MUSIC_DUCK_SPEAKING;
+      applyMusicDucking(robotAudioPlayerRef.current, resumeDuckRatio, robotMusicBaseVolRef.current);
       if (robotVoiceRef.current) {
         setRobotVoicePhase("speaking");
         setRobotVoiceStatus("Đang nói… (nói chen để ngắt)");
@@ -550,7 +573,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             robotPlayStartedAtRef.current = performance.now();
             robotSpeakingRef.current = true;
             setRobotSpeaking(true);
-            applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, robotMusicBaseVolRef.current);
+            const speakDuckRatio = (robotVoiceRef.current && robotVoiceMutedRef.current && !pttTempUnmuteRef.current)
+              ? 1
+              : MUSIC_DUCK_SPEAKING;
+            applyMusicDucking(robotAudioPlayerRef.current, speakDuckRatio, robotMusicBaseVolRef.current);
             if (robotVoiceRef.current) {
               setRobotVoicePhase("speaking");
               setRobotVoiceStatus("Đang nói… (nói chen để ngắt)");
@@ -691,7 +717,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           streamed += delta;
           setRobotVoiceCaption({ user: trimmed, assistant: streamed });
           if (canSpeak && !controller.signal.aborted && robotVoiceRef.current) {
-            const { chunks, nextOffset } = extractReadySpeechChunks(streamed, spokenOffset);
+            const { chunks, nextOffset } = extractReadySpeechChunks(streamed, spokenOffset, {
+              earlyFirstChunk: spokenOffset === 0
+            });
             spokenOffset = nextOffset;
             for (const chunk of chunks) {
               if (enqueueRobotTts(chunk, { detectedLanguage })) queuedAnyTts = true;
@@ -746,7 +774,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     if (robotVoiceRef.current) return;
     unlockMusicAudioContext();
     unlockMediaElement(robotAudioPlayerRef.current);
-    warmupVoiceEngine();
+    warmupVoiceEngine({ force: true });
     preloadVoiceVad();
     if (!navigator.mediaDevices?.getUserMedia || !(window.AudioContext || window.webkitAudioContext)) {
       setError("Trình duyệt chưa hỗ trợ ghi âm micro.");
@@ -800,7 +828,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         },
         onDuckRestore: () => {
           if (robotAudioRef.current) robotAudioRef.current.volume = 1;
-          const targetRatio = robotSpeakingRef.current ? MUSIC_DUCK_SPEAKING : robotMusicDuckRatioRef.current;
+          const targetRatio = (robotVoiceRef.current && robotVoiceMutedRef.current && !pttTempUnmuteRef.current)
+            ? 1
+            : (robotSpeakingRef.current ? MUSIC_DUCK_SPEAKING : robotMusicDuckRatioRef.current);
           applyMusicDucking(robotAudioPlayerRef.current, targetRatio, robotMusicBaseVolRef.current);
         },
         onHardInterrupt: () => {
@@ -837,6 +867,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoicePhase("thinking");
           setRobotVoiceStatus("Đang nhận diện giọng nói…");
           try {
+            warmupVoiceEngine();
             const file = new File([wavBlob], `robot-voice-${Date.now()}.wav`, { type: "audio/wav" });
             const res = await transcribeAudio(file, { language: robotSttLanguageRef.current, signal: sttAc.signal });
             if (!robotVoiceRef.current || turnSeq !== robotVoiceSeqRef.current) return;
@@ -1740,6 +1771,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           const next = !robotVoiceMutedRef.current;
           robotVoiceMutedRef.current = next;
           setRobotVoiceMuted(next);
+          if (next) {
+            applyMusicDucking(robotAudioPlayerRef.current, 1, robotMusicBaseVolRef.current);
+          }
         }}
         onInterrupt={() => {
           stopRobotSpeech();
