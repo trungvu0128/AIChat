@@ -41,7 +41,18 @@ const SILERO_VAD_OPTIONS = {
   submitUserSpeechOnPause: false
 };
 
+let vadModulePromise = null;
 let vadPreloadPromise = null;
+
+function loadVadModule() {
+  if (!vadModulePromise) {
+    vadModulePromise = import("@ricky0123/vad-web").catch(err => {
+      vadModulePromise = null;
+      throw err;
+    });
+  }
+  return vadModulePromise;
+}
 
 /**
  * Idempotently preloads @ricky0123/vad-web and its ONNX/WASM/Worklet assets into browser cache
@@ -50,21 +61,16 @@ let vadPreloadPromise = null;
 export function preloadVoiceVad() {
   if (typeof window === "undefined") return Promise.resolve();
   if (vadPreloadPromise) return vadPreloadPromise;
-  vadPreloadPromise = (async () => {
-    try {
-      await import("@ricky0123/vad-web");
-      if (typeof fetch === "function") {
-        await Promise.allSettled([
-          fetch("/vad/silero_vad_v5.onnx", { cache: "force-cache" }),
-          fetch("/vad/vad.worklet.bundle.min.js", { cache: "force-cache" }),
-          fetch("/vad/ort-wasm-simd-threaded.mjs", { cache: "force-cache" }),
-          fetch("/vad/ort-wasm-simd-threaded.wasm", { cache: "force-cache" })
-        ]);
-      }
-    } catch {
-      /* Ignore preload failures; createVoiceSession handles runtime fallback cleanly. */
-    }
-  })();
+  const tasks = [loadVadModule()];
+  if (typeof fetch === "function") {
+    tasks.push(
+      fetch("/vad/silero_vad_v5.onnx", { cache: "force-cache" }),
+      fetch("/vad/vad.worklet.bundle.min.js", { cache: "force-cache" }),
+      fetch("/vad/ort-wasm-simd-threaded.mjs", { cache: "force-cache" }),
+      fetch("/vad/ort-wasm-simd-threaded.wasm", { cache: "force-cache" })
+    );
+  }
+  vadPreloadPromise = Promise.allSettled(tasks).then(() => undefined);
   return vadPreloadPromise;
 }
 
@@ -267,7 +273,7 @@ export async function createVoiceSession(stream, callbacks = {}) {
   let suppressedByMuteOrGrace = false;
 
   try {
-    const { MicVAD } = await import("@ricky0123/vad-web");
+    const { MicVAD } = await loadVadModule();
     if (disposed) {
       if (audioContext && audioContext.state !== "closed") {
         audioContext.close().catch(() => {});

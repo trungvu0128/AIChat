@@ -491,7 +491,14 @@ export async function fetchTtsVoices(signal, refresh = false) {
   return Array.isArray(data?.voices) ? data.voices : [];
 }
 
-export function warmupVoiceEngine() {
+let lastVoiceWarmupAt = 0;
+
+export function warmupVoiceEngine({ minIntervalMs = 45000, force = false } = {}) {
+  const now = Date.now();
+  if (!force && lastVoiceWarmupAt > 0 && now - lastVoiceWarmupAt < minIntervalMs) {
+    return;
+  }
+  lastVoiceWarmupAt = now;
   fetch("/api/chat/tts/warmup", { method: "POST" }).catch(() => {});
 }
 
@@ -526,7 +533,11 @@ export function stripMarkdownForSpeech(text) {
 
 const SPEECH_ABBREV_RE = /(?:^|\s)(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|Tp|TP|U\.S|No|\d{1,2})\.$/;
 
-export function extractReadySpeechChunks(fullText, startOffset = 0, { flush = false, maxChunkChars = 1600 } = {}) {
+export function extractReadySpeechChunks(
+  fullText,
+  startOffset = 0,
+  { flush = false, maxChunkChars = 1600, earlyFirstChunk = false, minEarlyChars = 36 } = {}
+) {
   const source = String(fullText ?? "");
   const chunks = [];
   let cursor = startOffset;
@@ -564,6 +575,19 @@ export function extractReadySpeechChunks(fullText, startOffset = 0, { flush = fa
       }
     }
 
+    if (cut === -1 && earlyFirstChunk && cursor === 0 && !flush && remaining.length >= minEarlyChars) {
+      for (let i = Math.max(8, minEarlyChars - 1); i < remaining.length; i++) {
+        const ch = remaining[i];
+        if (ch !== "," && ch !== ";" && ch !== ":" && ch !== "—" && ch !== "–") continue;
+        const next = remaining[i + 1];
+        if (ch === "," && next && /\d/.test(next) && /\d/.test(remaining[i - 1] ?? "")) continue;
+        if (!next || !/\s/.test(next)) continue;
+        let end = i + 1;
+        while (end < remaining.length && /\s/.test(remaining[end])) end++;
+        cut = end;
+        break;
+      }
+    }
     if (cut === -1 && flush) {
       cut = remaining.length;
     }

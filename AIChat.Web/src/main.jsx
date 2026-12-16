@@ -704,7 +704,10 @@ function App() {
     if (!text && !activeAttachment) return;
     unlockMusicAudioContext();
     if (!fromVoice) unlockMediaElement(chatAudioPlayerRef.current);
-    applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
+    const sendDuckRatio = (fromVoice && voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
+      ? 1
+      : MUSIC_DUCK_SPEAKING;
+    applyMusicDucking(chatAudioPlayerRef.current, sendDuckRatio, chatMusicBaseVolRef.current);
     if (requests.current.has(sessionKey)) {
       if (!fromVoice) return;
       requests.current.get(sessionKey)?.abort();
@@ -781,7 +784,9 @@ function App() {
         if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
         if (fromVoice && voiceChatRef.current && isCurrentRequest()) {
           setVoiceCaption({ user: text, assistant: visible });
-          const { chunks, nextOffset } = extractReadySpeechChunks(visible, spokenOffset);
+          const { chunks, nextOffset } = extractReadySpeechChunks(visible, spokenOffset, {
+            earlyFirstChunk: spokenOffset === 0
+          });
           spokenOffset = nextOffset;
           for (const chunk of chunks) {
             enqueueTts(chunk, resolveTtsLang(chunk), chat.id, ttsModel);
@@ -1036,7 +1041,10 @@ function App() {
       activeAudio.volume = 1;
       voicePlayStartedAtRef.current = performance.now();
       setVoicePhase("speaking");
-      applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
+      const resumeDuckRatio = (voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
+        ? 1
+        : MUSIC_DUCK_SPEAKING;
+      applyMusicDucking(chatAudioPlayerRef.current, resumeDuckRatio, chatMusicBaseVolRef.current);
       updateSession(activeTarget, { status: "Đang nói… (nói chen để ngắt)" });
       activeAudio.play().catch(() => {});
       return true;
@@ -1103,7 +1111,10 @@ function App() {
             }
             voicePlayStartedAtRef.current = performance.now();
             setVoicePhase("speaking");
-            applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_SPEAKING, chatMusicBaseVolRef.current);
+            const speakDuckRatio = (voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
+              ? 1
+              : MUSIC_DUCK_SPEAKING;
+            applyMusicDucking(chatAudioPlayerRef.current, speakDuckRatio, chatMusicBaseVolRef.current);
             updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
             audio.play().catch(err => finish(err));
           };
@@ -1230,7 +1241,7 @@ function App() {
     voiceSessionRef.current = targetSession;
     unlockMusicAudioContext();
     unlockMediaElement(chatAudioPlayerRef.current);
-    warmupVoiceEngine();
+    warmupVoiceEngine({ force: true });
     preloadVoiceVad();
     // Unlock a reusable Audio element synchronously inside the user gesture for mobile/browser autoplay.
     if (!voicePlayerRef.current) voicePlayerRef.current = new Audio();
@@ -1281,7 +1292,9 @@ function App() {
         },
         onDuckRestore: () => {
           if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 1;
-          const targetRatio = voiceAudioElRef.current ? MUSIC_DUCK_SPEAKING : chatMusicDuckRatioRef.current;
+          const targetRatio = (voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
+            ? 1
+            : (voiceAudioElRef.current ? MUSIC_DUCK_SPEAKING : chatMusicDuckRatioRef.current);
           applyMusicDucking(chatAudioPlayerRef.current, targetRatio, chatMusicBaseVolRef.current);
         },
         onHardInterrupt: () => {
@@ -1320,6 +1333,7 @@ function App() {
           const activeTarget = voiceSessionRef.current ?? targetSession;
           updateSession(activeTarget, { status: "Đang nhận diện giọng nói…" });
           try {
+            warmupVoiceEngine();
             const file = new File([wavBlob], `voice-${Date.now()}.wav`, { type: "audio/wav" });
             const res = await transcribeAudio(file, { language: voiceSettingsRef.current.sttLanguage, signal: sttAc.signal });
             if (!voiceChatRef.current || turnSeq !== voiceTurnSeqRef.current) return;
@@ -1979,6 +1993,9 @@ function App() {
         const next = !voiceMutedRef.current;
         voiceMutedRef.current = next;
         setVoiceMuted(next);
+        if (next) {
+          applyMusicDucking(chatAudioPlayerRef.current, 1, chatMusicBaseVolRef.current);
+        }
       }}
       onInterrupt={() => {
         interruptVoiceReply();
