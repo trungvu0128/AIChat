@@ -1,5 +1,21 @@
 const allCatalogKinds = ["product", "service", "knowledge"];
 
+export const REASONING_EFFORTS = [
+  { value: "low", label: "Thấp" },
+  { value: "medium", label: "Vừa" },
+  { value: "high", label: "Cao" },
+  { value: "xhigh", label: "Rất cao" }
+];
+
+const validEffortSet = new Set(REASONING_EFFORTS.map(item => item.value));
+
+export function normalizeReasoningEffort(raw) {
+  if (typeof raw !== "string") return "medium";
+  const key = raw.trim().toLowerCase();
+  if (key === "extra_high" || key === "extra-high" || key === "extrahigh") return "xhigh";
+  return validEffortSet.has(key) ? key : "medium";
+}
+
 export const defaultChatSettings = {
   channel: "web",
   domain: "",
@@ -10,6 +26,8 @@ export const defaultChatSettings = {
   sttLanguage: "auto",
   ttsModel: "",
   visionEnabled: true,
+  thinkingEnabled: true,
+  reasoningEffort: "medium",
   addOns: []
 };
 
@@ -23,6 +41,8 @@ export function normalizeSettings(raw) {
   const sttLanguage = source.sttLanguage === "vi" || source.sttLanguage === "en" ? source.sttLanguage : "auto";
   const ttsModel = typeof source.ttsModel === "string" ? source.ttsModel.trim().slice(0, 120) : "";
   const visionEnabled = typeof source.visionEnabled === "boolean" ? source.visionEnabled : true;
+  const thinkingEnabled = typeof source.thinkingEnabled === "boolean" ? source.thinkingEnabled : true;
+  const reasoningEffort = normalizeReasoningEffort(source.reasoningEffort);
   const validKinds = Array.isArray(source.catalogKinds)
     ? source.catalogKinds.filter(kind => allCatalogKinds.includes(kind))
     : [];
@@ -36,7 +56,20 @@ export function normalizeSettings(raw) {
       enabled: item?.enabled !== false
     }))
     : [];
-  return { channel, domain, siteKey, useCatalog, catalogKinds, useWebSearch, sttLanguage, ttsModel, visionEnabled, addOns };
+  return {
+    channel,
+    domain,
+    siteKey,
+    useCatalog,
+    catalogKinds,
+    useWebSearch,
+    sttLanguage,
+    ttsModel,
+    visionEnabled,
+    thinkingEnabled,
+    reasoningEffort,
+    addOns
+  };
 }
 
 export function activeAddOns(addOns) {
@@ -62,6 +95,10 @@ export function buildChatQuery(settings) {
   }
   if (normalized.useWebSearch) params.set("useWebSearch", "true");
   if (!normalized.visionEnabled) params.set("vision", "false");
+  if (normalized.channel !== "robot") {
+    if (!normalized.thinkingEnabled) params.set("thinkingEnabled", "false");
+    else if (normalized.reasoningEffort !== "medium") params.set("reasoningEffort", normalized.reasoningEffort);
+  }
   const query = params.toString();
   return query ? `?${query}` : "";
 }
@@ -175,6 +212,7 @@ function serializePersistedChat(chat) {
     messages: (chat.messages ?? []).map(message => ({
       role: message.role === "user" ? "user" : "assistant",
       text: message.text ?? "",
+      reasoning: typeof message.reasoning === "string" && message.reasoning.trim() ? message.reasoning : null,
       thumbnail: message.thumbnail ?? null,
       imageOnly: Boolean(message.imageOnly),
       products: message.products ?? null,
@@ -347,7 +385,9 @@ export async function saveShopWidgetConfig(siteKey, widgetConfig, signal) {
 
 export async function streamRobotReply(messages, onDelta, signal, onStatus, options = {}) {
   const body = {
-    messages: messages.map(({ role, text }) => ({ role, text }))
+    messages: messages.map(({ role, text }) => ({ role, text })),
+    thinkingEnabled: false,
+    reasoningEffort: "none"
   };
   if (typeof options?.useWebSearch === "boolean") {
     body.useWebSearch = options.useWebSearch;
@@ -627,7 +667,7 @@ export function extractReadySpeechChunks(
   return { chunks, nextOffset: cursor };
 }
 
-export async function streamReply(chat, userMessage, onDelta, signal, imageData, onStatus) {
+export async function streamReply(chat, userMessage, onDelta, signal, imageData, onStatus, onReasoning) {
   const saved = chat.memory;
   const covered = typeof saved?.summary === "string" && saved.summary.trim()
     && Number.isInteger(saved.covered) && saved.covered > 0
@@ -649,6 +689,9 @@ export async function streamReply(chat, userMessage, onDelta, signal, imageData,
     body.catalogKinds = settings.useCatalog ? settings.catalogKinds : undefined;
     body.useWebSearch = settings.useWebSearch;
     body.visionEnabled = settings.visionEnabled;
+    const isRobot = settings.channel === "robot";
+    body.thinkingEnabled = isRobot ? false : settings.thinkingEnabled;
+    body.reasoningEffort = isRobot ? "none" : (settings.thinkingEnabled ? settings.reasoningEffort : "none");
     const addOns = activeAddOns(settings.addOns);
     if (addOns.length > 0) body.addOns = addOns;
   }
@@ -686,6 +729,7 @@ export async function streamReply(chat, userMessage, onDelta, signal, imageData,
       const event = JSON.parse(line);
       if (event.error) throw new Error(event.error);
       if (event.status) onStatus?.(event.status);
+      if (event.reasoning) onReasoning?.(event.reasoning);
       if (event.delta) onDelta(event.delta);
       if (event.done) completion = event;
     }
@@ -720,5 +764,7 @@ export function visibleAssistantText(text) {
   return text
     .replace(/^(?:\s*Tool called successfully with no output\.\s*)+/i, "")
     .replace(/<\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+[\s\S]*?(?:<\/\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+calls\s*>|$)/gi, "")
-    .replace(/<\s*function_calls\b[\s\S]*?(?:<\/\s*function_calls\s*>|$)/gi, "");
+    .replace(/<\s*function_calls\b[\s\S]*?(?:<\/\s*function_calls\s*>|$)/gi, "")
+    .replace(/<\s*think(?:ing)?\b[^>]*>[\s\S]*?(?:<\/\s*think(?:ing)?\s*>|$)/gi, "")
+    .replace(/^\s+/, "");
 }

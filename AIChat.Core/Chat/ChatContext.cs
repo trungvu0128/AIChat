@@ -23,6 +23,21 @@ public sealed class ChatContext
 
     public ChatOptions ReplyOptions => new() { MaxOutputTokens = outputTokens };
 
+    public int ResolveReplyTokensForThinking(IReadOnlyList<ChatMessage> messages, ReasoningEffort effort)
+    {
+        int target = effort switch
+        {
+            ReasoningEffort.ExtraHigh => Math.Max(outputTokens, 12_288),
+            ReasoningEffort.High => Math.Max(outputTokens, 8_192),
+            ReasoningEffort.Medium => Math.Max(outputTokens, 4_096),
+            ReasoningEffort.Low => Math.Max(outputTokens, 3_072),
+            _ => outputTokens
+        };
+        int promptCost = messages.Sum(Cost);
+        int available = window - promptCost - SafetyMargin;
+        return available >= outputTokens ? Math.Min(target, available) : outputTokens;
+    }
+
     public async Task<PreparedChat> PrepareAsync(
         string? instructions, string? summary, IReadOnlyList<ChatMessage> turns,
         IChatClient client, CancellationToken cancellationToken, int reservedToolTokens = 0, string? catalogPreview = null)

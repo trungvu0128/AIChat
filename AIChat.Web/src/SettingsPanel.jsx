@@ -3,6 +3,7 @@ import BrandMark from "./BrandMark";
 import VoiceSettingsFields from "./VoiceSettingsFields";
 import { downloadSampleCsv } from "./csv-sample";
 import {
+  REASONING_EFFORTS,
   buildChatQuery,
   createShop,
   defaultChatSettings,
@@ -515,6 +516,39 @@ export default function SettingsPanel({
               <small>{serverVision ? "Cho phép model đọc nội dung ảnh đính kèm." : "Server đang tắt Vision trong cấu hình .NET."}</small>
             </span>
           </label>
+
+          {activeSettings.channel === "robot" ? (
+            <label className="setting-toggle">
+              <input type="checkbox" checked={false} disabled />
+              <span>
+                <strong>Suy nghĩ trước khi trả lời (Thinking)</strong>
+                <small>Tắt hẳn ở kênh Robot &amp; Voice để phản hồi tức thì và đọc loa mượt nhất.</small>
+              </span>
+            </label>
+          ) : (
+            <>
+              <label className="setting-toggle">
+                <input type="checkbox" checked={Boolean(activeSettings.thinkingEnabled)}
+                  onChange={event => updateSetting({ thinkingEnabled: event.target.checked })} />
+                <span>
+                  <strong>Suy nghĩ trước khi trả lời (Thinking)</strong>
+                  <small>Bật suy luận sâu cho chatbot chữ và chọn mức độ suy nghĩ (Effort).</small>
+                </span>
+              </label>
+
+              {activeSettings.thinkingEnabled && (
+                <div className="kind-chips" role="group" aria-label="Mức suy nghĩ (Effort)">
+                  {REASONING_EFFORTS.map(opt => (
+                    <button key={opt.value} type="button" className="chip"
+                      aria-pressed={activeSettings.reasoningEffort === opt.value}
+                      onClick={() => updateSetting({ reasoningEffort: opt.value })}>
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         <VoiceSettingsFields

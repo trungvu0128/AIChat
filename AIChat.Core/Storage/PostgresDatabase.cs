@@ -45,6 +45,7 @@ public static class PostgresSchema
             seq INT NOT NULL,
             role VARCHAR(16) NOT NULL,
             text_content TEXT NOT NULL DEFAULT '',
+            reasoning_content TEXT NULL,
             thumbnail TEXT NULL,
             image_only BOOLEAN NOT NULL DEFAULT FALSE,
             products JSONB NULL,
@@ -54,6 +55,7 @@ public static class PostgresSchema
             sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             UNIQUE (conversation_id, seq)
         );
+        ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS reasoning_content TEXT NULL;
 
         CREATE INDEX IF NOT EXISTS idx_messages_conv_seq
             ON conversation_messages (conversation_id, seq);

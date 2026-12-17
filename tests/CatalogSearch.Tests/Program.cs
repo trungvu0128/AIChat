@@ -155,7 +155,63 @@ await foreach (var delta in AssistantText.StreamAsync(new FakeStreamingChatClien
     streamedReply.Append(delta);
 Check(streamedReply.ToString() == "Để em tra các mẫu Xiaomi flagship mới nhất cùng tầm giá nhé.\n\nCó anh — và thú vị là Xiaomi năm nay cũng có bản màu đỏ.",
     "Streaming updates across a tool boundary must separate preamble text from the follow-up answer.");
-Console.WriteLine("Tool markup filtering passed.");
+
+Check(AssistantText.StripLeakedToolMarkup("<think>Bước 1\nBước 2</think>\n\nCâu trả lời cuối.") == "Câu trả lời cuối.",
+    "Inline <think> tags must be stripped from final assistant text.");
+Check(AssistantText.StripLeakedToolMarkup("Trước <thinking>đang nghĩ") == "Trước ",
+    "Unclosed <thinking> tag must be stripped cleanly.");
+
+var thinkUpdates = new ChatResponseUpdate[]
+{
+    new() { Role = ChatRole.Assistant, Contents = [new TextReasoningContent("Suy nghĩ gốc.")] },
+    new(ChatRole.Assistant, "<thi"),
+    new(ChatRole.Assistant, "nk>Bước 1"),
+    new(ChatRole.Assistant, "</think>\n\nKết quả cuối.")
+};
+var capturedReasoning = new System.Text.StringBuilder();
+var capturedText = new System.Text.StringBuilder();
+await foreach (var delta in AssistantText.StreamAsync(
+    new FakeStreamingChatClient(thinkUpdates), [], new ChatOptions(),
+    chunk => { capturedReasoning.Append(chunk); return Task.CompletedTask; }, default))
+{
+    capturedText.Append(delta);
+}
+Check(capturedReasoning.ToString() == "Suy nghĩ gốc.Bước 1" && capturedText.ToString() == "Kết quả cuối.",
+    "AssistantText.StreamAsync must stream both TextReasoningContent and chunked <think> tags to onReasoning while keeping visible text clean.");
+
+var robotFilteredText = new System.Text.StringBuilder();
+await foreach (var delta in AssistantText.StreamAsync(
+    new FakeStreamingChatClient(thinkUpdates), [], new ChatOptions(),
+    onReasoning: null, default))
+{
+    robotFilteredText.Append(delta);
+}
+Check(robotFilteredText.ToString() == "Kết quả cuối.",
+    "When onReasoning is null (Robot/Thinking off), all reasoning and <think> tags must be suppressed.");
+
+Check(ChatReplyService.TryValidateReasoningEffort("HIGH", out var normHigh) && normHigh == "high"
+    && ChatReplyService.TryValidateReasoningEffort("extra_high", out var normXHigh) && normXHigh == "xhigh"
+    && !ChatReplyService.TryValidateReasoningEffort("ultra", out _),
+    "Reasoning effort validation must normalize aliases and reject invalid efforts.");
+
+var defaultWebReasoning = ChatReplyService.ResolveReasoning(new ChatRequest(null, null, null, null, null, Channel: "web"), isRobot: false);
+Check(defaultWebReasoning.Enabled && defaultWebReasoning.Effort == ReasoningEffort.Medium && defaultWebReasoning.EffortCode == "medium",
+    "Text chatbot (web) must enable thinking by default at medium effort.");
+
+var offWebReasoning = ChatReplyService.ResolveReasoning(new ChatRequest(null, null, null, null, null, Channel: "web", ThinkingEnabled: false, ReasoningEffort: "high"), isRobot: false);
+Check(!offWebReasoning.Enabled && offWebReasoning.Effort == ReasoningEffort.None,
+    "Explicit ThinkingEnabled=false must turn off thinking on web chat.");
+
+var highWebReasoning = ChatReplyService.ResolveReasoning(new ChatRequest(null, null, null, null, null, Channel: "web", ThinkingEnabled: true, ReasoningEffort: "xhigh"), isRobot: false);
+Check(highWebReasoning.Enabled && highWebReasoning.Effort == ReasoningEffort.ExtraHigh && highWebReasoning.EffortCode == "xhigh",
+    "Text chatbot must honor selected xhigh effort.");
+
+var robotFlagReasoning = ChatReplyService.ResolveReasoning(new ChatRequest(null, null, null, null, null, Channel: "web", ThinkingEnabled: true, ReasoningEffort: "xhigh"), isRobot: true);
+var robotChannelReasoning = ChatReplyService.ResolveReasoning(new ChatRequest(null, null, null, null, null, Channel: "robot", ThinkingEnabled: true, ReasoningEffort: "xhigh"), isRobot: false);
+Check(!robotFlagReasoning.Enabled && robotFlagReasoning.Effort == ReasoningEffort.None
+    && !robotChannelReasoning.Enabled && robotChannelReasoning.Effort == ReasoningEffort.None,
+    "Robot mode/channel must always disable thinking even if ThinkingEnabled=true is passed.");
+Console.WriteLine("Tool markup, thinking stream filter, and reasoning effort tests passed.");
 
 var uiImagePlugin = new CatalogPlugin([opal], null, null, NullLogger.Instance);
 var pageJson = uiImagePlugin.ReadCatalog(showImages: true).GetRawText();

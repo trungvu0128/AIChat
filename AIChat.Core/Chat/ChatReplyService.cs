@@ -16,10 +16,14 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
     private readonly PipelineGuardRegistry guards = PipelineGuardRegistry.CreateDefault();
     public Task<ChatCompletion> ReplyAsync(ChatRequest request, ChatTurn[] messages, Func<string, Task> onDelta,
         string requestId, CancellationToken requestAborted) =>
-        ReplyAsync(request, messages, onDelta, onStatus: null, requestId, requestAborted);
+        ReplyAsync(request, messages, onDelta, onStatus: null, onReasoning: null, requestId, requestAborted);
+
+    public Task<ChatCompletion> ReplyAsync(ChatRequest request, ChatTurn[] messages, Func<string, Task> onDelta,
+        Func<string, Task>? onStatus, string requestId, CancellationToken requestAborted) =>
+        ReplyAsync(request, messages, onDelta, onStatus, onReasoning: null, requestId, requestAborted);
 
     public async Task<ChatCompletion> ReplyAsync(ChatRequest request, ChatTurn[] messages, Func<string, Task> onDelta,
-        Func<string, Task>? onStatus, string requestId, CancellationToken requestAborted)
+        Func<string, Task>? onStatus, Func<string, Task>? onReasoning, string requestId, CancellationToken requestAborted)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
         deadline.CancelAfter(TimeSpan.FromSeconds(150));
@@ -57,12 +61,15 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             state.Stage = "context";
             state.Prepared = await PrepareContextAsync(request, input, selection, state.Plugins, requestId, token);
 
-            // Step 6: Gom toàn bộ AITool từ các plugin đã chọn và gắn ảnh (vision) vào ChatOptions
-            var (options, imageOwner) = ConfigureToolsAndVision(request, input, state.Prepared, state.Plugins, onStatus);
+            // Step 6: Gom toàn bộ AITool từ các plugin đã chọn, gắn ảnh (vision) và cấu hình Thinking/Reasoning
+            var (options, imageOwner, thinkingActive) = ConfigureToolsVisionAndThinking(
+                request, selection, input, state.Prepared, state.Plugins, onStatus);
 
-            // Step 7: Gọi LLM stream câu trả lời (tự retry không kèm pixel nếu gateway từ chối ảnh + fallback nếu rỗng)
+            // Step 7: Gọi LLM stream câu trả lời (tự retry không kèm reasoning/pixel nếu gateway từ chối + fallback nếu rỗng)
             state.Stage = "model";
-            await StreamReplyWithFallbackAsync(state, options, input.Image, imageOwner, onDelta, onStatus, token);
+            await StreamReplyWithFallbackAsync(
+                state, options, input.Image, imageOwner, onDelta, onStatus,
+                thinkingActive ? onReasoning : null, token);
 
             // Step 8: Tổng hợp products, images, sources, actions từ các plugin đã chạy
             return BuildCompletion(state);
@@ -263,8 +270,59 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         return prepared;
     }
 
-    private (ChatOptions Options, ChatMessage? ImageOwner) ConfigureToolsAndVision(
+    public static bool TryValidateReasoningEffort(string? raw, out string? normalized)
+    {
+        normalized = null;
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+
+        string key = raw.Trim().ToLowerInvariant();
+        normalized = key switch
+        {
+            "none" or "off" or "false" or "0" => "none",
+            "low" => "low",
+            "medium" or "med" => "medium",
+            "high" => "high",
+            "xhigh" or "extra_high" or "extra-high" or "extrahigh" => "xhigh",
+            _ => null
+        };
+        return normalized is not null;
+    }
+
+    internal static (bool Enabled, ReasoningEffort Effort, string EffortCode) ResolveReasoning(ChatRequest request, bool isRobot)
+    {
+        // Chế độ Robot & Voice luôn tắt hẳn Thinking để ưu tiên phản hồi nhanh và đọc loa tự nhiên.
+        if (isRobot || string.Equals(request.Channel, "robot", StringComparison.OrdinalIgnoreCase))
+            return (false, ReasoningEffort.None, "none");
+
+        bool serverDefaultEnabled = !string.Equals(AppSettings.Get("Chat:ThinkingEnabled", "AICHAT_THINKING_ENABLED"),
+            "false", StringComparison.OrdinalIgnoreCase);
+        string serverDefaultEffort = TryValidateReasoningEffort(
+            AppSettings.Get("Chat:ReasoningEffort", "AICHAT_REASONING_EFFORT"), out string? cfgEffort) && cfgEffort is not null
+            ? cfgEffort
+            : "medium";
+        if (serverDefaultEffort == "none") serverDefaultEffort = "medium";
+
+        string? requestedEffort = TryValidateReasoningEffort(request.ReasoningEffort, out string? reqEffort)
+            ? reqEffort
+            : null;
+        bool enabled = request.ThinkingEnabled ?? (requestedEffort is not null ? requestedEffort != "none" : serverDefaultEnabled);
+        if (!enabled)
+            return (false, ReasoningEffort.None, "none");
+
+        string effectiveCode = requestedEffort is null or "none" ? serverDefaultEffort : requestedEffort;
+        ReasoningEffort effort = effectiveCode switch
+        {
+            "low" => ReasoningEffort.Low,
+            "high" => ReasoningEffort.High,
+            "xhigh" => ReasoningEffort.ExtraHigh,
+            _ => ReasoningEffort.Medium
+        };
+        return (true, effort, effectiveCode);
+    }
+
+    private (ChatOptions Options, ChatMessage? ImageOwner, bool ThinkingActive) ConfigureToolsVisionAndThinking(
         ChatRequest request,
+        PluginSelection selection,
         TurnInput input,
         PreparedChat prepared,
         List<IChatPlugin> plugins,
@@ -281,10 +339,19 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         options.Tools = tools.Count > 0 ? tools : null;
         options.AllowMultipleToolCalls = false;
 
+        var (thinkingEnabled, reasoningEffort, _) = ResolveReasoning(request, selection.UseRobot);
+        options.Reasoning = new ReasoningOptions
+        {
+            Effort = reasoningEffort,
+            Output = thinkingEnabled ? ReasoningOutput.Full : ReasoningOutput.None
+        };
+        if (thinkingEnabled)
+            options.MaxOutputTokens = context.ResolveReplyTokensForThinking(prepared.Messages, reasoningEffort);
+
         ChatMessage? imageOwner = input.Image?.Attach(
             prepared, input.Turns, options, request.ImageData is not null,
             request.ImageReference?.MessageIndex, vision, onStatus);
-        return (options, imageOwner);
+        return (options, imageOwner, thinkingEnabled);
     }
 
     private async Task StreamReplyWithFallbackAsync(
@@ -294,11 +361,22 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         ChatMessage? imageOwner,
         Func<string, Task> onDelta,
         Func<string, Task>? onStatus,
+        Func<string, Task>? onReasoning,
         CancellationToken token)
     {
+        int? baseMaxTokens = context.ReplyOptions.MaxOutputTokens;
         async Task StreamAsync()
         {
-            await foreach (var chunk in AssistantText.StreamAsync(client, state.Prepared!.Messages, options, token))
+            Func<string, Task>? reasoningHandler = onReasoning is null
+                ? null
+                : async chunk =>
+                {
+                    if (string.IsNullOrEmpty(chunk)) return;
+                    state.WroteReasoning = true;
+                    await onReasoning(chunk);
+                };
+
+            await foreach (var chunk in AssistantText.StreamAsync(client, state.Prepared!.Messages, options, reasoningHandler, token))
             {
                 await onDelta(chunk);
                 state.ReplyText.Append(chunk);
@@ -309,6 +387,28 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         try
         {
             await StreamAsync();
+        }
+        catch (ClientResultException ex) when (ex.Status is 400 or 422
+            && options.Reasoning is not null && !state.WroteText && !state.WroteReasoning && !token.IsCancellationRequested)
+        {
+            log.LogInformation("Retrying without reasoning_effort after HTTP {Status}.", ex.Status);
+            options.Reasoning = null;
+            options.MaxOutputTokens = baseMaxTokens;
+            try
+            {
+                await StreamAsync();
+            }
+            catch (ClientResultException ex2) when (imageOwner is not null && image is not null
+                && imageOwner.Contents.Contains(image.Content)
+                && !state.WroteText && ex2.Status is 400 or 415 or 422 && !token.IsCancellationRequested)
+            {
+                if (onStatus is not null) await onStatus("Đang thử lại không kèm dữ liệu ảnh…");
+                imageOwner.Contents.Remove(image.Content);
+                options.Tools = options.Tools?.Where(tool => tool.Name != "ViewPreviousImage").ToList();
+                imageOwner.Contents.Add(new TextContent("The model endpoint rejected the pixels. Only image metadata is available for description."));
+                log.LogInformation("Retrying without image pixels after HTTP {Status}.", ex2.Status);
+                await StreamAsync();
+            }
         }
         catch (ClientResultException ex) when (imageOwner is not null && image is not null
             && imageOwner.Contents.Contains(image.Content)
@@ -405,6 +505,7 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         public List<IChatPlugin> Plugins { get; } = new(3);
         public PreparedChat? Prepared { get; set; }
         public bool WroteText { get; set; }
+        public bool WroteReasoning { get; set; }
         public StringBuilder ReplyText { get; } = new();
     }
 
@@ -617,7 +718,8 @@ public sealed record CatalogSnapshot(CatalogItem[]? Records, bool Versioned, boo
 public sealed record ChatRequest(string? Context, ChatTurn[]? Messages, string? Summary, string? ImageData, ChatImageReference? ImageReference,
     string? Channel = null, string? Domain = null, IReadOnlyList<PromptSection>? AddOns = null,
     bool? UseCatalog = null, bool? VisionEnabled = null, string[]? CatalogKinds = null, bool? UseWebSearch = null,
-    bool? UseRobot = null, string? SiteKey = null, bool? UseMusic = null);
+    bool? UseRobot = null, string? SiteKey = null, bool? UseMusic = null,
+    bool? ThinkingEnabled = null, string? ReasoningEffort = null);
 public sealed record ChatTurn(string Role, string? Text);
 public sealed record ChatCompletion(string? Summary, int Covered, IReadOnlyList<CatalogImage> Images,
     IReadOnlyList<CatalogProduct> Products, IReadOnlyCollection<CatalogSource> Sources, long? ElapsedMs = null,

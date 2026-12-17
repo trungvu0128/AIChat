@@ -650,6 +650,13 @@ internal static class WebChat
         var records = snapshot.Records ?? [];
         bool visionEnabled = !string.Equals(AppSettings.Get("Chat:VisionEnabled", "AICHAT_VISION_ENABLED"),
             "false", StringComparison.OrdinalIgnoreCase);
+        bool thinkingEnabled = !string.Equals(AppSettings.Get("Chat:ThinkingEnabled", "AICHAT_THINKING_ENABLED"),
+            "false", StringComparison.OrdinalIgnoreCase);
+        string reasoningEffort = ChatReplyService.TryValidateReasoningEffort(
+            AppSettings.Get("Chat:ReasoningEffort", "AICHAT_REASONING_EFFORT"), out string? cfgEffort)
+            && cfgEffort is not null && cfgEffort != "none"
+            ? cfgEffort
+            : "medium";
         bool imageSearchAvailable = http.RequestServices.GetService<CatalogSearch>() is not null
             && records.Any(item => !string.IsNullOrWhiteSpace(item.ImageUrl));
         var webSearchClient = http.RequestServices.GetService<IWebSearchClient>();
@@ -671,6 +678,9 @@ internal static class WebChat
         {
             model = ChatClientFactory.Model,
             visionEnabled,
+            thinkingEnabled,
+            reasoningEffort,
+            reasoningEfforts = new[] { "low", "medium", "high", "xhigh" },
             imageSearchAvailable,
             webSearchAvailable = webSearchClient is not null,
             webSearchModel = (webSearchClient as GatewayWebSearchClient)?.Model,
@@ -1731,27 +1741,35 @@ internal static class WebChat
     private static async Task ReplyAsync(ChatRequest request, HttpContext http, ChatReplyService replies, bool robotProfile)
     {
         if (!TryParseOverrides(http.Request.Query, request.Channel, request.Domain, request.UseCatalog,
-                request.VisionEnabled, request.CatalogKinds, request.UseWebSearch, request.UseRobot, request.SiteKey, out var options, out string? queryError))
+                request.VisionEnabled, request.CatalogKinds, request.UseWebSearch, request.UseRobot, request.SiteKey,
+                request.ThinkingEnabled, request.ReasoningEffort, out var options, out string? queryError))
         {
             http.Response.StatusCode = StatusCodes.Status400BadRequest;
             await http.Response.WriteAsync(queryError!);
             return;
         }
 
+        string? effectiveChannel = robotProfile ? (options.Channel ?? "robot") : options.Channel;
+        bool isRobotRequest = robotProfile
+            || options.UseRobot == true
+            || string.Equals(effectiveChannel, "robot", StringComparison.OrdinalIgnoreCase);
         var effectiveRequest = request with
         {
-            Channel = robotProfile ? (options.Channel ?? "robot") : options.Channel,
+            Channel = effectiveChannel,
             Domain = options.Domain,
             UseCatalog = robotProfile ? (options.UseCatalog ?? false) : options.UseCatalog,
             VisionEnabled = options.VisionEnabled,
             CatalogKinds = options.CatalogKinds,
             UseWebSearch = options.UseWebSearch,
             UseRobot = robotProfile ? (options.UseRobot ?? true) : options.UseRobot,
-            SiteKey = options.SiteKey
+            SiteKey = options.SiteKey,
+            ThinkingEnabled = isRobotRequest ? false : options.ThinkingEnabled,
+            ReasoningEffort = isRobotRequest ? "none" : options.ReasoningEffort
         };
 
         if (ValidateCustomization(effectiveRequest.Context, effectiveRequest.Channel, effectiveRequest.Domain,
-                effectiveRequest.AddOns, effectiveRequest.CatalogKinds, effectiveRequest.SiteKey) is { } customizationError)
+                effectiveRequest.AddOns, effectiveRequest.CatalogKinds, effectiveRequest.SiteKey,
+                effectiveRequest.ReasoningEffort) is { } customizationError)
         {
             http.Response.StatusCode = StatusCodes.Status400BadRequest;
             await http.Response.WriteAsync(customizationError);
@@ -1792,6 +1810,7 @@ internal static class WebChat
             ChatCompletion reply = await replies.ReplyAsync(effectiveRequest, messages,
                 delta => WriteAsync(http, new { delta }, writeLock),
                 status => WriteAsync(http, new { status }, writeLock),
+                isRobotRequest ? null : reasoning => WriteAsync(http, new { reasoning }, writeLock),
                 http.TraceIdentifier, http.RequestAborted);
             await WriteAsync(http, new
             {
@@ -1807,7 +1826,14 @@ internal static class WebChat
 
     private static bool TryParseOverrides(IQueryCollection query, string? bodyChannel, string? bodyDomain,
         bool? bodyUseCatalog, bool? bodyVisionEnabled, string[]? bodyCatalogKinds, bool? bodyUseWebSearch,
-        bool? bodyUseRobot, string? bodySiteKey, out ParsedOptions options, out string? error)
+        bool? bodyUseRobot, string? bodySiteKey, out ParsedOptions options, out string? error) =>
+        TryParseOverrides(query, bodyChannel, bodyDomain, bodyUseCatalog, bodyVisionEnabled, bodyCatalogKinds,
+            bodyUseWebSearch, bodyUseRobot, bodySiteKey, null, null, out options, out error);
+
+    private static bool TryParseOverrides(IQueryCollection query, string? bodyChannel, string? bodyDomain,
+        bool? bodyUseCatalog, bool? bodyVisionEnabled, string[]? bodyCatalogKinds, bool? bodyUseWebSearch,
+        bool? bodyUseRobot, string? bodySiteKey, bool? bodyThinkingEnabled, string? bodyReasoningEffort,
+        out ParsedOptions options, out string? error)
     {
         string? channel = query.TryGetValue("channel", out var chVal) && !string.IsNullOrWhiteSpace(chVal.ToString())
             ? chVal.ToString().Trim() : bodyChannel;
@@ -1880,7 +1906,32 @@ internal static class WebChat
             return false;
         }
 
-        options = new(channel, domain, useCatalog, visionEnabled, hasKindsQuery ? queryKinds : bodyCatalogKinds, useWebSearch, useRobot, siteKey);
+        bool? thinkingEnabled = bodyThinkingEnabled;
+        if ((query.TryGetValue("thinkingEnabled", out var thVal) || query.TryGetValue("thinking", out thVal))
+            && !string.IsNullOrWhiteSpace(thVal.ToString()))
+        {
+            if (!bool.TryParse(thVal.ToString(), out bool parsed))
+            {
+                options = default;
+                error = "Tham số thinking/thinkingEnabled phải là true hoặc false.";
+                return false;
+            }
+            thinkingEnabled = parsed;
+        }
+
+        string? rawEffort = (query.TryGetValue("reasoningEffort", out var reVal) || query.TryGetValue("effort", out reVal))
+            && !string.IsNullOrWhiteSpace(reVal.ToString())
+            ? reVal.ToString()
+            : bodyReasoningEffort;
+        if (!ChatReplyService.TryValidateReasoningEffort(rawEffort, out string? reasoningEffort))
+        {
+            options = default;
+            error = "Tham số reasoningEffort chỉ nhận none, low, medium, high hoặc xhigh.";
+            return false;
+        }
+
+        options = new(channel, domain, useCatalog, visionEnabled, hasKindsQuery ? queryKinds : bodyCatalogKinds,
+            useWebSearch, useRobot, siteKey, thinkingEnabled, reasoningEffort);
         error = null;
         return true;
     }
@@ -1902,7 +1953,7 @@ internal static class WebChat
     }
 
     internal static string? ValidateCustomization(string? context, string? channel, string? domain,
-        IReadOnlyList<PromptSection>? addOns, string[]? catalogKinds, string? siteKey = null)
+        IReadOnlyList<PromptSection>? addOns, string[]? catalogKinds, string? siteKey = null, string? reasoningEffort = null)
     {
         if (context?.Length > 8_000)
             return "Ngữ cảnh hướng dẫn không được vượt quá 8.000 ký tự.";
@@ -1912,6 +1963,8 @@ internal static class WebChat
             return "Tên lĩnh vực không được vượt quá 80 ký tự.";
         if (siteKey is not null && !PostgresShopStore.TryNormalizeSiteKey(siteKey, out _))
             return "Mã shop (siteKey) chỉ gồm 2-63 ký tự thường a-z, 0-9, '-' hoặc '_'.";
+        if (!ChatReplyService.TryValidateReasoningEffort(reasoningEffort, out _))
+            return "Mức suy nghĩ (reasoningEffort) chỉ nhận none, low, medium, high hoặc xhigh.";
         if (!ChatReplyService.TryValidateCatalogKinds(catalogKinds, out _))
             return "Loại bản ghi catalog chỉ nhận product, service hoặc knowledge.";
 
@@ -1952,7 +2005,8 @@ internal static class WebChat
     }
 
     private readonly record struct ParsedOptions(string? Channel, string? Domain, bool? UseCatalog, bool? VisionEnabled,
-        string[]? CatalogKinds, bool? UseWebSearch, bool? UseRobot, string? SiteKey);
+        string[]? CatalogKinds, bool? UseWebSearch, bool? UseRobot, string? SiteKey,
+        bool? ThinkingEnabled = null, string? ReasoningEffort = null);
 }
 
 internal sealed record PromptPreviewRequest(string? Context, string? Channel, string? Domain,

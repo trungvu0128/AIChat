@@ -67,7 +67,7 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
 
         await using (var msgCmd = new NpgsqlCommand(
             """
-            SELECT conversation_id, role, text_content, thumbnail, image_only, products, sources, images, elapsed_ms, sent_at
+            SELECT conversation_id, role, text_content, reasoning_content, thumbnail, image_only, products, sources, images, elapsed_ms, sent_at
             FROM conversation_messages
             WHERE conversation_id = ANY($1)
             ORDER BY conversation_id, seq
@@ -115,7 +115,7 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
         var messages = new List<ConversationMessageDto>();
         await using (var msgCmd = new NpgsqlCommand(
             """
-            SELECT conversation_id, role, text_content, thumbnail, image_only, products, sources, images, elapsed_ms, sent_at
+            SELECT conversation_id, role, text_content, reasoning_content, thumbnail, image_only, products, sources, images, elapsed_ms, sent_at
             FROM conversation_messages
             WHERE conversation_id = $1
             ORDER BY seq
@@ -283,17 +283,18 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
             await using var msgCmd = new NpgsqlCommand(
                 """
                 INSERT INTO conversation_messages (
-                    conversation_id, seq, role, text_content, thumbnail, image_only,
+                    conversation_id, seq, role, text_content, reasoning_content, thumbnail, image_only,
                     products, sources, images, elapsed_ms, sent_at
                 ) VALUES (
-                    $1, $2, $3, $4, $5, $6,
-                    $7::jsonb, $8::jsonb, $9::jsonb, $10, $11
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8::jsonb, $9::jsonb, $10::jsonb, $11, $12
                 )
                 """, conn, tx);
             msgCmd.Parameters.AddWithValue(chat.Id);
             msgCmd.Parameters.AddWithValue(seq);
             msgCmd.Parameters.AddWithValue(msg.Role == "user" ? "user" : "assistant");
             msgCmd.Parameters.AddWithValue(msg.Text ?? "");
+            msgCmd.Parameters.AddWithValue((object?)msg.Reasoning ?? DBNull.Value);
             msgCmd.Parameters.AddWithValue((object?)msg.Thumbnail ?? DBNull.Value);
             msgCmd.Parameters.AddWithValue(msg.ImageOnly == true);
             msgCmd.Parameters.Add(new NpgsqlParameter
@@ -375,13 +376,14 @@ public sealed class PostgresConversationStore(PostgresDatabase database)
         return new ConversationMessageDto(
             reader.GetString(1),
             reader.GetString(2),
-            reader.IsDBNull(3) ? null : reader.GetString(3),
-            reader.GetBoolean(4) ? true : null,
-            ParseJson(reader, 5),
+            reader.IsDBNull(4) ? null : reader.GetString(4),
+            reader.GetBoolean(5) ? true : null,
             ParseJson(reader, 6),
             ParseJson(reader, 7),
-            reader.IsDBNull(8) ? null : reader.GetInt32(8),
-            reader.GetFieldValue<DateTimeOffset>(9));
+            ParseJson(reader, 8),
+            reader.IsDBNull(9) ? null : reader.GetInt32(9),
+            reader.GetFieldValue<DateTimeOffset>(10),
+            reader.IsDBNull(3) ? null : reader.GetString(3));
     }
 }
 
@@ -406,10 +408,14 @@ public sealed record ConversationMessageDto(
     JsonElement? Sources = null,
     JsonElement? Images = null,
     int? ElapsedMs = null,
-    DateTimeOffset? SentAt = null)
+    DateTimeOffset? SentAt = null,
+    string? Reasoning = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Thumbnail { get; init; } = Thumbnail;
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Reasoning { get; init; } = Reasoning;
 }
 
 public sealed record ConversationPatchDto(

@@ -10,8 +10,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  buildChatQuery,
+  defaultChatSettings,
   extractReadySpeechChunks,
   inferSpeechLanguage,
+  normalizeSettings,
   prefetchYouTubeAudio,
   streamReply,
   streamRobotReply,
@@ -158,6 +161,25 @@ before(async () => {
       return res.end(JSON.stringify({ error: { message: "secret from upstream response" } }));
     }
     if (question === "gateway disconnected") return req.socket.destroy();
+    if (question === "từ chối reasoning_effort" && payload.reasoning_effort !== undefined) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort" } }));
+    }
+    if (question === "bài toán thinking") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const [d, reason] of [
+        [{ role: "assistant", reasoning_content: "Bước 1: phân tích... " }, null],
+        [{ content: "Kết quả cuối." }, null],
+        [{}, "stop"]
+      ]) {
+        res.write("data: " + JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "mock",
+          choices: [{ index: 0, delta: d, finish_reason: reason }] }) + "\n\n");
+      }
+      return res.end("data: [DONE]\n\n");
+    }
+    if (question === "robot nhận nhầm think") {
+      return stream(res, { reasoning_content: "suy nghĩ ẩn", content: "<think>nháp</think>\n\nĐã rõ rồi nhé." });
+    }
     if (Array.isArray(question) && JSON.stringify(question).includes("reject these pixels") && question.some(part => part.type === "image_url")) {
       res.writeHead(415, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ error: { message: "Unsupported image" } }));
@@ -776,6 +798,7 @@ test("/api/robot/chat supports optional Web Search and streamRobotReply forwards
   assert.ok(!toolNames.some(name => name?.startsWith("Catalog-")));
   assert.match(firstCall.messages[0].content, /<domain_robot>/);
   assert.match(firstCall.messages[0].content, /<domain_web_search>/);
+  assert.equal(firstCall.reasoning_effort, "none", "Robot endpoint must always disable reasoning_effort.");
 
   let sentBody;
   const original = globalThis.fetch;
@@ -786,6 +809,8 @@ test("/api/robot/chat supports optional Web Search and streamRobotReply forwards
   try {
     const reply = await streamRobotReply([user("tin tức AI mới nhất")], () => {}, new AbortController().signal, undefined, { useWebSearch: true });
     assert.equal(sentBody.useWebSearch, true);
+    assert.equal(sentBody.thinkingEnabled, false);
+    assert.equal(sentBody.reasoningEffort, "none");
     assert.equal(reply.text, "Tin mới");
     assert.equal(reply.sources.length, 1);
     assert.equal(reply.sources[0].url, "https://example.com/ai-news");
@@ -1300,4 +1325,79 @@ test("voice VAD mic constraints and Float32 16kHz WAV encoder", async () => {
     if (hadWindow) globalThis.window = prevWindow;
     else delete globalThis.window;
   }
+});
+
+test("thinking defaults on for web text chat, allows effort/toggle, retries 400 reasoning rejections, and disables completely for robot", async () => {
+  // Frontend settings normalization & query serialization
+  assert.equal(defaultChatSettings.thinkingEnabled, true);
+  assert.equal(defaultChatSettings.reasoningEffort, "medium");
+  const norm = normalizeSettings({ thinkingEnabled: false, reasoningEffort: "extra_high" });
+  assert.equal(norm.thinkingEnabled, false);
+  assert.equal(norm.reasoningEffort, "xhigh");
+  assert.equal(buildChatQuery({ thinkingEnabled: false }), "?thinkingEnabled=false");
+  assert.equal(buildChatQuery({ thinkingEnabled: true, reasoningEffort: "high" }), "?reasoningEffort=high");
+  assert.equal(buildChatQuery({ channel: "robot", thinkingEnabled: true, reasoningEffort: "xhigh" }), "?channel=robot");
+  assert.equal(visibleAssistantText("<think>abc</think>\n\nHello"), "Hello");
+  assert.equal(visibleAssistantText("Hi <thinking>unfinished"), "Hi ");
+
+  // Capabilities defaults
+  const capRes = await fetch(url + "/api/chat/capabilities");
+  assert.equal(capRes.status, 200);
+  const caps = await capRes.json();
+  assert.equal(caps.thinkingEnabled, true);
+  assert.equal(caps.reasoningEffort, "medium");
+  assert.deepEqual(caps.reasoningEfforts, ["low", "medium", "high", "xhigh"]);
+
+  // Web text chat defaults to thinking ON (medium) and streams { reasoning } separately from { delta }
+  const idxDefault = calls.length;
+  const webDefault = await chat([user("bài toán thinking")], { channel: "web" });
+  assert.equal(calls[idxDefault].reasoning_effort, "medium");
+  assert.equal(webDefault.filter(e => e.reasoning).map(e => e.reasoning).join(""), "Bước 1: phân tích... ");
+  assert.equal(webDefault.filter(e => e.delta).map(e => e.delta).join(""), "Kết quả cuối.");
+  assert.equal(webDefault.at(-1).done, true);
+
+  // Explicit effort xhigh and explicit toggle off
+  const idxXHigh = calls.length;
+  await chat([user("bài toán thinking")], { channel: "web", thinkingEnabled: true, reasoningEffort: "xhigh" });
+  assert.equal(calls[idxXHigh].reasoning_effort, "xhigh");
+
+  const idxOff = calls.length;
+  const webOff = await chat([user("bài toán thinking")], { channel: "web", thinkingEnabled: false, reasoningEffort: "xhigh" });
+  assert.equal(calls[idxOff].reasoning_effort, "none");
+  assert.equal(webOff.some(e => Boolean(e.reasoning)), false, "Thinking off must not stream reasoning events.");
+
+  // Robot endpoint & channel="robot" force thinking OFF even if caller asks for xhigh thinking
+  const idxRobotApi = calls.length;
+  const robotRes = await fetch(url + "/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("robot nhận nhầm think")], thinkingEnabled: true, reasoningEffort: "xhigh" })
+  });
+  assert.equal(robotRes.status, 200);
+  const robotEvents = (await robotRes.text()).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(calls[idxRobotApi].reasoning_effort, "none");
+  assert.equal(robotEvents.some(e => Boolean(e.reasoning)), false);
+  assert.equal(robotEvents.filter(e => e.delta).map(e => e.delta).join(""), "Đã rõ rồi nhé.");
+
+  const idxRobotChannel = calls.length;
+  const chatRobotRes = await chat([user("robot nhận nhầm think")], { channel: "robot", thinkingEnabled: true, reasoningEffort: "high" });
+  assert.equal(calls[idxRobotChannel].reasoning_effort, "none");
+  assert.equal(chatRobotRes.some(e => Boolean(e.reasoning)), false);
+  assert.equal(chatRobotRes.filter(e => e.delta).map(e => e.delta).join(""), "Đã rõ rồi nhé.");
+
+  // Fallback: gateway rejecting reasoning_effort with HTTP 400 automatically retries without reasoning_effort
+  const idxFallback = calls.length;
+  const fallbackEvents = await chat([user("từ chối reasoning_effort")], { channel: "web", thinkingEnabled: true, reasoningEffort: "high" });
+  assert.equal(calls.length - idxFallback, 2);
+  assert.equal(calls[idxFallback].reasoning_effort, "high");
+  assert.equal(calls[idxFallback + 1].reasoning_effort, undefined);
+  assert.equal(fallbackEvents.filter(e => e.delta).map(e => e.delta).join(""), "Một câu trả lời bình thường.");
+
+  // Validation rejects invalid query effort
+  const badRes = await fetch(url + "/api/chat?reasoningEffort=ultra", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("hi")] })
+  });
+  assert.equal(badRes.status, 400);
 });

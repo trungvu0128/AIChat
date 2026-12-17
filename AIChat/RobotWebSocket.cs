@@ -377,7 +377,9 @@ internal static partial class RobotWebSocket
             UseWebSearch: config.UseWebSearch,
             UseRobot: config.UseRobot,
             SiteKey: config.SiteKey,
-            UseMusic: true);
+            UseMusic: true,
+            ThinkingEnabled: false,
+            ReasoningEffort: "none");
         bool streamTts = config.TtsEnabled && tts is not null;
         Channel<string>? ttsChannel = streamTts
             ? Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true })

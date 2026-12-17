@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  REASONING_EFFORTS,
   activeAddOns,
   defaultChatSettings,
   deletePersistedChat,
@@ -769,13 +770,14 @@ function App() {
       return next;
     });
     let reply = "";
+    let reasoningText = "";
     let activity = "Đang xử lý yêu cầu…";
     let spokenOffset = 0;
     const chatSettings = normalizeSettings(chat.settings);
     const preferredSttLang = chatSettings.sttLanguage;
     const ttsModel = chatSettings.ttsModel || undefined;
     const requestChat = fromVoice
-      ? { ...chat, settings: { ...chatSettings, channel: "robot" } }
+      ? { ...chat, settings: { ...chatSettings, channel: "robot", thinkingEnabled: false, reasoningEffort: "none" } }
       : chat;
     const resolveTtsLang = sampleText => inferSpeechLanguage(sampleText, preferredSttLang)
       ?? (detectedLanguage && detectedLanguage !== "auto" ? detectedLanguage : undefined);
@@ -786,14 +788,19 @@ function App() {
         controller.signal.throwIfAborted();
         if (thumbnail) {
           user = { ...user, thumbnail, imageOnly: !text };
-          if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity } });
+          if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, reasoning: reasoningText, activity } });
         }
       }
       const { memory, images, products, sources, actions, elapsedMs } = await streamReply(requestChat, { role: "user", text }, delta => {
         reply += delta;
         const visible = visibleAssistantText(reply);
         if (visible.trim()) activity = "";
-        if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: activity || "Đang trả lời…" });
+        if (isCurrentRequest()) {
+          updateSession(chat.id, {
+            pending: { user, reply, reasoning: reasoningText, activity },
+            status: activity || "Đang trả lời…"
+          });
+        }
         if (fromVoice && voiceChatRef.current && isCurrentRequest()) {
           setVoiceCaption({ user: text, assistant: visible });
           const { chunks, nextOffset } = extractReadySpeechChunks(visible, spokenOffset, {
@@ -806,7 +813,17 @@ function App() {
         }
       }, controller.signal, imageData, statusText => {
         activity = statusText;
-        if (isCurrentRequest()) updateSession(chat.id, { pending: { user, reply, activity }, status: statusText });
+        if (isCurrentRequest()) {
+          updateSession(chat.id, { pending: { user, reply, reasoning: reasoningText, activity }, status: statusText });
+        }
+      }, reasoningChunk => {
+        if (fromVoice || chatSettings.channel === "robot" || !isCurrentRequest()) return;
+        reasoningText += reasoningChunk;
+        if (!visibleAssistantText(reply).trim()) activity = "Đang suy nghĩ…";
+        updateSession(chat.id, {
+          pending: { user, reply, reasoning: reasoningText, activity },
+          status: activity || "Đang trả lời…"
+        });
       });
       controller.signal.throwIfAborted();
       if (!isCurrentRequest()) return;
@@ -850,7 +867,16 @@ function App() {
           }
         }
       }
-      const assistantMessage = { role: "assistant", text: finalVisible, images, products, sources, elapsedMs, sentAt: new Date().toISOString() };
+      const assistantMessage = {
+        role: "assistant",
+        text: finalVisible,
+        ...(reasoningText.trim() && !fromVoice ? { reasoning: reasoningText } : {}),
+        images,
+        products,
+        sources,
+        elapsedMs,
+        sentAt: new Date().toISOString()
+      };
       if (fromVoice && voiceChatRef.current) {
         setVoiceExtras({ sources: sources ?? [], products: products ?? [] });
       }
@@ -1468,6 +1494,13 @@ function App() {
     topbarBadges.push(currentSettings.catalogKinds.map(kind => labels[kind] ?? kind).join(" · "));
   }
   if (currentSettings.useWebSearch) topbarBadges.push("Web Search");
+  if (currentSettings.channel !== "robot") {
+    if (!currentSettings.thinkingEnabled) topbarBadges.push("Thinking tắt");
+    else {
+      const effLabel = REASONING_EFFORTS.find(e => e.value === currentSettings.reasoningEffort)?.label ?? currentSettings.reasoningEffort;
+      topbarBadges.push(`Thinking · ${effLabel}`);
+    }
+  }
   if (!currentSettings.visionEnabled) topbarBadges.push("Vision tắt");
   if (enabledAddOnsCount > 0) topbarBadges.push(`+${enabledAddOnsCount} add-on`);
 
@@ -1648,7 +1681,14 @@ function App() {
             const photo = messages.slice(0, index).findLast(turn => turn.role === "user" && turn.thumbnail)?.thumbnail;
             setQuote({ products: [product], photo, trigger: document.activeElement });
           }} />)}
-          {visibleTurn && <><Turn message={visibleTurn.user} /><Turn message={{ role: "assistant", text: visibleTurn.reply }} activity={pending ? (visibleTurn.activity || (visibleAssistantText(visibleTurn.reply).trim() ? "" : "Đang suy nghĩ…")) : ""} /></>}
+          {visibleTurn && <>
+            <Turn message={visibleTurn.user} />
+            <Turn
+              message={{ role: "assistant", text: visibleTurn.reply, reasoning: visibleTurn.reasoning }}
+              streaming={Boolean(pending)}
+              activity={pending ? (visibleTurn.activity || (visibleAssistantText(visibleTurn.reply).trim() ? "" : "Đang suy nghĩ…")) : ""}
+            />
+          </>}
         </div>}
       </div>
       <footer className="composer-wrap">
@@ -1872,6 +1912,34 @@ function App() {
                     <span>Tìm web</span>
                     {currentSettings.useWebSearch && <span className="menu-check" aria-hidden="true">✓</span>}
                   </button>
+                  {currentSettings.channel !== "robot" && <>
+                    <button type="button" role="menuitemcheckbox" aria-checked={currentSettings.thinkingEnabled}
+                      className="tools-menu-item"
+                      onClick={() => {
+                        updateField("settings", { ...currentSettings, thinkingEnabled: !currentSettings.thinkingEnabled });
+                      }}>
+                      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M8 2a4.2 4.2 0 0 0-2.6 7.5c.4.3.7.8.8 1.3h3.6c.1-.5.4-1 .8-1.3A4.2 4.2 0 0 0 8 2Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                        <path d="M6.3 12.6h3.4M6.8 14.3h2.4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+                      </svg>
+                      <span>Suy nghĩ (Thinking)</span>
+                      {currentSettings.thinkingEnabled && <span className="menu-check" aria-hidden="true">✓</span>}
+                    </button>
+                    {currentSettings.thinkingEnabled && (
+                      <div className="tools-effort-row" role="group" aria-label="Mức độ suy nghĩ">
+                        {REASONING_EFFORTS.map(opt => (
+                          <button key={opt.value} type="button"
+                            className={`tools-effort-btn${currentSettings.reasoningEffort === opt.value ? " active" : ""}`}
+                            aria-pressed={currentSettings.reasoningEffort === opt.value}
+                            onClick={() => {
+                              updateField("settings", { ...currentSettings, reasoningEffort: opt.value });
+                            }}>
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>}
                 </div>}
               </div>
               {attachment && (
@@ -1891,6 +1959,31 @@ function App() {
                   </svg>
                   <span>Tìm web</span>
                   <span aria-hidden="true">×</span>
+                </button>
+              )}
+              {currentSettings.channel !== "robot" && (
+                <button type="button"
+                  className={`tool-tag${currentSettings.thinkingEnabled ? "" : " off"}`}
+                  disabled={Boolean(pending)}
+                  title={currentSettings.thinkingEnabled
+                    ? "Mở chọn mức độ Thinking hoặc tắt"
+                    : "Bật lại chế độ Thinking"}
+                  onClick={() => {
+                    if (currentSettings.thinkingEnabled) {
+                      setToolsOpen(open => !open);
+                    } else {
+                      updateField("settings", { ...currentSettings, thinkingEnabled: true });
+                    }
+                  }}>
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2a4.2 4.2 0 0 0-2.6 7.5c.4.3.7.8.8 1.3h3.6c.1-.5.4-1 .8-1.3A4.2 4.2 0 0 0 8 2Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+                    <path d="M6.5 13h3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                  </svg>
+                  <span>
+                    {currentSettings.thinkingEnabled
+                      ? `Thinking · ${REASONING_EFFORTS.find(e => e.value === currentSettings.reasoningEffort)?.label ?? "Vừa"}`
+                      : "Thinking tắt"}
+                  </span>
                 </button>
               )}
               {!attachment && !currentSettings.useWebSearch && (
@@ -2277,7 +2370,35 @@ function ImageBentoGallery({ images }) {
   </section>;
 }
 
-function Turn({ message, onQuote, activity }) {
+function ThinkingBlock({ reasoning, thinkingLive = false }) {
+  const [open, setOpen] = useState(thinkingLive);
+  const manualRef = useRef(false);
+
+  useEffect(() => {
+    if (!manualRef.current) setOpen(thinkingLive);
+  }, [thinkingLive]);
+
+  return (
+    <details
+      className="turn-thinking"
+      open={open}
+      onToggle={event => {
+        const next = event.currentTarget.open;
+        if (next !== thinkingLive) manualRef.current = true;
+        setOpen(next);
+      }}
+    >
+      <summary>
+        {thinkingLive && <span className="activity-dot" aria-hidden="true" />}
+        <span>{thinkingLive ? "Đang suy nghĩ…" : "Quá trình suy nghĩ"}</span>
+        <span className="turn-thinking-meta">{reasoning.length.toLocaleString("vi-VN")} ký tự</span>
+      </summary>
+      <div className="turn-thinking-body">{reasoning}</div>
+    </details>
+  );
+}
+
+function Turn({ message, onQuote, activity, streaming = false }) {
   if (message.role === "user") {
     return <>
       <MessageTime sentAt={message.sentAt} />
@@ -2292,15 +2413,18 @@ function Turn({ message, onQuote, activity }) {
     || (source.url && !products.some(product => product.productUrl === source.url)));
   const images = message.images?.filter(image => !products.some(product => product.imageUrl === image.url)) ?? [];
   const visibleText = visibleAssistantText(message.text);
+  const reasoning = typeof message.reasoning === "string" ? message.reasoning.trim() : "";
+  const thinkingLive = Boolean(streaming && reasoning && !visibleText.trim());
   const elapsedLabel = formatElapsed(message.elapsedMs);
   return <article className="turn assistant" aria-label={AI_NAME}>
     <div className="turn-head">
       <div className="turn-author"><BrandMark size={20} /><span>{AI_NAME}</span></div>
       {elapsedLabel && <span className="turn-elapsed">Đã xử lý trong {elapsedLabel}</span>}
     </div>
+    {reasoning && <ThinkingBlock reasoning={reasoning} thinkingLive={thinkingLive} />}
     {images.length > 0 && <ImageBentoGallery images={images} />}
     {visibleText.trim() && <ChatMarkdown text={visibleText} />}
-    {activity && <div className="turn-activity" role="status" aria-live="polite">
+    {activity && !thinkingLive && <div className="turn-activity" role="status" aria-live="polite">
       <span className="activity-dot" aria-hidden="true" />
       <span>{activity}</span>
     </div>}
