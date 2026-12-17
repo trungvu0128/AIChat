@@ -127,19 +127,16 @@ export function computeMusicDuckRatio({
   if (recording || micStarting || pttTempUnmute) {
     return MUSIC_DUCK_RECORDING;
   }
-  if (voiceOpen && voiceMuted) {
+  if (!voiceOpen || voiceMuted) {
     return 1;
   }
-  if (voiceOpen && voicePhase === "recording") {
+  if (voicePhase === "recording") {
     return MUSIC_DUCK_RECORDING;
   }
-  if (transcribing || aiBusy || aiSpeaking || (voiceOpen && (voicePhase === "thinking" || voicePhase === "speaking"))) {
+  if (transcribing || aiBusy || aiSpeaking || voicePhase === "thinking" || voicePhase === "speaking") {
     return MUSIC_DUCK_SPEAKING;
   }
-  if (voiceOpen) {
-    return MUSIC_DUCK_LISTENING;
-  }
-  return 1;
+  return MUSIC_DUCK_LISTENING;
 }
 
 let sharedMusicAudioCtx = null;
@@ -513,7 +510,8 @@ export function createPreRollRecorder(audioCtx, sourceNode, options = {}) {
   const processor = audioCtx.createScriptProcessor(2048, 1, 1);
   const silentGain = audioCtx.createGain();
   silentGain.gain.value = 0;
-  sourceNode.connect(processor);
+  let currentSource = sourceNode;
+  currentSource?.connect(processor);
   processor.connect(silentGain);
   silentGain.connect(audioCtx.destination);
 
@@ -577,11 +575,22 @@ export function createPreRollRecorder(audioCtx, sourceNode, options = {}) {
     isCapturing() {
       return capturing;
     },
+    setSource(nextSource) {
+      if (disposed) return;
+      if (currentSource && currentSource !== nextSource) {
+        try { currentSource.disconnect(processor); } catch { /* Ignore disconnect errors. */ }
+      }
+      currentSource = nextSource;
+      if (currentSource) {
+        try { currentSource.connect(processor); } catch { /* Ignore connect errors. */ }
+      }
+    },
     dispose() {
       disposed = true;
       capturing = false;
       processor.onaudioprocess = null;
-      try { sourceNode.disconnect(processor); } catch { /* Ignore disconnect errors. */ }
+      try { currentSource?.disconnect(processor); } catch { /* Ignore disconnect errors. */ }
+      currentSource = null;
       try { processor.disconnect(); } catch { /* Ignore disconnect errors. */ }
       try { silentGain.disconnect(); } catch { /* Ignore disconnect errors. */ }
       preRollChunks = [];

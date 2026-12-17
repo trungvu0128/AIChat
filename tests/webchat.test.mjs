@@ -37,6 +37,7 @@ import {
 } from "../AIChat.Web/src/robot-helpers.js";
 import {
   FULL_DUPLEX_MIC_CONSTRAINTS,
+  createVoiceSession,
   preloadVoiceVad,
   PTT_MIC_CONSTRAINTS
 } from "../AIChat.Web/src/voice-vad.js";
@@ -977,9 +978,12 @@ test("music ducking computes layered ratios, updates element volume directly, an
   assert.equal(computeMusicDuckRatio({ pttTempUnmute: true, voiceOpen: true, voiceMuted: false }), MUSIC_DUCK_RECORDING);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "recording", aiSpeaking: true }), MUSIC_DUCK_RECORDING);
 
-  assert.equal(computeMusicDuckRatio({ transcribing: true }), MUSIC_DUCK_SPEAKING);
-  assert.equal(computeMusicDuckRatio({ aiBusy: true }), MUSIC_DUCK_SPEAKING);
-  assert.equal(computeMusicDuckRatio({ aiSpeaking: true }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ transcribing: true }), 1);
+  assert.equal(computeMusicDuckRatio({ aiBusy: true }), 1);
+  assert.equal(computeMusicDuckRatio({ aiSpeaking: true }), 1);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, transcribing: true }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, aiBusy: true }), MUSIC_DUCK_SPEAKING);
+  assert.equal(computeMusicDuckRatio({ voiceOpen: true, aiSpeaking: true }), MUSIC_DUCK_SPEAKING);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "thinking" }), MUSIC_DUCK_SPEAKING);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voicePhase: "speaking" }), MUSIC_DUCK_SPEAKING);
   assert.equal(computeMusicDuckRatio({ voiceOpen: true, voiceMuted: true, voicePhase: "thinking", aiBusy: true }), 1);
@@ -1171,4 +1175,129 @@ test("voice VAD mic constraints and Float32 16kHz WAV encoder", async () => {
   assert.equal(resampled.size, 44 + 1600 * 2);
 
   await assert.doesNotReject(() => preloadVoiceVad());
+
+  // Verify createVoiceSession mute/unmute releases mic track, stops incoming detection, and never fires onDeviceLost
+  const hadWindow = "window" in globalThis;
+  const prevWindow = globalThis.window;
+  let loudInput = true;
+  let stoppedCount = 0;
+  let endedListenerCount = 0;
+  const makeFakeStream = () => {
+    const listeners = new Map();
+    const track = {
+      enabled: true,
+      readyState: "live",
+      addEventListener(type, fn) {
+        if (type === "ended") endedListenerCount += 1;
+        listeners.set(fn, type);
+      },
+      removeEventListener(type, fn) {
+        if (type === "ended" && listeners.delete(fn)) endedListenerCount -= 1;
+      },
+      stop() {
+        track.readyState = "ended";
+        stoppedCount += 1;
+        for (const [fn, t] of listeners) {
+          if (t === "ended") fn();
+        }
+      }
+    };
+    return { track, getAudioTracks: () => [track] };
+  };
+
+  class FakeVadAudioContext {
+    constructor() {
+      this.state = "running";
+      this.sampleRate = 16000;
+      this.destination = {};
+    }
+    async resume() {}
+    async close() { this.state = "closed"; }
+    createMediaStreamSource(str) {
+      return { stream: str, connect() {}, disconnect() {} };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 1024,
+        getFloatTimeDomainData(buf) {
+          buf.fill(loudInput ? 0.25 : 0);
+        }
+      };
+    }
+    createScriptProcessor() {
+      return { onaudioprocess: null, connect() {}, disconnect() {} };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {}, disconnect() {} };
+    }
+  }
+
+  globalThis.window = { AudioContext: FakeVadAudioContext };
+  try {
+    let mutedFlag = false;
+    let deviceLostCalls = 0;
+    let softDuckCalls = 0;
+    let duckRestoreCalls = 0;
+    let speechStartCalls = 0;
+    const levels = [];
+    const streamChanges = [];
+    let acquireCalls = 0;
+
+    const s1 = makeFakeStream();
+    let session = null;
+    try {
+      session = await createVoiceSession(s1, {
+        audioContext: new FakeVadAudioContext(),
+        isMuted: () => mutedFlag,
+        getAudioState: () => ({ isAssistantPlaying: true, playStartedAt: 0 }),
+        acquireStream: async () => {
+          acquireCalls += 1;
+          return makeFakeStream();
+        },
+        onStreamChange: next => streamChanges.push(next),
+        onLevel: lvl => levels.push(lvl),
+        onSoftDuck: () => { softDuckCalls += 1; },
+        onDuckRestore: () => { duckRestoreCalls += 1; },
+        onSpeechStart: () => { speechStartCalls += 1; },
+        onDeviceLost: () => { deviceLostCalls += 1; }
+      });
+
+      const deadline = Date.now() + 600;
+      while (softDuckCalls < 1 && Date.now() < deadline) {
+        await delay(30);
+      }
+      assert.ok(softDuckCalls >= 1, "Expected soft duck while mic is unmuted and audio is present.");
+
+      mutedFlag = true;
+      const speechCountAtMute = speechStartCalls;
+      const softDuckAtMute = softDuckCalls;
+      const duckRestoreBeforeMute = duckRestoreCalls;
+      const okMute = await session.setMuted(true);
+      assert.equal(okMute, true);
+      assert.equal(stoppedCount, 1, "Expected physical mic track to stop on mute.");
+      assert.equal(deviceLostCalls, 0, "Intentional mute must never trigger onDeviceLost.");
+      assert.equal(streamChanges.at(-1), null);
+      assert.equal(endedListenerCount, 0);
+      assert.ok(duckRestoreCalls >= duckRestoreBeforeMute);
+
+      await delay(140);
+      assert.equal(speechStartCalls, speechCountAtMute, "Muted session must never detect speech.");
+      assert.equal(softDuckCalls, softDuckAtMute, "Muted session must never soft-duck music.");
+      assert.equal(levels.at(-1), 0, "Muted session must emit zero audio level.");
+
+      mutedFlag = false;
+      const okUnmute = await session.setMuted(false);
+      assert.equal(okUnmute, true);
+      assert.equal(acquireCalls, 1, "Expected acquireStream on unmute.");
+      assert.ok(streamChanges.at(-1)?.track?.readyState === "live");
+      assert.equal(endedListenerCount, 1);
+
+      loudInput = false;
+    } finally {
+      await session?.dispose();
+    }
+  } finally {
+    if (hadWindow) globalThis.window = prevWindow;
+    else delete globalThis.window;
+  }
 });

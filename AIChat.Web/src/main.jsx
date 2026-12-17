@@ -327,7 +327,6 @@ function App() {
   const ttsPausedRef = useRef(false);
   const ttsResumeWaiterRef = useRef(null);
   const voiceSessionRef = useRef(null);
-  const voiceFinishCaptureRef = useRef(null);
   const sendMessageRef = useRef(null);
   const toolsMenuRef = useRef(null);
   const imageInputRef = useRef(null);
@@ -533,10 +532,8 @@ function App() {
       if (voiceChatActive) {
         if (voiceMutedRef.current) {
           chatPttTempUnmuteRef.current = true;
-          voiceMutedRef.current = false;
-          setVoiceMuted(false);
           setChatPttDucking(true);
-          applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
+          setChatVoiceMicMuted(false);
         }
         return;
       }
@@ -550,10 +547,8 @@ function App() {
       if (e.code !== "Space") return;
       if (chatPttTempUnmuteRef.current) {
         chatPttTempUnmuteRef.current = false;
-        voiceFinishCaptureRef.current?.();
-        voiceMutedRef.current = true;
-        setVoiceMuted(true);
         setChatPttDucking(false);
+        setChatVoiceMicMuted(true, { flush: true });
       }
       if (chatPttActiveRef.current) {
         chatPttActiveRef.current = false;
@@ -721,9 +716,9 @@ function App() {
     if (!text && !activeAttachment) return;
     unlockMusicAudioContext();
     if (!fromVoice) unlockMediaElement(chatAudioPlayerRef.current);
-    const sendDuckRatio = (fromVoice && voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
-      ? 1
-      : MUSIC_DUCK_SPEAKING;
+    const micDuckActive = fromVoice && voiceChatRef.current && (!voiceMutedRef.current || chatPttTempUnmuteRef.current);
+    const sendDuckRatio = micDuckActive ? MUSIC_DUCK_SPEAKING : 1;
+    chatMusicDuckRatioRef.current = sendDuckRatio;
     applyMusicDucking(chatAudioPlayerRef.current, sendDuckRatio, chatMusicBaseVolRef.current);
     if (requests.current.has(sessionKey)) {
       if (!fromVoice) return;
@@ -1086,9 +1081,8 @@ function App() {
       activeAudio.volume = 1;
       voicePlayStartedAtRef.current = performance.now();
       setVoicePhase("speaking");
-      const resumeDuckRatio = (voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
-        ? 1
-        : MUSIC_DUCK_SPEAKING;
+      const micActive = voiceChatRef.current && (!voiceMutedRef.current || chatPttTempUnmuteRef.current);
+      const resumeDuckRatio = micActive ? MUSIC_DUCK_SPEAKING : 1;
       applyMusicDucking(chatAudioPlayerRef.current, resumeDuckRatio, chatMusicBaseVolRef.current);
       updateSession(activeTarget, { status: "Đang nói… (nói chen để ngắt)" });
       activeAudio.play().catch(() => {});
@@ -1156,9 +1150,8 @@ function App() {
             }
             voicePlayStartedAtRef.current = performance.now();
             setVoicePhase("speaking");
-            const speakDuckRatio = (voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
-              ? 1
-              : MUSIC_DUCK_SPEAKING;
+            const micActive = voiceChatRef.current && (!voiceMutedRef.current || chatPttTempUnmuteRef.current);
+            const speakDuckRatio = micActive ? MUSIC_DUCK_SPEAKING : 1;
             applyMusicDucking(chatAudioPlayerRef.current, speakDuckRatio, chatMusicBaseVolRef.current);
             updateSession(targetSession, { status: "Đang nói… (nói chen để ngắt)" });
             audio.play().catch(err => finish(err));
@@ -1217,7 +1210,6 @@ function App() {
     setVoiceCaption({ user: "", assistant: "" });
     setVoiceExtras({ sources: [], products: [] });
     voiceTurnSeqRef.current += 1;
-    voiceFinishCaptureRef.current = null;
     sttAbortRef.current?.abort();
     sttAbortRef.current = null;
     if (voiceVadSessionRef.current) {
@@ -1248,6 +1240,54 @@ function App() {
             chatAudioPlayerRef.current.play().catch(() => {});
           }
         }, 80);
+      }
+    }
+  }
+
+  async function setChatVoiceMicMuted(next, { flush = false } = {}) {
+    const activeTarget = voiceSessionRef.current ?? sessionKey;
+    voiceMutedRef.current = next;
+    setVoiceMuted(next);
+    if (next) {
+      if (!flush) {
+        setVoicePhase(prev => (prev === "recording" ? "listening" : prev));
+      }
+      voiceLevelRef.current = 0;
+      if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 1;
+      chatMusicDuckRatioRef.current = 1;
+      applyMusicDucking(chatAudioPlayerRef.current, 1, chatMusicBaseVolRef.current);
+      try {
+        await voiceVadSessionRef.current?.setMuted?.(true, { flush });
+      } catch { /* Ignore mute errors. */ }
+      return;
+    }
+
+    const activeRatio = computeMusicDuckRatio({
+      recording,
+      micStarting,
+      transcribing,
+      aiBusy: Boolean(pending),
+      aiSpeaking: voicePhase === "speaking",
+      voiceOpen: voiceChatRef.current,
+      voicePhase,
+      voiceMuted: false,
+      pttTempUnmute: chatPttTempUnmuteRef.current
+    });
+    chatMusicDuckRatioRef.current = activeRatio;
+    applyMusicDucking(chatAudioPlayerRef.current, activeRatio, chatMusicBaseVolRef.current);
+    try {
+      await voiceVadSessionRef.current?.setMuted?.(false);
+    } catch (error) {
+      if (voiceChatRef.current && !voiceMutedRef.current) {
+        voiceMutedRef.current = true;
+        setVoiceMuted(true);
+        chatPttTempUnmuteRef.current = false;
+        setChatPttDucking(false);
+        chatMusicDuckRatioRef.current = 1;
+        applyMusicDucking(chatAudioPlayerRef.current, 1, chatMusicBaseVolRef.current);
+        updateSession(activeTarget, {
+          status: error?.name === "NotAllowedError" ? "Bạn chưa cấp quyền dùng micro." : "Không mở lại được micro."
+        });
       }
     }
   }
@@ -1304,6 +1344,10 @@ function App() {
 
       const vadSession = await createVoiceSession(stream, {
         audioContext: audioCtx,
+        acquireStream: () => navigator.mediaDevices.getUserMedia(FULL_DUPLEX_MIC_CONSTRAINTS),
+        onStreamChange: nextStream => {
+          voiceStreamRef.current = nextStream;
+        },
         getAudioState: () => ({
           isAssistantPlaying: !ttsPausedRef.current && (Boolean(voiceAudioElRef.current) || ttsDrainingRef.current),
           playStartedAt: voicePlayStartedAtRef.current,
@@ -1314,14 +1358,16 @@ function App() {
           voiceLevelRef.current = level;
         },
         onSoftDuck: () => {
+          if (voiceMutedRef.current && !chatPttTempUnmuteRef.current) return;
           if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 0.15;
           applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
         },
         onDuckRestore: () => {
           if (voiceAudioElRef.current) voiceAudioElRef.current.volume = 1;
-          const targetRatio = (voiceChatRef.current && voiceMutedRef.current && !chatPttTempUnmuteRef.current)
-            ? 1
-            : (voiceAudioElRef.current ? MUSIC_DUCK_SPEAKING : chatMusicDuckRatioRef.current);
+          const micActive = voiceChatRef.current && (!voiceMutedRef.current || chatPttTempUnmuteRef.current);
+          const targetRatio = micActive
+            ? (voiceAudioElRef.current ? MUSIC_DUCK_SPEAKING : chatMusicDuckRatioRef.current)
+            : 1;
           applyMusicDucking(chatAudioPlayerRef.current, targetRatio, chatMusicBaseVolRef.current);
         },
         onHardInterrupt: () => {
@@ -1330,7 +1376,7 @@ function App() {
           pauseTtsPlayback();
         },
         onSpeechStart: () => {
-          if (!voiceChatRef.current) return;
+          if (!voiceChatRef.current || (voiceMutedRef.current && !chatPttTempUnmuteRef.current)) return;
           voiceTurnSeqRef.current += 1;
           applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_RECORDING, chatMusicBaseVolRef.current);
           playRecordingCue("start");
@@ -1345,7 +1391,8 @@ function App() {
             || requests.current.has(activeTarget) || Boolean(sttAbortRef.current);
           if (!isBusy) {
             setVoicePhase("listening");
-            applyMusicDucking(chatAudioPlayerRef.current, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+            const micActive = !voiceMutedRef.current || chatPttTempUnmuteRef.current;
+            applyMusicDucking(chatAudioPlayerRef.current, micActive ? chatMusicDuckRatioRef.current : 1, chatMusicBaseVolRef.current);
             updateSession(activeTarget, { status: "Đang lắng nghe… Nói để trò chuyện" });
           }
         },
@@ -1395,10 +1442,10 @@ function App() {
         return;
       }
       voiceVadSessionRef.current = vadSession;
-      voiceFinishCaptureRef.current = () => {
-        vadSession.flushCapture();
-      };
       setVoicePhase("listening");
+      if (voiceMutedRef.current) {
+        vadSession.setMuted?.(true).catch(() => {});
+      }
       updateSession(voiceSessionRef.current ?? targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
     } catch (error) {
       stopVoiceChat();
@@ -2027,12 +2074,7 @@ function App() {
         onStop: stopChatMusic
       } : null}
       onToggleMute={() => {
-        const next = !voiceMutedRef.current;
-        voiceMutedRef.current = next;
-        setVoiceMuted(next);
-        if (next) {
-          applyMusicDucking(chatAudioPlayerRef.current, 1, chatMusicBaseVolRef.current);
-        }
+        setChatVoiceMicMuted(!voiceMutedRef.current);
       }}
       onInterrupt={() => {
         interruptVoiceReply();

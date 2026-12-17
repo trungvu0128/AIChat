@@ -83,11 +83,13 @@ function computeFrameRms(samples) {
   return Math.sqrt(sum / samples.length);
 }
 
-function createRmsFallbackSession(stream, callbacks) {
+function createRmsFallbackSession(initialStream, callbacks = {}, streamHooks = {}) {
   const {
     audioContext: suppliedCtx,
     getAudioState,
     isMuted,
+    acquireStream,
+    onStreamChange,
     onLevel,
     onSoftDuck,
     onDuckRestore,
@@ -96,13 +98,15 @@ function createRmsFallbackSession(stream, callbacks) {
     onSpeechEnd,
     onSpeechMisfire
   } = callbacks;
+  const { attachTrackListeners, detachTrackListeners, stopTracks } = streamHooks;
 
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const audioCtx = suppliedCtx ?? new AudioCtx();
   if (audioCtx.state === "suspended") {
     audioCtx.resume().catch(() => {});
   }
-  const source = audioCtx.createMediaStreamSource(stream);
+  let currentStream = initialStream;
+  let source = audioCtx.createMediaStreamSource(currentStream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 1024;
   source.connect(analyser);
@@ -111,7 +115,7 @@ function createRmsFallbackSession(stream, callbacks) {
     preRollMs: 650,
     maxDurationMs: 30000,
     targetSampleRate: 16000,
-    isMuted
+    isMuted: () => pausedByMute || (typeof isMuted === "function" && isMuted())
   });
 
   const data = new Float32Array(analyser.fftSize);
@@ -120,6 +124,8 @@ function createRmsFallbackSession(stream, callbacks) {
   let voiceStartTs = 0;
   let silenceStartTs = 0;
   let disposed = false;
+  let pausedByMute = false;
+  let muteSeq = 0;
 
   const deliverCapture = () => {
     if (!speaking) return;
@@ -141,7 +147,7 @@ function createRmsFallbackSession(stream, callbacks) {
     const playStartedAt = Number(state.playStartedAt) || 0;
     const cueEchoGraceUntil = Number(state.cueEchoGraceUntil) || 0;
 
-    if (typeof isMuted === "function" && isMuted()) {
+    if (pausedByMute || (typeof isMuted === "function" && isMuted())) {
       onLevel?.(0);
       voiceStartTs = 0;
       if (softDucked) {
@@ -216,6 +222,63 @@ function createRmsFallbackSession(stream, callbacks) {
     flushCapture() {
       if (!disposed) deliverCapture();
     },
+    async setMuted(muted, { flush = false } = {}) {
+      if (disposed) return false;
+      const opSeq = ++muteSeq;
+      if (muted) {
+        if (flush && speaking) {
+          deliverCapture();
+        } else {
+          speaking = false;
+          preRoll.cancelCapture();
+        }
+        pausedByMute = true;
+        voiceStartTs = 0;
+        silenceStartTs = 0;
+        onLevel?.(0);
+        if (softDucked) {
+          softDucked = false;
+          onDuckRestore?.();
+        }
+        try { source?.disconnect(); } catch { /* Ignore disconnect errors. */ }
+        preRoll.setSource(null);
+        source = null;
+        if (typeof acquireStream === "function") {
+          detachTrackListeners?.(currentStream);
+          stopTracks?.(currentStream);
+          currentStream = null;
+          onStreamChange?.(null);
+        } else {
+          for (const t of currentStream?.getAudioTracks?.() ?? []) t.enabled = false;
+        }
+        return true;
+      }
+
+      pausedByMute = false;
+      const liveTracks = currentStream?.getAudioTracks?.() ?? [];
+      if (liveTracks.length === 0 || liveTracks.some(t => t.readyState !== "live")) {
+        if (typeof acquireStream !== "function") return false;
+        const nextStream = await acquireStream();
+        if (disposed || opSeq !== muteSeq || pausedByMute) {
+          stopTracks?.(nextStream);
+          return false;
+        }
+        detachTrackListeners?.(currentStream);
+        attachTrackListeners?.(nextStream);
+        currentStream = nextStream;
+        onStreamChange?.(nextStream);
+      }
+      for (const t of currentStream?.getAudioTracks?.() ?? []) t.enabled = true;
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => {});
+      }
+      if (!source && currentStream) {
+        source = audioCtx.createMediaStreamSource(currentStream);
+        source.connect(analyser);
+        preRoll.setSource(source);
+      }
+      return true;
+    },
     async dispose() {
       if (disposed) return;
       disposed = true;
@@ -225,7 +288,11 @@ function createRmsFallbackSession(stream, callbacks) {
         onDuckRestore?.();
       }
       preRoll.dispose();
-      try { source.disconnect(); } catch { /* Ignore disconnect errors. */ }
+      try { source?.disconnect(); } catch { /* Ignore disconnect errors. */ }
+      if (currentStream) {
+        detachTrackListeners?.(currentStream);
+        stopTracks?.(currentStream);
+      }
       try { await audioCtx.close(); } catch { /* Ignore AudioContext close errors. */ }
     }
   };
@@ -234,13 +301,16 @@ function createRmsFallbackSession(stream, callbacks) {
 /**
  * Starts a full-duplex voice session on an already-acquired MediaStream using Silero VAD
  * (`@ricky0123/vad-web`) with automatic fallback to enhanced RMS VAD if Silero cannot load.
- * Implements 2-stage duck-then-cancel barge-in, 400ms echo grace, and mic disconnect detection.
+ * Implements 2-stage duck-then-cancel barge-in, 400ms echo grace, mute/pause mic isolation,
+ * and mic disconnect detection.
  */
 export async function createVoiceSession(stream, callbacks = {}) {
   const {
     audioContext,
     getAudioState,
     isMuted,
+    acquireStream,
+    onStreamChange,
     onLevel,
     onSoftDuck,
     onDuckRestore,
@@ -254,15 +324,33 @@ export async function createVoiceSession(stream, callbacks = {}) {
   let disposed = false;
   let vad = null;
   let rmsFallback = null;
+  let currentStream = stream;
 
-  const tracks = typeof stream?.getAudioTracks === "function" ? stream.getAudioTracks() : [];
   const handleTrackEnded = () => {
     if (disposed) return;
     onDeviceLost?.();
   };
-  for (const track of tracks) {
-    track.addEventListener?.("ended", handleTrackEnded);
-  }
+  const attachTrackListeners = targetStream => {
+    const list = typeof targetStream?.getAudioTracks === "function" ? targetStream.getAudioTracks() : [];
+    for (const track of list) {
+      track.addEventListener?.("ended", handleTrackEnded);
+    }
+  };
+  const detachTrackListeners = targetStream => {
+    const list = typeof targetStream?.getAudioTracks === "function" ? targetStream.getAudioTracks() : [];
+    for (const track of list) {
+      track.removeEventListener?.("ended", handleTrackEnded);
+    }
+  };
+  const stopTracks = targetStream => {
+    const list = typeof targetStream?.getAudioTracks === "function" ? targetStream.getAudioTracks() : [];
+    for (const track of list) {
+      try { track.enabled = false; } catch { /* Ignore track disable errors. */ }
+      try { track.stop(); } catch { /* Ignore track stop errors. */ }
+    }
+  };
+
+  attachTrackListeners(currentStream);
 
   let softDucked = false;
   let hardInterrupted = false;
@@ -271,22 +359,26 @@ export async function createVoiceSession(stream, callbacks = {}) {
   let bargeInStrongFrames = 0;
   let flushing = false;
   let suppressedByMuteOrGrace = false;
+  let mutedState = false;
+  let muteSeq = 0;
 
   try {
     const { MicVAD } = await loadVadModule();
     if (disposed) {
+      detachTrackListeners(currentStream);
+      stopTracks(currentStream);
       if (audioContext && audioContext.state !== "closed") {
         audioContext.close().catch(() => {});
       }
-      return { engine: "silero", flushCapture() {}, async dispose() {} };
+      return { engine: "silero", flushCapture() {}, async setMuted() { return false; }, async dispose() {} };
     }
 
     vad = await MicVAD.new({
       ...SILERO_VAD_OPTIONS,
       ...(audioContext ? { audioContext } : {}),
-      getStream: async () => stream,
+      getStream: async () => currentStream,
       pauseStream: async () => {},
-      resumeStream: async () => stream,
+      resumeStream: async () => currentStream,
       ortConfig: ort => {
         ort.env.logLevel = "error";
         if (ort.env?.wasm) {
@@ -295,7 +387,7 @@ export async function createVoiceSession(stream, callbacks = {}) {
       },
       onFrameProcessed: (probs, frame) => {
         if (disposed) return;
-        if (typeof isMuted === "function" && isMuted()) {
+        if (mutedState || (typeof isMuted === "function" && isMuted())) {
           bargeInStrongFrames = 0;
           onLevel?.(0);
           return;
@@ -346,7 +438,7 @@ export async function createVoiceSession(stream, callbacks = {}) {
         realSpeechActive = false;
         deferredSpeechStart = false;
         softDucked = false;
-        suppressedByMuteOrGrace = Boolean(typeof isMuted === "function" && isMuted());
+        suppressedByMuteOrGrace = mutedState || Boolean(typeof isMuted === "function" && isMuted());
         if (suppressedByMuteOrGrace) return;
 
         const state = getAudioState?.() ?? {};
@@ -368,7 +460,7 @@ export async function createVoiceSession(stream, callbacks = {}) {
       },
       onSpeechRealStart: () => {
         if (disposed) return;
-        if (suppressedByMuteOrGrace || (typeof isMuted === "function" && isMuted())) {
+        if (suppressedByMuteOrGrace || mutedState || (typeof isMuted === "function" && isMuted())) {
           suppressedByMuteOrGrace = true;
           return;
         }
@@ -401,7 +493,7 @@ export async function createVoiceSession(stream, callbacks = {}) {
       },
       onVADMisfire: () => {
         if (disposed) return;
-        const wasSuppressed = suppressedByMuteOrGrace;
+        const wasSuppressed = suppressedByMuteOrGrace || mutedState || Boolean(typeof isMuted === "function" && isMuted());
         suppressedByMuteOrGrace = false;
         realSpeechActive = false;
         deferredSpeechStart = false;
@@ -417,8 +509,8 @@ export async function createVoiceSession(stream, callbacks = {}) {
       onSpeechEnd: audioFloat32 => {
         if (disposed) return;
         const wasReal = realSpeechActive;
-        const wasSuppressed = suppressedByMuteOrGrace;
         const wasFlushing = flushing;
+        const wasSuppressed = suppressedByMuteOrGrace || ((mutedState || Boolean(typeof isMuted === "function" && isMuted())) && !wasFlushing);
         realSpeechActive = false;
         deferredSpeechStart = false;
         bargeInStrongFrames = 0;
@@ -442,15 +534,29 @@ export async function createVoiceSession(stream, callbacks = {}) {
 
     if (disposed) {
       await vad.destroy().catch(() => {});
+      detachTrackListeners(currentStream);
+      stopTracks(currentStream);
       if (audioContext && audioContext.state !== "closed") {
         audioContext.close().catch(() => {});
       }
-      return { engine: "silero", flushCapture() {}, async dispose() {} };
+      return { engine: "silero", flushCapture() {}, async setMuted() { return false; }, async dispose() {} };
     }
 
     if (audioContext && audioContext.state === "suspended") {
       await audioContext.resume().catch(() => {});
     }
+
+    const pauseAndReleaseMic = async () => {
+      vad.setOptions({ submitUserSpeechOnPause: false });
+      try { await vad.pause(); } catch { /* Ignore VAD pause errors. */ }
+      if (typeof acquireStream === "function") {
+        detachTrackListeners(currentStream);
+        stopTracks(currentStream);
+        onStreamChange?.(null);
+      } else {
+        for (const t of currentStream?.getAudioTracks?.() ?? []) t.enabled = false;
+      }
+    };
 
     return {
       engine: "silero",
@@ -462,52 +568,111 @@ export async function createVoiceSession(stream, callbacks = {}) {
           await vad.pause();
           if (!disposed) {
             vad.setOptions({ submitUserSpeechOnPause: false });
-            await vad.start();
+            if (!mutedState && !(typeof isMuted === "function" && isMuted())) {
+              await vad.start();
+            }
           }
         } catch {
           flushing = false;
         }
       },
+      async setMuted(muted, { flush = false } = {}) {
+        if (disposed || !vad) return false;
+        const opSeq = ++muteSeq;
+        if (muted) {
+          if (flush && realSpeechActive) {
+            flushing = true;
+            try {
+              vad.setOptions({ submitUserSpeechOnPause: true });
+              await vad.pause();
+            } finally {
+              flushing = false;
+              vad.setOptions({ submitUserSpeechOnPause: false });
+            }
+          }
+          mutedState = true;
+          suppressedByMuteOrGrace = true;
+          realSpeechActive = false;
+          deferredSpeechStart = false;
+          bargeInStrongFrames = 0;
+          onLevel?.(0);
+          if (softDucked && !hardInterrupted) {
+            softDucked = false;
+            onDuckRestore?.();
+          }
+          if (disposed || opSeq !== muteSeq || !mutedState) return false;
+          await pauseAndReleaseMic();
+          return true;
+        }
+
+        mutedState = false;
+        suppressedByMuteOrGrace = false;
+        const tracks = currentStream?.getAudioTracks?.() ?? [];
+        if (tracks.length === 0 || tracks.some(t => t.readyState !== "live")) {
+          if (typeof acquireStream !== "function") return false;
+          const nextStream = await acquireStream();
+          if (disposed || opSeq !== muteSeq || mutedState) {
+            stopTracks(nextStream);
+            return false;
+          }
+          detachTrackListeners(currentStream);
+          attachTrackListeners(nextStream);
+          currentStream = nextStream;
+          onStreamChange?.(nextStream);
+        }
+        for (const t of currentStream?.getAudioTracks?.() ?? []) t.enabled = true;
+        if (audioContext && audioContext.state === "suspended") {
+          await audioContext.resume().catch(() => {});
+        }
+        if (disposed || opSeq !== muteSeq || mutedState) {
+          await pauseAndReleaseMic();
+          return false;
+        }
+        vad.setOptions({ submitUserSpeechOnPause: false });
+        await vad.start();
+        if (disposed || opSeq !== muteSeq || mutedState) {
+          await pauseAndReleaseMic();
+          return false;
+        }
+        return true;
+      },
       async dispose() {
         if (disposed) return;
         disposed = true;
-        for (const track of tracks) {
-          track.removeEventListener?.("ended", handleTrackEnded);
-        }
+        if (currentStream) detachTrackListeners(currentStream);
         if (softDucked && !hardInterrupted) {
           softDucked = false;
           onDuckRestore?.();
         }
         try { await vad?.destroy(); } catch { /* Ignore Silero VAD destroy errors. */ }
+        if (currentStream) stopTracks(currentStream);
         if (audioContext && audioContext.state !== "closed") {
           try { await audioContext.close(); } catch { /* Ignore AudioContext close errors. */ }
-        }
-        for (const track of tracks) {
-          try { track.stop(); } catch { /* Ignore track stop errors. */ }
         }
       }
     };
   } catch (err) {
     if (disposed) {
-      return { engine: "rms", flushCapture() {}, async dispose() {} };
+      return { engine: "rms", flushCapture() {}, async setMuted() { return false; }, async dispose() {} };
     }
     console.warn("Silero VAD unavailable, falling back to enhanced RMS VAD:", err);
-    rmsFallback = createRmsFallbackSession(stream, callbacks);
+    rmsFallback = createRmsFallbackSession(currentStream, callbacks, {
+      attachTrackListeners,
+      detachTrackListeners,
+      stopTracks
+    });
     return {
       engine: "rms",
       flushCapture() {
         rmsFallback?.flushCapture();
       },
+      setMuted(muted, opts) {
+        return rmsFallback?.setMuted?.(muted, opts) ?? Promise.resolve(false);
+      },
       async dispose() {
         if (disposed) return;
         disposed = true;
-        for (const track of tracks) {
-          track.removeEventListener?.("ended", handleTrackEnded);
-        }
         await rmsFallback?.dispose();
-        for (const track of tracks) {
-          try { track.stop(); } catch { /* Ignore track stop errors. */ }
-        }
       }
     };
   }

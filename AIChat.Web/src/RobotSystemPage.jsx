@@ -164,7 +164,6 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const robotVadSessionRef = useRef(null);
   const robotVoiceSttAbortRef = useRef(null);
   const robotVoiceSeqRef = useRef(0);
-  const robotFinishCaptureRef = useRef(null);
   const unmountedRef = useRef(false);
   const robotMessagesRef = useRef([]);
   robotMessagesRef.current = messages;
@@ -520,9 +519,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotPlayStartedAtRef.current = performance.now();
       robotSpeakingRef.current = true;
       setRobotSpeaking(true);
-      const resumeDuckRatio = (robotVoiceRef.current && robotVoiceMutedRef.current && !pttTempUnmuteRef.current)
-        ? 1
-        : MUSIC_DUCK_SPEAKING;
+      const micActive = robotVoiceRef.current && (!robotVoiceMutedRef.current || pttTempUnmuteRef.current);
+      const resumeDuckRatio = micActive ? MUSIC_DUCK_SPEAKING : 1;
       applyMusicDucking(robotAudioPlayerRef.current, resumeDuckRatio, robotMusicBaseVolRef.current);
       if (robotVoiceRef.current) {
         setRobotVoicePhase("speaking");
@@ -589,9 +587,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             robotPlayStartedAtRef.current = performance.now();
             robotSpeakingRef.current = true;
             setRobotSpeaking(true);
-            const speakDuckRatio = (robotVoiceRef.current && robotVoiceMutedRef.current && !pttTempUnmuteRef.current)
-              ? 1
-              : MUSIC_DUCK_SPEAKING;
+            const micActive = robotVoiceRef.current && (!robotVoiceMutedRef.current || pttTempUnmuteRef.current);
+            const speakDuckRatio = micActive ? MUSIC_DUCK_SPEAKING : 1;
             applyMusicDucking(robotAudioPlayerRef.current, speakDuckRatio, robotMusicBaseVolRef.current);
             if (robotVoiceRef.current) {
               setRobotVoicePhase("speaking");
@@ -667,7 +664,6 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     setRobotVoiceCaption({ user: "", assistant: "" });
     setRobotVoiceSources([]);
     robotVoiceSeqRef.current += 1;
-    robotFinishCaptureRef.current = null;
     robotVoiceSttAbortRef.current?.abort();
     robotVoiceSttAbortRef.current = null;
     if (robotVadSessionRef.current) {
@@ -776,6 +772,51 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
   }
 
+  async function setRobotVoiceMicMuted(next, { flush = false } = {}) {
+    robotVoiceMutedRef.current = next;
+    setRobotVoiceMuted(next);
+    if (next) {
+      if (!flush) {
+        setRobotVoicePhase(prev => (prev === "recording" ? "listening" : prev));
+      }
+      robotVoiceLevelRef.current = 0;
+      if (robotAudioRef.current) robotAudioRef.current.volume = 1;
+      robotMusicDuckRatioRef.current = 1;
+      applyMusicDucking(robotAudioPlayerRef.current, 1, robotMusicBaseVolRef.current);
+      try {
+        await robotVadSessionRef.current?.setMuted?.(true, { flush });
+      } catch { /* Ignore mute errors. */ }
+      return;
+    }
+
+    const activeRatio = computeMusicDuckRatio({
+      recording: robotRecording,
+      micStarting: robotMicStarting,
+      transcribing: robotTranscribing,
+      aiBusy: busy,
+      aiSpeaking: robotSpeaking,
+      voiceOpen: robotVoiceRef.current,
+      voicePhase: robotVoicePhase,
+      voiceMuted: false,
+      pttTempUnmute: pttTempUnmuteRef.current
+    });
+    robotMusicDuckRatioRef.current = activeRatio;
+    applyMusicDucking(robotAudioPlayerRef.current, activeRatio, robotMusicBaseVolRef.current);
+    try {
+      await robotVadSessionRef.current?.setMuted?.(false);
+    } catch (error) {
+      if (robotVoiceRef.current && !robotVoiceMutedRef.current) {
+        robotVoiceMutedRef.current = true;
+        setRobotVoiceMuted(true);
+        pttTempUnmuteRef.current = false;
+        setRobotPttDucking(false);
+        robotMusicDuckRatioRef.current = 1;
+        applyMusicDucking(robotAudioPlayerRef.current, 1, robotMusicBaseVolRef.current);
+        setRobotVoiceStatus(error?.name === "NotAllowedError" ? "Bạn chưa cấp quyền dùng micro." : "Không mở lại được micro.");
+      }
+    }
+  }
+
   async function startRobotVoiceMode() {
     if (robotVoiceRef.current) return;
     unlockMusicAudioContext();
@@ -819,6 +860,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
 
       const vadSession = await createVoiceSession(stream, {
         audioContext: ctx,
+        acquireStream: () => navigator.mediaDevices.getUserMedia(FULL_DUPLEX_MIC_CONSTRAINTS),
+        onStreamChange: nextStream => {
+          robotVoiceStreamRef.current = nextStream;
+        },
         getAudioState: () => ({
           isAssistantPlaying: !robotTtsPausedRef.current && (robotSpeakingRef.current || robotTtsDrainingRef.current),
           playStartedAt: robotPlayStartedAtRef.current,
@@ -829,14 +874,16 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           robotVoiceLevelRef.current = level;
         },
         onSoftDuck: () => {
+          if (robotVoiceMutedRef.current && !pttTempUnmuteRef.current) return;
           if (robotAudioRef.current) robotAudioRef.current.volume = 0.15;
           applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
         },
         onDuckRestore: () => {
           if (robotAudioRef.current) robotAudioRef.current.volume = 1;
-          const targetRatio = (robotVoiceRef.current && robotVoiceMutedRef.current && !pttTempUnmuteRef.current)
-            ? 1
-            : (robotSpeakingRef.current ? MUSIC_DUCK_SPEAKING : robotMusicDuckRatioRef.current);
+          const micActive = robotVoiceRef.current && (!robotVoiceMutedRef.current || pttTempUnmuteRef.current);
+          const targetRatio = micActive
+            ? (robotSpeakingRef.current ? MUSIC_DUCK_SPEAKING : robotMusicDuckRatioRef.current)
+            : 1;
           applyMusicDucking(robotAudioPlayerRef.current, targetRatio, robotMusicBaseVolRef.current);
         },
         onHardInterrupt: () => {
@@ -845,7 +892,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           pauseRobotSpeech();
         },
         onSpeechStart: () => {
-          if (!robotVoiceRef.current) return;
+          if (!robotVoiceRef.current || (robotVoiceMutedRef.current && !pttTempUnmuteRef.current)) return;
           robotVoiceSeqRef.current += 1;
           applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
           playRecordingCue("start");
@@ -859,7 +906,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             || Boolean(abortRef.current) || Boolean(robotVoiceSttAbortRef.current);
           if (!isBusy) {
             setRobotVoicePhase("listening");
-            applyMusicDucking(robotAudioPlayerRef.current, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+            const micActive = !robotVoiceMutedRef.current || pttTempUnmuteRef.current;
+            applyMusicDucking(robotAudioPlayerRef.current, micActive ? robotMusicDuckRatioRef.current : 1, robotMusicBaseVolRef.current);
             setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
           }
         },
@@ -909,10 +957,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         return;
       }
       robotVadSessionRef.current = vadSession;
-      robotFinishCaptureRef.current = () => {
-        vadSession.flushCapture();
-      };
       setRobotVoicePhase("listening");
+      if (robotVoiceMutedRef.current) {
+        vadSession.setMuted?.(true).catch(() => {});
+      }
       setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
     } catch {
       stopRobotVoiceMode();
@@ -1031,10 +1079,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       if (robotVoiceOpen) {
         if (robotVoiceMutedRef.current) {
           pttTempUnmuteRef.current = true;
-          robotVoiceMutedRef.current = false;
-          setRobotVoiceMuted(false);
           setRobotPttDucking(true);
-          applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_RECORDING, robotMusicBaseVolRef.current);
+          setRobotVoiceMicMuted(false);
         }
         return;
       }
@@ -1047,10 +1093,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       if (e.code !== "Space") return;
       if (pttTempUnmuteRef.current) {
         pttTempUnmuteRef.current = false;
-        robotFinishCaptureRef.current?.();
-        robotVoiceMutedRef.current = true;
-        setRobotVoiceMuted(true);
         setRobotPttDucking(false);
+        setRobotVoiceMicMuted(true, { flush: true });
       }
       if (pttActiveRef.current) {
         pttActiveRef.current = false;
@@ -1800,12 +1844,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           onStop: stopRobotMusic
         } : null}
         onToggleMute={() => {
-          const next = !robotVoiceMutedRef.current;
-          robotVoiceMutedRef.current = next;
-          setRobotVoiceMuted(next);
-          if (next) {
-            applyMusicDucking(robotAudioPlayerRef.current, 1, robotMusicBaseVolRef.current);
-          }
+          setRobotVoiceMicMuted(!robotVoiceMutedRef.current);
         }}
         onInterrupt={() => {
           stopRobotSpeech();
