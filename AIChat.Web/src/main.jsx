@@ -38,6 +38,8 @@ import {
   MUSIC_DUCK_SPEAKING,
   VOICE_CUE_ECHO_GRACE_MS,
   applyMusicDucking,
+  buildYouTubeAudioUrl,
+  canRetryYouTubeAudio,
   computeMusicDuckRatio,
   formatCountdown,
   formatReminderSpeech,
@@ -45,9 +47,11 @@ import {
   loadSavedReminders,
   loadSkipVoicePicker,
   parseMusicAction,
+  playAudioElementSrc,
   playChimeBell,
   playRecordingCue,
   recordUserMusicVolume,
+  resetYouTubeRetryState,
   saveReminders,
   syncMusicMediaSession,
   unlockMediaElement,
@@ -291,7 +295,7 @@ function App() {
   const [chatReminderAlert, setChatReminderAlert] = useState(null);
   const chatMusicQueueRef = useRef([]);
   const chatMusicIndexRef = useRef(0);
-  const chatMusicRetryRef = useRef({ videoId: "", attempts: 0 });
+  const chatMusicRetryRef = useRef({ videoId: "", attempts: 0, lastRetryAt: 0 });
   const chatMusicAutoSkipRef = useRef(0);
   const chatMusicRetryTimerRef = useRef(null);
   const chatAudioPlayerRef = useRef(null);
@@ -467,7 +471,7 @@ function App() {
     chatMusicRetryTimerRef.current = null;
     const el = chatAudioPlayerRef.current;
     if (!chatMusic) {
-      chatMusicRetryRef.current = { videoId: "", attempts: 0 };
+      resetYouTubeRetryState(chatMusicRetryRef.current, "");
       setChatMusicTime({ current: 0, duration: 0 });
       if (el) {
         el.dataset.musicActive = "";
@@ -480,21 +484,19 @@ function App() {
       return;
     }
     chatMusicPausedRef.current = false;
-    chatMusicRetryRef.current = { videoId: chatMusic.videoId ?? "", attempts: 0 };
+    resetYouTubeRetryState(chatMusicRetryRef.current, chatMusic.videoId ?? "");
     setChatMusicState(chatMusic.videoId ? "loading" : "error");
     setChatMusicTime({ current: 0, duration: 0 });
     if (!el || !chatMusic.videoId) return;
     el.dataset.musicActive = "1";
-    const nextSrc = `/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}`;
-    if (el.getAttribute("src") !== nextSrc) {
-      el.src = nextSrc;
-      el.load();
-    } else if (!el.paused) {
+    const nextSrc = buildYouTubeAudioUrl(chatMusic.videoId);
+    if (el.getAttribute("src") === nextSrc && !el.paused) {
       setChatMusicState("playing");
     }
-    applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
-    el.play().catch(err => {
-      if (err?.name === "NotAllowedError") {
+    playAudioElementSrc(el, nextSrc, {
+      duckRatio: chatMusicDuckRatioRef.current,
+      baseVolume: chatMusicBaseVolRef.current,
+      onAutoplayBlocked: () => {
         setChatMusicState("paused");
         setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
       }
@@ -1833,18 +1835,17 @@ function App() {
                 clearTimeout(chatMusicRetryTimerRef.current);
                 chatMusicRetryTimerRef.current = setTimeout(() => {
                   if (el.dataset.musicActive !== "1") return;
-                  el.src = `/api/robot/youtube-audio/${encodeURIComponent(videoId)}?retry=${Date.now()}`;
-                  el.load();
-                  applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
-                  if (!chatMusicPausedRef.current) {
-                    el.play().catch(err => {
-                      if (err?.name === "NotAllowedError") {
-                        setChatMusicState("paused");
-                        setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
-                      }
-                    });
-                  }
-                }, 600);
+                  if (!canRetryYouTubeAudio(chatMusicRetryRef.current, videoId)) return;
+                  playAudioElementSrc(el, buildYouTubeAudioUrl(videoId, { retry: true }), {
+                    duckRatio: chatMusicDuckRatioRef.current,
+                    baseVolume: chatMusicBaseVolRef.current,
+                    autoPlay: !chatMusicPausedRef.current,
+                    onAutoplayBlocked: () => {
+                      setChatMusicState("paused");
+                      setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
+                    }
+                  });
+                }, 1000);
                 return;
               }
               const queue = chatMusicQueueRef.current;
@@ -2144,15 +2145,15 @@ function App() {
           const el = chatAudioPlayerRef.current;
           if (!el) return;
           if ((chatMusicState === "error" || el.error) && chatMusic?.videoId) {
+            if (!canRetryYouTubeAudio(chatMusicRetryRef.current, chatMusic.videoId)) return;
             chatMusicPausedRef.current = false;
-            chatMusicRetryRef.current = { videoId: chatMusic.videoId, attempts: 1 };
+            chatMusicRetryRef.current.attempts = 1;
             setChatMusicState("loading");
             setChatMusicNote("");
-            el.src = `/api/robot/youtube-audio/${encodeURIComponent(chatMusic.videoId)}?retry=${Date.now()}`;
-            el.load();
-            applyMusicDucking(el, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
-            el.play().catch(err => {
-              if (err?.name === "NotAllowedError") {
+            playAudioElementSrc(el, buildYouTubeAudioUrl(chatMusic.videoId, { retry: true }), {
+              duckRatio: chatMusicDuckRatioRef.current,
+              baseVolume: chatMusicBaseVolRef.current,
+              onAutoplayBlocked: () => {
                 setChatMusicState("paused");
                 setChatMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
               }

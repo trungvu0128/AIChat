@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using AIChat;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -651,7 +652,109 @@ Check(parsedSearch.Count == 2
     && parsedSearch[1].VideoId == "VOD87654321"
     && parsedSearch[1].Title == "Lạc Trôi Official MV",
     "YouTubeSearchClient.ParseSearchResults must skip live streams and premieres and keep playable VOD videos.");
-Console.WriteLine("YouTube yt-dlp output parser and search live-filter passed.");
+
+// Concurrency, Lazy deduplication, minAge invalidation, failure cooldown, and process tree cleanup
+var ytNow = new DateTimeOffset(2026, 12, 17, 7, 18, 0, TimeSpan.Zero);
+int ytConcurrent = 0, ytPeakConcurrent = 0, ytInvocations = 0;
+var ytCallsPerVideo = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+var ytGateOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var ytFirstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+var dedupClient = new YouTubeSearchClient(
+    new HttpClient(),
+    NullLogger<YouTubeSearchClient>.Instance,
+    async (psi, _, ct) =>
+    {
+        string vid = psi.ArgumentList[^1][^11..];
+        ytCallsPerVideo.AddOrUpdate(vid, 1, (_, c) => c + 1);
+        int inv = Interlocked.Increment(ref ytInvocations);
+        int active = Interlocked.Increment(ref ytConcurrent);
+        while (true)
+        {
+            int prev = ytPeakConcurrent;
+            if (active <= prev || Interlocked.CompareExchange(ref ytPeakConcurrent, active, prev) == prev)
+                break;
+        }
+        try
+        {
+            ytFirstStarted.TrySetResult();
+            await ytGateOpen.Task.WaitAsync(ct);
+            if (vid == "FAIL1234567")
+                return new YtDlpProcessResult(1, "", "simulated failure", TimedOut: false);
+            return new YtDlpProcessResult(0,
+                "{\"User-Agent\":\"UA-" + inv + "\"}\nhttps://cdn.example.com/" + vid + "?n=" + inv + "\n",
+                "",
+                TimedOut: false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref ytConcurrent);
+        }
+    },
+    utcNow: () => ytNow,
+    ytDlpTimeout: TimeSpan.FromSeconds(5),
+    gateWaitTimeout: TimeSpan.FromSeconds(5),
+    failedCooldown: TimeSpan.FromSeconds(10));
+
+var burstSameVideo = Enumerable.Range(0, 20)
+    .Select(_ => dedupClient.ResolveAudioStreamAsync("A8C71-mSkAk"))
+    .ToArray();
+await ytFirstStarted.Task;
+var otherVideos = new[]
+{
+    dedupClient.ResolveAudioStreamAsync("H6UBb_mowdw"),
+    dedupClient.ResolveAudioStreamAsync("VOD12345678"),
+    dedupClient.ResolveAudioStreamAsync("VOD87654321")
+};
+ytGateOpen.SetResult();
+var burstResults = await Task.WhenAll(burstSameVideo);
+var otherResults = await Task.WhenAll(otherVideos);
+
+Check(ytCallsPerVideo["A8C71-mSkAk"] == 1,
+    "20 concurrent requests for the same videoId must spawn yt-dlp only once via Lazy deduplication.");
+Check(burstResults.All(r => r?.Url.StartsWith("https://cdn.example.com/A8C71-mSkAk", StringComparison.Ordinal) == true),
+    "All deduplicated callers must receive the resolved stream info.");
+Check(ytPeakConcurrent == 1,
+    "ytDlpGate must serialize distinct yt-dlp runs to at most 1 active process.");
+Check(otherResults.All(r => r is not null),
+    "Queued distinct videos must resolve cleanly once the single yt-dlp slot frees.");
+
+// minAge prevents immediate ?retry= storms from evicting freshly resolved URLs
+dedupClient.InvalidateAudioUrl("A8C71-mSkAk", TimeSpan.FromSeconds(5));
+var cachedBeforeMinAge = await dedupClient.ResolveAudioStreamAsync("A8C71-mSkAk");
+Check(cachedBeforeMinAge is not null && ytCallsPerVideo["A8C71-mSkAk"] == 1,
+    "InvalidateAudioUrl with minAge must ignore premature retry invalidations under 5s.");
+ytNow = ytNow.AddSeconds(6);
+dedupClient.InvalidateAudioUrl("A8C71-mSkAk", TimeSpan.FromSeconds(5));
+await dedupClient.ResolveAudioStreamAsync("A8C71-mSkAk");
+Check(ytCallsPerVideo["A8C71-mSkAk"] == 2,
+    "InvalidateAudioUrl with minAge must clear entries once older than threshold.");
+
+// Failed resolution cooldown suppresses immediate re-spawns for 10s
+Check(await dedupClient.ResolveAudioStreamAsync("FAIL1234567") is null && ytCallsPerVideo["FAIL1234567"] == 1,
+    "Failing resolution must return null cleanly.");
+Check(await dedupClient.ResolveAudioStreamAsync("FAIL1234567") is null && ytCallsPerVideo["FAIL1234567"] == 1,
+    "Cooldown must suppress duplicate yt-dlp launches within 10s of a failure.");
+ytNow = ytNow.AddSeconds(11);
+Check(await dedupClient.ResolveAudioStreamAsync("FAIL1234567") is null && ytCallsPerVideo["FAIL1234567"] == 2,
+    "After cooldown expires, another resolution attempt may run.");
+
+// Real child process-tree timeout must terminate child quickly instead of leaking
+var timeoutSw = Stopwatch.StartNew();
+var sleepyPsi = new ProcessStartInfo("node")
+{
+    RedirectStandardOutput = true,
+    RedirectStandardError = true,
+    UseShellExecute = false,
+    CreateNoWindow = true
+};
+sleepyPsi.ArgumentList.Add("-e");
+sleepyPsi.ArgumentList.Add("setTimeout(() => {}, 15000);");
+var timeoutResult = await YouTubeSearchClient.RunYtDlpProcessAsync(sleepyPsi, TimeSpan.FromMilliseconds(200), CancellationToken.None);
+timeoutSw.Stop();
+Check(timeoutResult.TimedOut && timeoutSw.Elapsed < TimeSpan.FromSeconds(5),
+    "RunYtDlpProcessAsync must kill timed-out process trees promptly.");
+Console.WriteLine("YouTube yt-dlp output parser, Lazy dedup, single-process serialization, cooldown, and timeout kill passed.");
 
 Check(RobotCommandFastPath.TryMatch("Dừng nhạc giúp mình nhé", out var stopCmd) && stopCmd.Action == RobotFastAction.StopMedia,
     "RobotCommandFastPath must match polite Vietnamese stop music commands.");

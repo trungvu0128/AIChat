@@ -24,6 +24,8 @@ import {
   MUSIC_DUCK_SPEAKING,
   VOICE_CUE_ECHO_GRACE_MS,
   applyMusicDucking,
+  buildYouTubeAudioUrl,
+  canRetryYouTubeAudio,
   computeMusicDuckRatio,
   formatCountdown,
   formatReminderSpeech,
@@ -34,9 +36,11 @@ import {
   loadSavedReminders,
   loadSkipVoicePicker,
   parseMusicAction,
+  playAudioElementSrc,
   playChimeBell,
   playRecordingCue,
   recordUserMusicVolume,
+  resetYouTubeRetryState,
   saveReminders,
   saveRobotSttLanguage,
   saveRobotTtsModel,
@@ -138,7 +142,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const abortRef = useRef(null);
   const robotMusicQueueRef = useRef([]);
   const robotMusicIndexRef = useRef(0);
-  const robotMusicRetryRef = useRef({ videoId: "", attempts: 0 });
+  const robotMusicRetryRef = useRef({ videoId: "", attempts: 0, lastRetryAt: 0 });
   const robotMusicAutoSkipRef = useRef(0);
   const robotMusicRetryTimerRef = useRef(null);
   const robotAudioPlayerRef = useRef(null);
@@ -1013,7 +1017,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     robotMusicRetryTimerRef.current = null;
     const el = robotAudioPlayerRef.current;
     if (!robotMusic) {
-      robotMusicRetryRef.current = { videoId: "", attempts: 0 };
+      resetYouTubeRetryState(robotMusicRetryRef.current, "");
       setRobotMusicTime({ current: 0, duration: 0 });
       if (el) {
         el.dataset.musicActive = "";
@@ -1026,21 +1030,19 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       return;
     }
     robotMusicPausedRef.current = false;
-    robotMusicRetryRef.current = { videoId: robotMusic.videoId ?? "", attempts: 0 };
+    resetYouTubeRetryState(robotMusicRetryRef.current, robotMusic.videoId ?? "");
     setRobotMusicState(robotMusic.videoId ? "loading" : "error");
     setRobotMusicTime({ current: 0, duration: 0 });
     if (!el || !robotMusic.videoId) return;
     el.dataset.musicActive = "1";
-    const nextSrc = `/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}`;
-    if (el.getAttribute("src") !== nextSrc) {
-      el.src = nextSrc;
-      el.load();
-    } else if (!el.paused) {
+    const nextSrc = buildYouTubeAudioUrl(robotMusic.videoId);
+    if (el.getAttribute("src") === nextSrc && !el.paused) {
       setRobotMusicState("playing");
     }
-    applyMusicDucking(el, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
-    el.play().catch(err => {
-      if (err?.name === "NotAllowedError") {
+    playAudioElementSrc(el, nextSrc, {
+      duckRatio: robotMusicDuckRatioRef.current,
+      baseVolume: robotMusicBaseVolRef.current,
+      onAutoplayBlocked: () => {
         setRobotMusicState("paused");
         setRobotMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
       }
@@ -1465,18 +1467,17 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                     clearTimeout(robotMusicRetryTimerRef.current);
                     robotMusicRetryTimerRef.current = setTimeout(() => {
                       if (el.dataset.musicActive !== "1") return;
-                      el.src = `/api/robot/youtube-audio/${encodeURIComponent(videoId)}?retry=${Date.now()}`;
-                      el.load();
-                      applyMusicDucking(el, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
-                      if (!robotMusicPausedRef.current) {
-                        el.play().catch(err => {
-                          if (err?.name === "NotAllowedError") {
-                            setRobotMusicState("paused");
-                            setRobotMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
-                          }
-                        });
-                      }
-                    }, 600);
+                      if (!canRetryYouTubeAudio(robotMusicRetryRef.current, videoId)) return;
+                      playAudioElementSrc(el, buildYouTubeAudioUrl(videoId, { retry: true }), {
+                        duckRatio: robotMusicDuckRatioRef.current,
+                        baseVolume: robotMusicBaseVolRef.current,
+                        autoPlay: !robotMusicPausedRef.current,
+                        onAutoplayBlocked: () => {
+                          setRobotMusicState("paused");
+                          setRobotMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
+                        }
+                      });
+                    }, 1000);
                     return;
                   }
                   const queue = robotMusicQueueRef.current;
@@ -1821,15 +1822,15 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             const el = robotAudioPlayerRef.current;
             if (!el) return;
             if ((robotMusicState === "error" || el.error) && robotMusic?.videoId) {
+              if (!canRetryYouTubeAudio(robotMusicRetryRef.current, robotMusic.videoId)) return;
               robotMusicPausedRef.current = false;
-              robotMusicRetryRef.current = { videoId: robotMusic.videoId, attempts: 1 };
+              robotMusicRetryRef.current.attempts = 1;
               setRobotMusicState("loading");
               setRobotMusicNote("");
-              el.src = `/api/robot/youtube-audio/${encodeURIComponent(robotMusic.videoId)}?retry=${Date.now()}`;
-              el.load();
-              applyMusicDucking(el, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
-              el.play().catch(err => {
-                if (err?.name === "NotAllowedError") {
+              playAudioElementSrc(el, buildYouTubeAudioUrl(robotMusic.videoId, { retry: true }), {
+                duckRatio: robotMusicDuckRatioRef.current,
+                baseVolume: robotMusicBaseVolRef.current,
+                onAutoplayBlocked: () => {
                   setRobotMusicState("paused");
                   setRobotMusicNote("Trình duyệt đang chặn tự phát — bấm ▶ để nghe ngay.");
                 }

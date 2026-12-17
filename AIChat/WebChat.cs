@@ -82,6 +82,23 @@ internal static class WebChat
                         Window = TimeSpan.FromMinutes(5),
                         QueueLimit = 0
                     }));
+
+                options.AddPolicy("youtube_audio", http =>
+                    RateLimitPartition.GetSlidingWindowLimiter(ClientIp(http), _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = 45,
+                        Window = TimeSpan.FromMinutes(1),
+                        SegmentsPerWindow = 4,
+                        QueueLimit = 0
+                    }));
+
+                options.AddPolicy("youtube_prefetch", http =>
+                    RateLimitPartition.GetFixedWindowLimiter(ClientIp(http), _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = 15,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0
+                    }));
             });
         }
         if (PostgresDatabase.ConfiguredConnectionString() is { } postgresConnection)
@@ -333,14 +350,16 @@ internal static class WebChat
         app.Map("/api/robot/ws", (HttpContext http, ChatReplyService replies) =>
                 RobotWebSocket.HandleAsync(http, replies, chatLimiter))
             .AddEndpointFilter(RequireWidgetOriginAsync);
-        app.MapGet("/api/robot/youtube-audio/{videoId}", RobotYouTubeAudioAsync)
+        var ytAudioEndpoint = app.MapGet("/api/robot/youtube-audio/{videoId}", RobotYouTubeAudioAsync)
             .AddEndpointFilter(RequireAdminAuthAsync);
-        app.MapPost("/api/robot/youtube-audio/{videoId}/prefetch", PrefetchRobotYouTubeAudioAsync)
+        var ytPrefetchEndpoint = app.MapPost("/api/robot/youtube-audio/{videoId}/prefetch", PrefetchRobotYouTubeAudioAsync)
             .AddEndpointFilter(RequireAdminAuthAsync);
         if (security.RateLimitEnabled)
         {
             sttEndpoint.RequireRateLimiting("expensive");
             ttsEndpoint.RequireRateLimiting("expensive");
+            ytAudioEndpoint.RequireRateLimiting("youtube_audio");
+            ytPrefetchEndpoint.RequireRateLimiting("youtube_prefetch");
         }
 
         if (app.Services.GetService<ITextToSpeechClient>() is not null && app.Services.GetService<HttpClient>() is { } startupHttp)
@@ -1343,12 +1362,16 @@ internal static class WebChat
         && videoId.Length == 11
         && videoId.All(c => char.IsLetterOrDigit(c) || c == '-' || c == '_');
 
-    private static IResult PrefetchRobotYouTubeAudioAsync(string videoId, IYouTubeSearchClient youtube)
+    private static IResult PrefetchRobotYouTubeAudioAsync(
+        string videoId,
+        IYouTubeSearchClient youtube,
+        Microsoft.Extensions.Hosting.IHostApplicationLifetime lifetime)
     {
         if (!IsValidYouTubeVideoId(videoId))
             return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
 
-        _ = Task.Run(() => youtube.ResolveAudioStreamAsync(videoId, CancellationToken.None), CancellationToken.None);
+        CancellationToken stopping = lifetime.ApplicationStopping;
+        _ = Task.Run(() => youtube.ResolveAudioStreamAsync(videoId, stopping), stopping);
         return Results.Accepted(value: new { videoId, status = "prefetching" });
     }
 
@@ -1361,7 +1384,7 @@ internal static class WebChat
         }
 
         if (!string.IsNullOrWhiteSpace(http.Request.Query["retry"].ToString()))
-            youtube.InvalidateAudioUrl(videoId);
+            youtube.InvalidateAudioUrl(videoId, TimeSpan.FromSeconds(5));
 
         var log = loggers.CreateLogger("AIChat.YouTubeAudio");
         try

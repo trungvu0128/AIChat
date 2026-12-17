@@ -9,25 +9,60 @@ namespace AIChat;
 public sealed record YouTubeVideoMatch(string VideoId, string Title, string WatchUrl, string EmbedUrl);
 public sealed record YouTubeAudioStreamInfo(string Url, string? UserAgent, IReadOnlyDictionary<string, string>? Headers = null);
 
+internal sealed record YtDlpProcessResult(int ExitCode, string Stdout, string Stderr, bool TimedOut);
+
 public interface IYouTubeSearchClient
 {
     Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<YouTubeVideoMatch>> SearchMatchesAsync(string query, int limit = 5, CancellationToken cancellationToken = default);
     Task<YouTubeAudioStreamInfo?> ResolveAudioStreamAsync(string videoId, CancellationToken cancellationToken = default);
-    void InvalidateAudioUrl(string videoId);
+    void InvalidateAudioUrl(string videoId, TimeSpan? minAge = null);
 }
 
-public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<YouTubeSearchClient>? logger = null) : IYouTubeSearchClient
+public sealed partial class YouTubeSearchClient : IYouTubeSearchClient
 {
     private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan YtDlpTimeout = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan DefaultYtDlpTimeout = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan DefaultGateWaitTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultFailedCooldown = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan AudioUrlCacheTtl = TimeSpan.FromMinutes(20);
     private const int MaxAudioUrlCacheEntries = 200;
-    private const int MaxConcurrentYtDlpProcesses = 3;
+    private const int MaxConcurrentYtDlpProcesses = 1;
 
-    private readonly ConcurrentDictionary<string, (YouTubeAudioStreamInfo Info, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Task<YouTubeAudioStreamInfo?>> inflightResolutions = new(StringComparer.Ordinal);
+    private readonly HttpClient httpClient;
+    private readonly ILogger<YouTubeSearchClient>? logger;
+    private readonly Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<YtDlpProcessResult>> processRunner;
+    private readonly Func<DateTimeOffset> utcNow;
+    private readonly TimeSpan ytDlpTimeout;
+    private readonly TimeSpan gateWaitTimeout;
+    private readonly TimeSpan failedCooldown;
+    private readonly ConcurrentDictionary<string, (YouTubeAudioStreamInfo Info, DateTimeOffset ResolvedAt, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> failedResolutionCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<YouTubeAudioStreamInfo?>>> inflightResolutions = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim ytDlpGate = new(MaxConcurrentYtDlpProcesses, MaxConcurrentYtDlpProcesses);
+
+    public YouTubeSearchClient(HttpClient httpClient, ILogger<YouTubeSearchClient>? logger = null)
+        : this(httpClient, logger, RunYtDlpProcessAsync, static () => DateTimeOffset.UtcNow, DefaultYtDlpTimeout, DefaultGateWaitTimeout, DefaultFailedCooldown)
+    {
+    }
+
+    internal YouTubeSearchClient(
+        HttpClient httpClient,
+        ILogger<YouTubeSearchClient>? logger,
+        Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<YtDlpProcessResult>> processRunner,
+        Func<DateTimeOffset>? utcNow = null,
+        TimeSpan? ytDlpTimeout = null,
+        TimeSpan? gateWaitTimeout = null,
+        TimeSpan? failedCooldown = null)
+    {
+        this.httpClient = httpClient;
+        this.logger = logger;
+        this.processRunner = processRunner;
+        this.utcNow = utcNow ?? (static () => DateTimeOffset.UtcNow);
+        this.ytDlpTimeout = ytDlpTimeout ?? DefaultYtDlpTimeout;
+        this.gateWaitTimeout = gateWaitTimeout ?? DefaultGateWaitTimeout;
+        this.failedCooldown = failedCooldown ?? DefaultFailedCooldown;
+    }
 
     public async Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default)
     {
@@ -291,136 +326,276 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
         if (string.IsNullOrWhiteSpace(videoId) || !VideoIdExactRegex().IsMatch(videoId))
             return Task.FromResult<YouTubeAudioStreamInfo?>(null);
 
-        var now = DateTimeOffset.UtcNow;
-        if (audioUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > now)
-            return Task.FromResult<YouTubeAudioStreamInfo?>(cached.Info);
+        DateTimeOffset now = utcNow();
+        if (TryGetCachedOrCooldown(videoId, now, out var cachedResult))
+            return Task.FromResult(cachedResult);
 
-        Task<YouTubeAudioStreamInfo?> inflight = inflightResolutions.GetOrAdd(videoId, ResolveCoreAsync);
-        return cancellationToken.CanBeCanceled ? inflight.WaitAsync(cancellationToken) : inflight;
+        Lazy<Task<YouTubeAudioStreamInfo?>> inflight = inflightResolutions.GetOrAdd(videoId, CreateInflightResolution);
+        Task<YouTubeAudioStreamInfo?> task = inflight.Value;
+        return cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
     }
 
-    private async Task<YouTubeAudioStreamInfo?> ResolveCoreAsync(string videoId)
+    private Lazy<Task<YouTubeAudioStreamInfo?>> CreateInflightResolution(string videoId)
     {
-        using var timeoutCts = new CancellationTokenSource(YtDlpTimeout);
+        Lazy<Task<YouTubeAudioStreamInfo?>>? holder = null;
+        holder = new Lazy<Task<YouTubeAudioStreamInfo?>>(
+            () => ResolveCoreAsync(videoId, holder!),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        return holder;
+    }
+
+    private bool TryGetCachedOrCooldown(string videoId, DateTimeOffset now, out YouTubeAudioStreamInfo? result)
+    {
+        if (audioUrlCache.TryGetValue(videoId, out var cached))
+        {
+            if (cached.ExpiresAt > now)
+            {
+                result = cached.Info;
+                return true;
+            }
+            audioUrlCache.TryRemove(
+                new KeyValuePair<string, (YouTubeAudioStreamInfo Info, DateTimeOffset ResolvedAt, DateTimeOffset ExpiresAt)>(videoId, cached));
+        }
+
+        if (failedResolutionCache.TryGetValue(videoId, out DateTimeOffset cooldownUntil))
+        {
+            if (cooldownUntil > now)
+            {
+                result = null;
+                return true;
+            }
+            failedResolutionCache.TryRemove(new KeyValuePair<string, DateTimeOffset>(videoId, cooldownUntil));
+        }
+
+        result = null;
+        return false;
+    }
+
+    private async Task<YouTubeAudioStreamInfo?> ResolveCoreAsync(
+        string videoId,
+        Lazy<Task<YouTubeAudioStreamInfo?>> inflightEntry)
+    {
+        using var gateWaitCts = new CancellationTokenSource(gateWaitTimeout);
         bool gateAcquired = false;
 
         try
         {
-            await ytDlpGate.WaitAsync(timeoutCts.Token);
+            await ytDlpGate.WaitAsync(gateWaitCts.Token);
             gateAcquired = true;
 
-            var now = DateTimeOffset.UtcNow;
-            if (audioUrlCache.TryGetValue(videoId, out var cachedAfterWait) && cachedAfterWait.ExpiresAt > now)
-                return cachedAfterWait.Info;
+            if (TryGetCachedOrCooldown(videoId, utcNow(), out var cachedAfterWait))
+                return cachedAfterWait;
 
-            string tempRoot = Path.GetTempPath();
-            string cacheDir = Path.Combine(tempRoot, "yt-dlp-cache");
-            string denoDir = Environment.GetEnvironmentVariable("DENO_DIR") is { Length: > 0 } existingDeno
-                ? existingDeno
-                : Path.Combine(tempRoot, "deno-cache");
+            ProcessStartInfo psi = BuildYtDlpStartInfo(videoId);
+            YtDlpProcessResult result = await processRunner(psi, ytDlpTimeout, CancellationToken.None);
 
-            var psi = new ProcessStartInfo("yt-dlp")
+            if (result.TimedOut)
             {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            psi.Environment["DENO_DIR"] = denoDir;
-            psi.ArgumentList.Add("--no-playlist");
-            psi.ArgumentList.Add("--no-warnings");
-            psi.ArgumentList.Add("-4");
-            psi.ArgumentList.Add("--socket-timeout");
-            psi.ArgumentList.Add("8");
-            psi.ArgumentList.Add("--cache-dir");
-            psi.ArgumentList.Add(cacheDir);
-            psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("bestaudio[protocol^=http][protocol!*=m3u8][ext=m4a][abr<=160]/bestaudio[protocol^=http][protocol!*=m3u8][ext=webm][abr<=160]/bestaudio[protocol^=http][protocol!*=m3u8][ext=m4a]/bestaudio[protocol^=http][protocol!*=m3u8][ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]");
-
-            string? potUrl = CatalogData.Clean(AppSettings.Get("YouTube:PotUrl", "AICHAT_YTDLP_POT_URL"));
-            if (!string.IsNullOrWhiteSpace(potUrl))
-            {
-                psi.ArgumentList.Add("--extractor-args");
-                psi.ArgumentList.Add($"youtubepot-bgutilhttp:base_url={potUrl}");
+                logger?.LogWarning("yt-dlp timed out for {VideoId} after {TimeoutSeconds}s (process tree terminated). {Error}",
+                    videoId, ytDlpTimeout.TotalSeconds, result.Stderr.Trim());
+                CacheResolutionFailure(videoId);
+                return null;
             }
 
-            string? cookiesPath = ResolveCookiesPath(tempRoot);
-            if (!string.IsNullOrWhiteSpace(cookiesPath))
-            {
-                psi.ArgumentList.Add("--cookies");
-                psi.ArgumentList.Add(cookiesPath);
-            }
-
-            string? proxy = CatalogData.Clean(AppSettings.Get("YouTube:Proxy", "AICHAT_YTDLP_PROXY"));
-            if (!string.IsNullOrWhiteSpace(proxy))
-            {
-                psi.ArgumentList.Add("--proxy");
-                psi.ArgumentList.Add(proxy);
-            }
-
-            psi.ArgumentList.Add("--print");
-            psi.ArgumentList.Add("%(http_headers)j");
-            psi.ArgumentList.Add("--print");
-            psi.ArgumentList.Add("%(url)s");
-            psi.ArgumentList.Add($"https://www.youtube.com/watch?v={videoId}");
-
-            using var process = Process.Start(psi);
-            if (process is null) return null;
-
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-            var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
-            await process.WaitForExitAsync(timeoutCts.Token);
-
-            string stdout = await stdoutTask;
-            string stderr = await stderrTask;
-            if (process.ExitCode != 0)
+            if (result.ExitCode != 0)
             {
                 logger?.LogWarning("yt-dlp failed for {VideoId} (exit {Code}): {Error}",
-                    videoId, process.ExitCode, stderr.Trim());
+                    videoId, result.ExitCode, result.Stderr.Trim());
+                CacheResolutionFailure(videoId);
                 return null;
             }
 
-            YouTubeAudioStreamInfo? info = ParseYtDlpOutput(stdout);
+            YouTubeAudioStreamInfo? info = ParseYtDlpOutput(result.Stdout);
             if (info is null)
             {
-                logger?.LogWarning("yt-dlp returned no stream URL for {VideoId}. stderr={Error}", videoId, stderr.Trim());
+                logger?.LogWarning("yt-dlp returned no stream URL for {VideoId}. stderr={Error}", videoId, result.Stderr.Trim());
+                CacheResolutionFailure(videoId);
                 return null;
             }
 
+            failedResolutionCache.TryRemove(videoId, out _);
             CacheAudioUrl(videoId, info);
             return info;
         }
         catch (Exception ex)
         {
             logger?.LogWarning("yt-dlp exception for {VideoId}: {Message}", videoId, ex.Message);
+            CacheResolutionFailure(videoId);
             return null;
         }
         finally
         {
+            inflightResolutions.TryRemove(new KeyValuePair<string, Lazy<Task<YouTubeAudioStreamInfo?>>>(videoId, inflightEntry));
             if (gateAcquired) ytDlpGate.Release();
-            inflightResolutions.TryRemove(videoId, out _);
+        }
+    }
+
+    private ProcessStartInfo BuildYtDlpStartInfo(string videoId)
+    {
+        string tempRoot = Path.GetTempPath();
+        string cacheDir = Path.Combine(tempRoot, "yt-dlp-cache");
+        string denoDir = Environment.GetEnvironmentVariable("DENO_DIR") is { Length: > 0 } existingDeno
+            ? existingDeno
+            : Path.Combine(tempRoot, "deno-cache");
+
+        var psi = new ProcessStartInfo("yt-dlp")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.Environment["DENO_DIR"] = denoDir;
+        psi.ArgumentList.Add("--no-playlist");
+        psi.ArgumentList.Add("--no-warnings");
+        psi.ArgumentList.Add("-4");
+        psi.ArgumentList.Add("--socket-timeout");
+        psi.ArgumentList.Add("8");
+        psi.ArgumentList.Add("--cache-dir");
+        psi.ArgumentList.Add(cacheDir);
+        psi.ArgumentList.Add("-f");
+        psi.ArgumentList.Add("bestaudio[protocol^=http][protocol!*=m3u8][ext=m4a][abr<=160]/bestaudio[protocol^=http][protocol!*=m3u8][ext=webm][abr<=160]/bestaudio[protocol^=http][protocol!*=m3u8][ext=m4a]/bestaudio[protocol^=http][protocol!*=m3u8][ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]");
+
+        string? potUrl = CatalogData.Clean(AppSettings.Get("YouTube:PotUrl", "AICHAT_YTDLP_POT_URL"));
+        if (!string.IsNullOrWhiteSpace(potUrl))
+        {
+            psi.ArgumentList.Add("--extractor-args");
+            psi.ArgumentList.Add($"youtubepot-bgutilhttp:base_url={potUrl}");
+        }
+
+        string? cookiesPath = ResolveCookiesPath(tempRoot);
+        if (!string.IsNullOrWhiteSpace(cookiesPath))
+        {
+            psi.ArgumentList.Add("--cookies");
+            psi.ArgumentList.Add(cookiesPath);
+        }
+
+        string? proxy = CatalogData.Clean(AppSettings.Get("YouTube:Proxy", "AICHAT_YTDLP_PROXY"));
+        if (!string.IsNullOrWhiteSpace(proxy))
+        {
+            psi.ArgumentList.Add("--proxy");
+            psi.ArgumentList.Add(proxy);
+        }
+
+        psi.ArgumentList.Add("--print");
+        psi.ArgumentList.Add("%(http_headers)j");
+        psi.ArgumentList.Add("--print");
+        psi.ArgumentList.Add("%(url)s");
+        psi.ArgumentList.Add($"https://www.youtube.com/watch?v={videoId}");
+        return psi;
+    }
+
+    internal static async Task<YtDlpProcessResult> RunYtDlpProcessAsync(
+        ProcessStartInfo psi,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        using var process = Process.Start(psi);
+        if (process is null)
+            return new YtDlpProcessResult(-1, "", "Failed to start yt-dlp process", TimedOut: false);
+
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        runCts.CancelAfter(timeout);
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        ObserveStreamFaults(stdoutTask);
+        ObserveStreamFaults(stderrTask);
+
+        try
+        {
+            await process.WaitForExitAsync(runCts.Token);
+            string stdout = await DrainStreamAsync(stdoutTask);
+            string stderr = await DrainStreamAsync(stderrTask);
+            return new YtDlpProcessResult(process.ExitCode, stdout, stderr, TimedOut: false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await TerminateProcessTreeAsync(process);
+            await DrainStreamAsync(stdoutTask);
+            string stderr = await DrainStreamAsync(stderrTask);
+            return new YtDlpProcessResult(-1, "", stderr, TimedOut: true);
+        }
+        catch
+        {
+            await TerminateProcessTreeAsync(process);
+            await DrainStreamAsync(stdoutTask);
+            await DrainStreamAsync(stderrTask);
+            throw;
+        }
+    }
+
+    private static void ObserveStreamFaults(Task<string> task)
+    {
+        _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static async Task<string> DrainStreamAsync(Task<string> streamTask)
+    {
+        try
+        {
+            return await streamTask.WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static async Task TerminateProcessTreeAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                using var killWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await process.WaitForExitAsync(killWaitCts.Token);
+            }
+        }
+        catch
+        {
+            /* Best-effort process tree termination so child runtimes (e.g., deno) never linger. */
         }
     }
 
     private void CacheAudioUrl(string videoId, YouTubeAudioStreamInfo info)
     {
-        var now = DateTimeOffset.UtcNow;
-        if (audioUrlCache.Count >= MaxAudioUrlCacheEntries)
+        DateTimeOffset now = utcNow();
+        PruneCacheIfFull(audioUrlCache, static item => item.ExpiresAt, now);
+        audioUrlCache[videoId] = (info, now, now.Add(AudioUrlCacheTtl));
+    }
+
+    private void CacheResolutionFailure(string videoId)
+    {
+        if (failedCooldown <= TimeSpan.Zero) return;
+        DateTimeOffset now = utcNow();
+        PruneCacheIfFull(failedResolutionCache, static expiresAt => expiresAt, now);
+        failedResolutionCache[videoId] = now.Add(failedCooldown);
+    }
+
+    private static void PruneCacheIfFull<TValue>(
+        ConcurrentDictionary<string, TValue> cache,
+        Func<TValue, DateTimeOffset> expiresAtSelector,
+        DateTimeOffset now)
+    {
+        if (cache.Count < MaxAudioUrlCacheEntries) return;
+
+        foreach (var kv in cache)
         {
-            foreach (var kv in audioUrlCache)
+            if (expiresAtSelector(kv.Value) <= now)
+                cache.TryRemove(new KeyValuePair<string, TValue>(kv.Key, kv.Value));
+        }
+
+        if (cache.Count >= MaxAudioUrlCacheEntries)
+        {
+            foreach (var oldest in cache.OrderBy(kv => expiresAtSelector(kv.Value)).Take(cache.Count - MaxAudioUrlCacheEntries + 1))
             {
-                if (kv.Value.ExpiresAt <= now)
-                    audioUrlCache.TryRemove(kv.Key, out _);
-            }
-            if (audioUrlCache.Count >= MaxAudioUrlCacheEntries)
-            {
-                foreach (var oldest in audioUrlCache.OrderBy(kv => kv.Value.ExpiresAt).Take(audioUrlCache.Count - MaxAudioUrlCacheEntries + 1))
-                {
-                    audioUrlCache.TryRemove(oldest.Key, out _);
-                }
+                cache.TryRemove(new KeyValuePair<string, TValue>(oldest.Key, oldest.Value));
             }
         }
-        audioUrlCache[videoId] = (info, now.Add(AudioUrlCacheTtl));
     }
 
     private string? ResolveCookiesPath(string tempRoot)
@@ -503,10 +678,15 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
         url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)
         || url.Contains("manifest.googlevideo.com", StringComparison.OrdinalIgnoreCase);
 
-    public void InvalidateAudioUrl(string videoId)
+    public void InvalidateAudioUrl(string videoId, TimeSpan? minAge = null)
     {
-        if (!string.IsNullOrWhiteSpace(videoId))
-            audioUrlCache.TryRemove(videoId, out _);
+        if (string.IsNullOrWhiteSpace(videoId)) return;
+        if (minAge is { } threshold && threshold > TimeSpan.Zero)
+        {
+            if (audioUrlCache.TryGetValue(videoId, out var existing) && utcNow() - existing.ResolvedAt < threshold)
+                return;
+        }
+        audioUrlCache.TryRemove(videoId, out _);
     }
 
     private static string? DecodeJsonString(string raw)

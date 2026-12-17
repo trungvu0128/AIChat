@@ -113,6 +113,61 @@ export function unlockMediaElement(el) {
   } catch { /* Ignore autoplay unlock probe errors. */ }
 }
 
+export const YOUTUBE_RETRY_COOLDOWN_MS = 2500;
+
+export function buildYouTubeAudioUrl(videoId, { retry = false, now = Date.now() } = {}) {
+  const cleanId = typeof videoId === "string" ? videoId.trim() : "";
+  if (!cleanId) return "";
+  const base = `/api/robot/youtube-audio/${encodeURIComponent(cleanId)}`;
+  return retry ? `${base}?retry=${now}` : base;
+}
+
+/**
+ * Assigns an audio element src only when changed (avoiding redundant el.load() aborts)
+ * and starts ducked playback while surfacing browser autoplay blocks cleanly.
+ */
+export function playAudioElementSrc(el, nextSrc, { duckRatio = 1, baseVolume = 1, autoPlay = true, onAutoplayBlocked } = {}) {
+  if (!el || !nextSrc) return false;
+  const currentSrc = el.getAttribute?.("src") || "";
+  if (currentSrc !== nextSrc) {
+    el.src = nextSrc;
+  }
+  applyMusicDucking(el, duckRatio, baseVolume);
+  if (autoPlay) {
+    const p = el.play?.();
+    if (p && typeof p.catch === "function") {
+      p.catch(err => {
+        if (err?.name === "NotAllowedError") onAutoplayBlocked?.(err);
+      });
+    }
+  }
+  return true;
+}
+
+export function resetYouTubeRetryState(retryState, videoId = "") {
+  const cleanId = videoId || "";
+  if (!retryState) return { videoId: cleanId, attempts: 0, lastRetryAt: 0 };
+  if (retryState.videoId !== cleanId) {
+    retryState.videoId = cleanId;
+    retryState.lastRetryAt = 0;
+  }
+  retryState.attempts = 0;
+  return retryState;
+}
+
+/**
+ * Guards per-video audio retries so double-clicks or rapid error churn cannot hammer the server.
+ */
+export function canRetryYouTubeAudio(retryState, videoId, now = Date.now(), cooldownMs = YOUTUBE_RETRY_COOLDOWN_MS) {
+  if (!retryState || !videoId) return false;
+  if (retryState.videoId === videoId && retryState.lastRetryAt && now - retryState.lastRetryAt < cooldownMs) {
+    return false;
+  }
+  retryState.videoId = videoId;
+  retryState.lastRetryAt = now;
+  return true;
+}
+
 export function computeMusicDuckRatio({
   recording = false,
   micStarting = false,

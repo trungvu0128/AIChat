@@ -27,14 +27,19 @@ import {
   MUSIC_DUCK_LISTENING,
   MUSIC_DUCK_RECORDING,
   MUSIC_DUCK_SPEAKING,
+  VOICE_CUE_ECHO_GRACE_MS,
   VOICE_VAD_MIN_SPEECH_MS,
   VOICE_VAD_SILENCE_MS,
   applyMusicDucking,
+  buildYouTubeAudioUrl,
+  canRetryYouTubeAudio,
   computeMusicDuckRatio,
   encodeFloat32Wav16k,
   formatReminderSpeech,
+  playAudioElementSrc,
   playRecordingCue,
   recordUserMusicVolume,
+  resetYouTubeRetryState,
   shouldFinishVoiceTurn,
   syncMusicMediaSession
 } from "../AIChat.Web/src/robot-helpers.js";
@@ -987,6 +992,19 @@ test("admin auth, rate limiting, and origin checks protect endpoints when config
     });
     assert.equal(third.status, 429);
     assert.ok(Number(third.headers.get("retry-after")) >= 1);
+
+    for (let i = 0; i < 15; i++) {
+      const pf = await fetch(address + "/api/robot/youtube-audio/bad!/prefetch", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-secret" }
+      });
+      assert.equal(pf.status, 400);
+    }
+    const pfLimited = await fetch(address + "/api/robot/youtube-audio/bad!/prefetch", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-secret" }
+    });
+    assert.equal(pfLimited.status, 429);
   } finally {
     await stopApp(child);
   }
@@ -1069,6 +1087,40 @@ test("music ducking computes layered ratios, updates element volume directly, an
   } finally {
     globalThis.fetch = prevFetch;
   }
+
+  // Shared audio element playback & retry cooldown helpers must avoid redundant el.load() and storm retries
+  let loadCalls = 0, playCalls = 0;
+  const audioEl = {
+    _src: "",
+    volume: 1,
+    getAttribute(name) { return name === "src" ? this._src : null; },
+    set src(val) { this._src = val; },
+    get src() { return this._src; },
+    load() { loadCalls += 1; },
+    play() { playCalls += 1; return Promise.resolve(); }
+  };
+  const normalUrl = buildYouTubeAudioUrl("A8C71-mSkAk");
+  assert.equal(normalUrl, "/api/robot/youtube-audio/A8C71-mSkAk");
+  assert.match(buildYouTubeAudioUrl("A8C71-mSkAk", { retry: true, now: 12345 }), /\?retry=12345$/);
+
+  playAudioElementSrc(audioEl, normalUrl, { duckRatio: 0.5, baseVolume: 0.8 });
+  assert.equal(audioEl.src, normalUrl);
+  assert.equal(loadCalls, 0, "playAudioElementSrc must not call redundant el.load() after assigning src.");
+  assert.equal(playCalls, 1);
+  assert.ok(Math.abs(audioEl.volume - 0.4) < 1e-9);
+
+  playAudioElementSrc(audioEl, normalUrl, { duckRatio: 0.5, baseVolume: 0.8, autoPlay: false });
+  assert.equal(playCalls, 1);
+
+  const retryState = { videoId: "", attempts: 0, lastRetryAt: 0 };
+  assert.equal(canRetryYouTubeAudio(retryState, "A8C71-mSkAk", 10000), true);
+  assert.equal(canRetryYouTubeAudio(retryState, "A8C71-mSkAk", 11000), false, "Retry inside 2.5s cooldown must be debounced.");
+  assert.equal(canRetryYouTubeAudio(retryState, "A8C71-mSkAk", 12600), true, "Retry after cooldown may proceed.");
+  resetYouTubeRetryState(retryState, "A8C71-mSkAk");
+  assert.equal(retryState.attempts, 0);
+  assert.equal(retryState.lastRetryAt, 12600, "Same-video reset must preserve retry cooldown timestamp.");
+  resetYouTubeRetryState(retryState, "H6UBb_mowdw");
+  assert.equal(retryState.lastRetryAt, 0, "Switching to another videoId must clear previous cooldown.");
 });
 test("bilingual speech helpers detect EN/VI cleanly, split sentences safely, and format reminder speech", () => {
   assert.equal(inferSpeechLanguage("Bitcoin is trading around forty seven thousand dollars today.", "vi"), "en");
