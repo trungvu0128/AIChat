@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  ADMIN_UNAUTHORIZED_EVENT,
   REASONING_EFFORTS,
   activeAddOns,
   defaultChatSettings,
@@ -379,6 +380,30 @@ function App() {
     loadAdminAndCapabilities(controller.signal);
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (!adminSession.enabled || !adminSession.authenticated) return undefined;
+    let checking = false;
+    function onUnauthorized() {
+      if (checking) return;
+      checking = true;
+      fetchAdminSession()
+        .then(session => {
+          setAdminSession({
+            loading: false,
+            enabled: Boolean(session.enabled),
+            authenticated: Boolean(session.authenticated),
+            hasUsers: Boolean(session.hasUsers),
+            hasAdminKey: Boolean(session.hasAdminKey),
+            user: session.user ?? null
+          });
+        })
+        .catch(() => {})
+        .finally(() => { checking = false; });
+    }
+    window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [adminSession.enabled, adminSession.authenticated]);
 
   useEffect(() => {
     function onHashChange() {

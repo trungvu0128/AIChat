@@ -26,7 +26,7 @@ public sealed record AdminSessionState(
 public sealed class AdminAuthService(SecurityOptions options, PostgresAdminStore? adminStore = null)
 {
     public const string CookieName = "nova_admin_session";
-    public static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(24);
+    public static readonly TimeSpan SessionLifetime = TimeSpan.FromDays(7);
 
     public bool HasAdminKey => options.AdminAuthEnabled;
 
@@ -47,27 +47,35 @@ public sealed class AdminAuthService(SecurityOptions options, PostgresAdminStore
         return $"{payload}.{Sign(payload)}";
     }
 
-    public bool TryValidateKeyToken(string? token, DateTimeOffset now)
+    public bool TryValidateKeyToken(string? token, DateTimeOffset now) =>
+        TryValidateKeyToken(token, now, out _);
+
+    public bool TryValidateKeyToken(string? token, DateTimeOffset now, out long expiryUnixSeconds)
     {
+        expiryUnixSeconds = 0;
         if (!HasAdminKey || string.IsNullOrWhiteSpace(token)) return false;
         string[] parts = token.Split('.');
         if (parts.Length != 3 || parts[0] != "v1") return false;
-        if (!long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out long expiry)) return false;
-        if (expiry < now.ToUnixTimeSeconds()) return false;
+        if (!long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out expiryUnixSeconds)) return false;
+        if (expiryUnixSeconds < now.ToUnixTimeSeconds()) return false;
         return FixedTimeEquals(parts[2], Sign($"{parts[0]}.{parts[1]}"));
     }
 
-    public bool TryParseUserToken(string? token, DateTimeOffset now, out Guid userId, out int tokenVersion)
+    public bool TryParseUserToken(string? token, DateTimeOffset now, out Guid userId, out int tokenVersion) =>
+        TryParseUserToken(token, now, out userId, out tokenVersion, out _);
+
+    public bool TryParseUserToken(string? token, DateTimeOffset now, out Guid userId, out int tokenVersion, out long expiryUnixSeconds)
     {
         userId = Guid.Empty;
         tokenVersion = 0;
+        expiryUnixSeconds = 0;
         if (string.IsNullOrWhiteSpace(token)) return false;
         string[] parts = token.Split('.');
         if (parts.Length != 5 || parts[0] != "v2") return false;
         if (!Guid.TryParseExact(parts[1], "N", out userId)) return false;
         if (!int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out tokenVersion)) return false;
-        if (!long.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out long expiry)) return false;
-        if (expiry < now.ToUnixTimeSeconds()) return false;
+        if (!long.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out expiryUnixSeconds)) return false;
+        if (expiryUnixSeconds < now.ToUnixTimeSeconds()) return false;
         return FixedTimeEquals(parts[4], Sign($"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}"));
     }
 
@@ -95,13 +103,16 @@ public sealed class AdminAuthService(SecurityOptions options, PostgresAdminStore
         if (http.Request.Cookies.TryGetValue(CookieName, out string? cookie))
         {
             var now = DateTimeOffset.UtcNow;
-            if (adminStore is not null && TryParseUserToken(cookie, now, out Guid userId, out int tokenVersion))
+            long renewThresholdSeconds = (long)(SessionLifetime.TotalSeconds / 2);
+            if (adminStore is not null && TryParseUserToken(cookie, now, out Guid userId, out int tokenVersion, out long userExpiry))
             {
                 try
                 {
                     var dbUser = await adminStore.GetByIdAsync(userId, token);
                     if (dbUser is { IsActive: true } && dbUser.TokenVersion == tokenVersion)
                     {
+                        if (!http.Response.HasStarted && userExpiry - now.ToUnixTimeSeconds() < renewThresholdSeconds)
+                            SignInUser(http, dbUser);
                         return new(true, true, hasUsers, HasAdminKey,
                             new AdminPrincipal(dbUser.Id, dbUser.Username, dbUser.DisplayName, dbUser.Role, dbUser.SiteKeys));
                     }
@@ -109,8 +120,10 @@ public sealed class AdminAuthService(SecurityOptions options, PostgresAdminStore
                 catch { /* DB lookup failure leaves session unauthenticated. */ }
             }
 
-            if (TryValidateKeyToken(cookie, now))
+            if (TryValidateKeyToken(cookie, now, out long keyExpiry))
             {
+                if (!http.Response.HasStarted && keyExpiry - now.ToUnixTimeSeconds() < renewThresholdSeconds)
+                    SignInKey(http);
                 return new(true, true, hasUsers, HasAdminKey,
                     new AdminPrincipal(null, "admin-key", "Admin Key", PostgresAdminStore.SuperAdminRole, []));
             }

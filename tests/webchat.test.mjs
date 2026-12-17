@@ -10,12 +10,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  ADMIN_UNAUTHORIZED_EVENT,
   buildChatQuery,
   defaultChatSettings,
   extractReadySpeechChunks,
   inferSpeechLanguage,
   normalizeSettings,
   prefetchYouTubeAudio,
+  savePersistedChat,
   streamReply,
   streamRobotReply,
   stripMarkdownForSpeech,
@@ -908,9 +910,17 @@ test("isolated pipeline guards block prompt injection and sales off-topic reques
 test("admin auth, rate limiting, and origin checks protect endpoints when configured", async () => {
   const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
     AICHAT_ADMIN_KEY: "test-secret",
-    AICHAT_RATE_LIMIT_CHAT_IP: "2"
+    AICHAT_RATE_LIMIT_CHAT_IP: "2",
+    AICHAT_RATE_LIMIT_EXPENSIVE_IP: "1",
+    AICHAT_RATE_LIMIT_STT_IP: "2",
+    AICHAT_RATE_LIMIT_TTS_IP: "3"
   });
   try {
+    const caps = await (await fetch(address + "/api/chat/capabilities")).json();
+    assert.equal(caps.security.expensivePerMinutePerIp, 1);
+    assert.equal(caps.security.sttPerMinutePerIp, 2);
+    assert.equal(caps.security.ttsPerMinutePerIp, 3);
+
     const sessBefore = await (await fetch(address + "/api/admin/session")).json();
     assert.deepEqual(sessBefore, {
       enabled: true,
@@ -945,6 +955,7 @@ test("admin auth, rate limiting, and origin checks protect endpoints when config
     assert.equal(goodLogin.status, 200);
     const setCookie = goodLogin.headers.get("set-cookie") ?? "";
     assert.match(setCookie, /nova_admin_session=v1\./);
+    assert.match(setCookie, /max-age=604800/i);
     const cookieHeader = setCookie.split(";")[0];
 
     const authedWithCookie = await fetch(address + "/api/shops", {
@@ -993,23 +1004,52 @@ test("admin auth, rate limiting, and origin checks protect endpoints when config
     assert.equal(third.status, 429);
     assert.ok(Number(third.headers.get("retry-after")) >= 1);
 
+    const ytNoAuth = await fetch(address + "/api/robot/youtube-audio/bad!");
+    assert.equal(ytNoAuth.status, 400, "YouTube audio proxy must not fail with 401 when admin session is absent or expired.");
+
+    const ytBadOrigin = await fetch(address + "/api/robot/youtube-audio/bad!", {
+      headers: { Origin: "https://evil.example" }
+    });
+    assert.equal(ytBadOrigin.status, 403, "Cross-origin requests to YouTube audio proxy must still be blocked.");
+
     for (let i = 0; i < 15; i++) {
       const pf = await fetch(address + "/api/robot/youtube-audio/bad!/prefetch", {
-        method: "POST",
-        headers: { Authorization: "Bearer test-secret" }
+        method: "POST"
       });
       assert.equal(pf.status, 400);
     }
     const pfLimited = await fetch(address + "/api/robot/youtube-audio/bad!/prefetch", {
-      method: "POST",
-      headers: { Authorization: "Bearer test-secret" }
+      method: "POST"
     });
     assert.equal(pfLimited.status, 429);
+
+    // Speech STT and TTS must use separate limits (2 and 3) instead of sharing the strict 1/min expensive policy
+    for (let i = 0; i < 3; i++) {
+      const ttsProbe = await fetch(address + "/api/chat/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "" })
+      });
+      assert.notEqual(ttsProbe.status, 429, "TTS must not hit the 1/min expensive limit.");
+    }
+    const ttsLimited = await fetch(address + "/api/chat/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "" })
+    });
+    assert.equal(ttsLimited.status, 429);
+
+    for (let i = 0; i < 2; i++) {
+      const sttProbe = await fetch(address + "/api/chat/stt", { method: "POST" });
+      assert.notEqual(sttProbe.status, 429, "STT must have its own dedicated rate limit.");
+    }
+    const sttLimited = await fetch(address + "/api/chat/stt", { method: "POST" });
+    assert.equal(sttLimited.status, 429);
   } finally {
     await stopApp(child);
   }
 });
-test("music ducking computes layered ratios, updates element volume directly, and protects baseVolume from programmatic changes", () => {
+test("music ducking computes layered ratios, updates element volume directly, and protects baseVolume from programmatic changes", async () => {
   assert.equal(MUSIC_DUCK_RECORDING, 0.10);
   assert.equal(MUSIC_DUCK_SPEAKING, 0.10);
   assert.equal(computeMusicDuckRatio(), 1);
@@ -1121,6 +1161,25 @@ test("music ducking computes layered ratios, updates element volume directly, an
   assert.equal(retryState.lastRetryAt, 12600, "Same-video reset must preserve retry cooldown timestamp.");
   resetYouTubeRetryState(retryState, "H6UBb_mowdw");
   assert.equal(retryState.lastRetryAt, 0, "Switching to another videoId must clear previous cooldown.");
+
+  // 401 on admin-protected chat persistence API must notify UI listeners to re-authenticate cleanly
+  const hadWindow = "window" in globalThis;
+  const prevWin = globalThis.window;
+  const prevCE = globalThis.CustomEvent;
+  const dispatched = [];
+  globalThis.CustomEvent = class MockCustomEvent { constructor(type) { this.type = type; } };
+  globalThis.window = { dispatchEvent(ev) { dispatched.push(ev.type); } };
+  globalThis.fetch = async () => ({ ok: false, status: 401 });
+  try {
+    await assert.rejects(() => savePersistedChat({ id: "c1", name: "t", messages: [] }), /HTTP 401/);
+    assert.deepEqual(dispatched, [ADMIN_UNAUTHORIZED_EVENT]);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevCE === undefined) delete globalThis.CustomEvent;
+    else globalThis.CustomEvent = prevCE;
+    if (hadWindow) globalThis.window = prevWin;
+    else delete globalThis.window;
+  }
 });
 test("bilingual speech helpers detect EN/VI cleanly, split sentences safely, and format reminder speech", () => {
   assert.equal(inferSpeechLanguage("Bitcoin is trading around forty seven thousand dollars today.", "vi"), "en");

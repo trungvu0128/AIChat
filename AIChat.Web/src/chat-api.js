@@ -224,10 +224,21 @@ function serializePersistedChat(chat) {
   };
 }
 
+export const ADMIN_UNAUTHORIZED_EVENT = "aichat:admin-unauthorized";
+
+function assertAdminResponse(response, fallbackMessage, { allowNotFound = false, data = null } = {}) {
+  if (response.status === 401 && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT));
+  }
+  if (!response.ok && !(allowNotFound && response.status === 404)) {
+    throw new Error(data?.error ?? `${fallbackMessage} (HTTP ${response.status}).`);
+  }
+}
+
 export async function fetchPersistedChats(query = "", signal) {
   const url = query.trim() ? `/api/chats?q=${encodeURIComponent(query.trim())}` : "/api/chats";
   const response = await fetch(url, { signal });
-  if (!response.ok) throw new Error(`Không tải được lịch sử chat (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không tải được lịch sử chat");
   const data = await response.json();
   return Array.isArray(data?.chats) ? data.chats.map(normalizePersistedChat) : [];
 }
@@ -239,7 +250,7 @@ export async function importPersistedChats(chats, signal) {
     body: JSON.stringify({ chats: chats.map(serializePersistedChat) }),
     signal
   });
-  if (!response.ok) throw new Error(`Không đồng bộ được lịch sử chat (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không đồng bộ được lịch sử chat");
   return await response.json();
 }
 
@@ -250,7 +261,7 @@ export async function savePersistedChat(chat, signal) {
     body: JSON.stringify(serializePersistedChat(chat)),
     signal
   });
-  if (!response.ok) throw new Error(`Không lưu được cuộc trò chuyện (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không lưu được cuộc trò chuyện");
   const data = await response.json();
   return data?.chat ? normalizePersistedChat(data.chat) : chat;
 }
@@ -264,9 +275,7 @@ export async function patchPersistedChat(id, patch, signal) {
     body: JSON.stringify(body),
     signal
   });
-  if (!response.ok && response.status !== 404) {
-    throw new Error(`Không cập nhật được cuộc trò chuyện (HTTP ${response.status}).`);
-  }
+  assertAdminResponse(response, "Không cập nhật được cuộc trò chuyện", { allowNotFound: true });
 }
 
 export async function deletePersistedChat(id, signal) {
@@ -274,9 +283,7 @@ export async function deletePersistedChat(id, signal) {
     method: "DELETE",
     signal
   });
-  if (!response.ok && response.status !== 404) {
-    throw new Error(`Không xóa được cuộc trò chuyện (HTTP ${response.status}).`);
-  }
+  assertAdminResponse(response, "Không xóa được cuộc trò chuyện", { allowNotFound: true });
 }
 
 export async function previewPrompt({ context, settings }, signal) {
@@ -297,14 +304,14 @@ export async function previewPrompt({ context, settings }, signal) {
     signal
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không xem trước được prompt (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không xem trước được prompt", { data });
   return data;
 }
 
 export async function fetchShops(signal) {
   const response = await fetch("/api/shops", { signal });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không tải được danh sách shop (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không tải được danh sách shop", { data });
   return Array.isArray(data?.shops) ? data.shops : [];
 }
 
@@ -316,7 +323,7 @@ export async function createShop(payload, signal) {
     signal
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không lưu được shop (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không lưu được shop", { data });
   return data?.shop;
 }
 
@@ -326,7 +333,7 @@ export async function deleteShop(siteKey, signal) {
     signal
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không xóa được shop (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không xóa được shop", { data });
 }
 
 export async function seedDemoShops(signal) {
@@ -335,7 +342,7 @@ export async function seedDemoShops(signal) {
     signal
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không nạp được shop mẫu (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không nạp được shop mẫu", { data });
   return Array.isArray(data?.shops) ? data.shops : [];
 }
 
@@ -349,7 +356,7 @@ export async function importShopCatalog(siteKey, file, { replaceAll = false, sig
     signal: signal ?? AbortSignal.timeout(60000)
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không import được dataset (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không import được dataset", { data });
   return data;
 }
 
@@ -360,7 +367,7 @@ export async function fetchShopCatalog(siteKey, { kind = "", q = "" } = {}, sign
   const qs = params.toString();
   const response = await fetch(`/api/shops/${encodeURIComponent(siteKey)}/catalog${qs ? `?${qs}` : ""}`, { signal });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không tải được danh mục shop (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không tải được danh mục shop", { data });
   return data;
 }
 
@@ -571,7 +578,7 @@ export async function cloneTtsVoice({ name, file, refText, signal } = {}) {
     signal: signal ?? AbortSignal.timeout(45000)
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? `Không clone được giọng (HTTP ${response.status}).`);
+  assertAdminResponse(response, "Không clone được giọng", { data });
   return data;
 }
 

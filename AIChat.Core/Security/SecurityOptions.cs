@@ -12,6 +12,8 @@ public sealed class SecurityOptions
     public int ChatPerMinutePerIp { get; init; } = 20;
     public int ChatPerMinutePerShop { get; init; } = 120;
     public int ExpensivePerMinutePerIp { get; init; } = 10;
+    public int SttPerMinutePerIp { get; init; } = 30;
+    public int TtsPerMinutePerIp { get; init; } = 60;
     public int AdminLoginPerWindow { get; init; } = 5;
 
     public bool AdminAuthEnabled => !string.IsNullOrWhiteSpace(AdminKey);
@@ -37,6 +39,8 @@ public sealed class SecurityOptions
             ChatPerMinutePerIp = ReadInt("RateLimit:ChatPerMinutePerIp", "AICHAT_RATE_LIMIT_CHAT_IP", 20),
             ChatPerMinutePerShop = ReadInt("RateLimit:ChatPerMinutePerShop", "AICHAT_RATE_LIMIT_CHAT_SHOP", 120),
             ExpensivePerMinutePerIp = ReadInt("RateLimit:ExpensivePerMinutePerIp", "AICHAT_RATE_LIMIT_EXPENSIVE_IP", 10),
+            SttPerMinutePerIp = ReadInt("RateLimit:SttPerMinutePerIp", "AICHAT_RATE_LIMIT_STT_IP", 30),
+            TtsPerMinutePerIp = ReadInt("RateLimit:TtsPerMinutePerIp", "AICHAT_RATE_LIMIT_TTS_IP", 60),
             AdminLoginPerWindow = ReadInt("RateLimit:AdminLoginPer5Min", "AICHAT_RATE_LIMIT_ADMIN_LOGIN", 5)
         };
     }

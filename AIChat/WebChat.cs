@@ -75,6 +75,24 @@ internal static class WebChat
                         QueueLimit = 0
                     }));
 
+                options.AddPolicy("speech_stt", http =>
+                    RateLimitPartition.GetSlidingWindowLimiter(ClientIp(http), _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = security.SttPerMinutePerIp,
+                        Window = TimeSpan.FromMinutes(1),
+                        SegmentsPerWindow = 4,
+                        QueueLimit = 0
+                    }));
+
+                options.AddPolicy("speech_tts", http =>
+                    RateLimitPartition.GetSlidingWindowLimiter(ClientIp(http), _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = security.TtsPerMinutePerIp,
+                        Window = TimeSpan.FromMinutes(1),
+                        SegmentsPerWindow = 4,
+                        QueueLimit = 0
+                    }));
+
                 options.AddPolicy("admin_login", http =>
                     RateLimitPartition.GetFixedWindowLimiter(ClientIp(http), _ => new FixedWindowRateLimiterOptions
                     {
@@ -351,13 +369,13 @@ internal static class WebChat
                 RobotWebSocket.HandleAsync(http, replies, chatLimiter))
             .AddEndpointFilter(RequireWidgetOriginAsync);
         var ytAudioEndpoint = app.MapGet("/api/robot/youtube-audio/{videoId}", RobotYouTubeAudioAsync)
-            .AddEndpointFilter(RequireAdminAuthAsync);
+            .AddEndpointFilter(RequireServerOriginAsync);
         var ytPrefetchEndpoint = app.MapPost("/api/robot/youtube-audio/{videoId}/prefetch", PrefetchRobotYouTubeAudioAsync)
-            .AddEndpointFilter(RequireAdminAuthAsync);
+            .AddEndpointFilter(RequireServerOriginAsync);
         if (security.RateLimitEnabled)
         {
-            sttEndpoint.RequireRateLimiting("expensive");
-            ttsEndpoint.RequireRateLimiting("expensive");
+            sttEndpoint.RequireRateLimiting("speech_stt");
+            ttsEndpoint.RequireRateLimiting("speech_tts");
             ytAudioEndpoint.RequireRateLimiting("youtube_audio");
             ytPrefetchEndpoint.RequireRateLimiting("youtube_prefetch");
         }
@@ -717,7 +735,9 @@ internal static class WebChat
                 rateLimitEnabled = security.RateLimitEnabled,
                 chatPerMinutePerIp = security.ChatPerMinutePerIp,
                 chatPerMinutePerShop = security.ChatPerMinutePerShop,
-                expensivePerMinutePerIp = security.ExpensivePerMinutePerIp
+                expensivePerMinutePerIp = security.ExpensivePerMinutePerIp,
+                sttPerMinutePerIp = security.SttPerMinutePerIp,
+                ttsPerMinutePerIp = security.TtsPerMinutePerIp
             },
             postgres = new
             {
