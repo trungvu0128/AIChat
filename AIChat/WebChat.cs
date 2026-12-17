@@ -335,6 +335,8 @@ internal static class WebChat
             .AddEndpointFilter(RequireWidgetOriginAsync);
         app.MapGet("/api/robot/youtube-audio/{videoId}", RobotYouTubeAudioAsync)
             .AddEndpointFilter(RequireAdminAuthAsync);
+        app.MapPost("/api/robot/youtube-audio/{videoId}/prefetch", PrefetchRobotYouTubeAudioAsync)
+            .AddEndpointFilter(RequireAdminAuthAsync);
         if (security.RateLimitEnabled)
         {
             sttEndpoint.RequireRateLimiting("expensive");
@@ -1326,11 +1328,24 @@ internal static class WebChat
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     });
 
+    private static bool IsValidYouTubeVideoId(string? videoId) =>
+        !string.IsNullOrWhiteSpace(videoId)
+        && videoId.Length == 11
+        && videoId.All(c => char.IsLetterOrDigit(c) || c == '-' || c == '_');
+
+    private static IResult PrefetchRobotYouTubeAudioAsync(string videoId, IYouTubeSearchClient youtube)
+    {
+        if (!IsValidYouTubeVideoId(videoId))
+            return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
+
+        _ = Task.Run(() => youtube.ResolveAudioStreamAsync(videoId, CancellationToken.None), CancellationToken.None);
+        return Results.Accepted(value: new { videoId, status = "prefetching" });
+    }
+
     private static async Task<IResult> RobotYouTubeAudioAsync(string videoId, HttpContext http,
         IYouTubeSearchClient youtube, ILoggerFactory loggers, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(videoId) || videoId.Length != 11
-            || videoId.Any(c => !(char.IsLetterOrDigit(c) || c == '-' || c == '_')))
+        if (!IsValidYouTubeVideoId(videoId))
         {
             return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
         }
@@ -1385,9 +1400,23 @@ internal static class WebChat
 
                 using (upstream)
                 {
+                    string contentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+                    if (contentType.Contains("mpegurl", StringComparison.OrdinalIgnoreCase)
+                        || contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        log.LogWarning(
+                            "YouTube audio upstream returned non-audio Content-Type '{ContentType}' for {VideoId} (attempt {Attempt}).",
+                            contentType, videoId, attempt + 1);
+                        youtube.InvalidateAudioUrl(videoId);
+                        if (attempt == 0)
+                            continue;
+                        return Results.Json(new { error = "Nguồn phát này là livestream/playlist không hỗ trợ phát trực tiếp." },
+                            statusCode: StatusCodes.Status502BadGateway);
+                    }
+
                     http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
                     http.Response.StatusCode = (int)upstream.StatusCode;
-                    http.Response.ContentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+                    http.Response.ContentType = contentType;
                     if (upstream.Content.Headers.ContentLength is { } len)
                         http.Response.ContentLength = len;
                     if (upstream.Content.Headers.ContentRange is { } range)
@@ -1396,14 +1425,19 @@ internal static class WebChat
                     http.Response.Headers.CacheControl = "private, max-age=300";
 
                     await using var stream = await upstream.Content.ReadAsStreamAsync(token);
-                    byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(16 * 1024);
+                    byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
                     try
                     {
+                        bool flushedFirstChunk = false;
                         int read;
                         while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
                         {
                             await http.Response.Body.WriteAsync(buffer.AsMemory(0, read), token);
-                            await http.Response.Body.FlushAsync(token);
+                            if (!flushedFirstChunk)
+                            {
+                                await http.Response.Body.FlushAsync(token);
+                                flushedFirstChunk = true;
+                            }
                         }
                     }
                     finally

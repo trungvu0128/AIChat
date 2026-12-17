@@ -50,7 +50,7 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             }
 
             // Step 4b: Rẽ nhánh trả nhanh Robot/Media (System 1) — lệnh điều khiển nhạc ngắn/rõ chạy tức thì không gọi LLM
-            if (await TryExecuteRobotFastPathAsync(input, selection.RobotPlugin, onDelta, state))
+            if (await TryExecuteRobotFastPathAsync(input, selection.RobotPlugin, onDelta, state, token))
                 return BuildCompletion(state);
 
             // Step 5: Soạn system prompt theo pipeline/shop và nén ngữ cảnh (summary + trừ quota token cho tool/ảnh)
@@ -168,13 +168,15 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
         TurnInput input,
         RobotPlugin? robotPlugin,
         Func<string, Task> onDelta,
-        ReplyState state)
+        ReplyState state,
+        CancellationToken token)
     {
         if (input.Image is not null || robotPlugin is null)
             return false;
         if (!RobotCommandFastPath.TryMatch(input.Turns[^1].Text, out var command))
             return false;
 
+        string replyMessage = command.ReplyMessage;
         switch (command.Action)
         {
             case RobotFastAction.StopMedia:
@@ -189,12 +191,39 @@ public sealed class ChatReplyService(ChatContext context, IChatClient client, IL
             case RobotFastAction.NextTrack:
                 await robotPlugin.NextTrackAsync();
                 break;
+            case RobotFastAction.PrevTrack:
+                await robotPlugin.PrevTrackAsync();
+                break;
+            case RobotFastAction.PlayMusic:
+                if (string.IsNullOrWhiteSpace(command.Query))
+                    return false;
+                var playResult = await robotPlugin.PlayMusicAsync(command.Query, cancellationToken: token);
+                string? videoId = playResult.TryGetProperty("videoId", out var vidEl) && vidEl.ValueKind == JsonValueKind.String
+                    ? vidEl.GetString()
+                    : null;
+                string title = playResult.TryGetProperty("title", out var titleEl) && titleEl.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(titleEl.GetString())
+                    ? titleEl.GetString()!
+                    : command.Query;
+                if (!string.IsNullOrWhiteSpace(videoId))
+                {
+                    replyMessage = command.IsEnglish
+                        ? $"Playing “{title}” now."
+                        : $"Đang mở “{title}” cho bạn nhé.";
+                }
+                else
+                {
+                    replyMessage = command.IsEnglish
+                        ? $"I couldn't find a direct stream for “{command.Query}” on YouTube right now."
+                        : $"Mình chưa tìm thấy luồng phát trực tiếp cho “{command.Query}” trên YouTube, bạn thử bấm mở YouTube hoặc nói rõ tên bài hơn nhé.";
+                }
+                break;
             default:
                 return false;
         }
 
-        await onDelta(command.ReplyMessage);
-        state.ReplyText.Append(command.ReplyMessage);
+        await onDelta(replyMessage);
+        state.ReplyText.Append(replyMessage);
         return true;
     }
 

@@ -13,6 +13,7 @@ import {
   logoutAdmin,
   normalizeSettings,
   patchPersistedChat,
+  prefetchYouTubeAudio,
   savePersistedChat,
   streamReply,
   stripMarkdownForSpeech,
@@ -47,6 +48,7 @@ import {
   playRecordingCue,
   recordUserMusicVolume,
   saveReminders,
+  syncMusicMediaSession,
   unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
@@ -283,11 +285,11 @@ function App() {
   const [chatMusicNote, setChatMusicNote] = useState("");
   const [chatMusicState, setChatMusicState] = useState("loading");
   const [chatMusicTime, setChatMusicTime] = useState({ current: 0, duration: 0 });
-  const [chatPendingMusic, setChatPendingMusic] = useState(null);
   const [chatReminders, setChatReminders] = useState(() => loadSavedReminders());
   const [chatReminderNow, setChatReminderNow] = useState(() => Date.now());
   const [chatReminderAlert, setChatReminderAlert] = useState(null);
-  const pendingChatMusicRef = useRef(null);
+  const chatMusicQueueRef = useRef([]);
+  const chatMusicIndexRef = useRef(0);
   const chatMusicRetryRef = useRef({ videoId: "", attempts: 0 });
   const chatMusicAutoSkipRef = useRef(0);
   const chatMusicRetryTimerRef = useRef(null);
@@ -504,6 +506,21 @@ function App() {
     if (!el || !chatMusic) return;
     applyMusicDucking(el, chatMusicDuckRatio, chatMusicBaseVolRef.current);
   }, [chatMusicDuckRatio, chatMusic]);
+
+  useEffect(() => {
+    if (activeView === "robot") return;
+    syncMusicMediaSession({
+      track: chatMusic,
+      state: chatMusicState,
+      hasPrev: chatMusicIndex > 0,
+      hasNext: chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length,
+      onPlay: () => { chatAudioPlayerRef.current?.play()?.catch(() => {}); },
+      onPause: () => { chatAudioPlayerRef.current?.pause(); },
+      onPrev: playPrevChatTrack,
+      onNext: playNextChatTrack,
+      onStop: stopChatMusic
+    });
+  }, [activeView, chatMusic, chatMusicState, chatMusicIndex, chatMusicQueue]);
 
   useEffect(() => {
     if (activeView !== "playground") return undefined;
@@ -812,8 +829,8 @@ function App() {
           if (act.type === "play_music") {
             const parsed = parseMusicAction(p);
             chatMusicAutoSkipRef.current = 0;
-            pendingChatMusicRef.current = null;
-            setChatPendingMusic(null);
+            chatMusicQueueRef.current = parsed.queue;
+            chatMusicIndexRef.current = 0;
             setChatMusicQueue(parsed.queue);
             setChatMusicIndex(0);
             setChatMusicNote("");
@@ -824,6 +841,8 @@ function App() {
             chatAudioPlayerRef.current?.play()?.catch(() => {});
           } else if (act.type === "next_track") {
             playNextChatTrack();
+          } else if (act.type === "prev_track") {
+            playPrevChatTrack();
           } else if (act.type === "stop_media") {
             stopChatMusic();
           } else if (act.type === "set_reminder") {
@@ -891,8 +910,8 @@ function App() {
   function stopChatMusic() {
     clearTimeout(chatMusicRetryTimerRef.current);
     chatMusicRetryTimerRef.current = null;
-    pendingChatMusicRef.current = null;
-    setChatPendingMusic(null);
+    chatMusicQueueRef.current = [];
+    chatMusicIndexRef.current = 0;
     setChatMusic(null);
     setChatMusicQueue([]);
     setChatMusicIndex(0);
@@ -900,15 +919,41 @@ function App() {
   }
 
   function playNextChatTrack() {
-    if (chatMusicQueue.length === 0) return;
-    const nextIdx = chatMusicIndex + 1;
-    if (nextIdx >= chatMusicQueue.length) {
+    const queue = chatMusicQueueRef.current;
+    if (queue.length === 0) return;
+    const nextIdx = chatMusicIndexRef.current + 1;
+    if (nextIdx >= queue.length) {
       setChatMusicNote("Đã phát hết danh sách nhạc.");
       return;
     }
+    chatMusicIndexRef.current = nextIdx;
     setChatMusicIndex(nextIdx);
     setChatMusicNote("");
-    setChatMusic(chatMusicQueue[nextIdx]);
+    setChatMusic(queue[nextIdx]);
+  }
+
+  function playPrevChatTrack() {
+    const queue = chatMusicQueueRef.current;
+    if (queue.length === 0) return;
+    const prevIdx = chatMusicIndexRef.current - 1;
+    if (prevIdx < 0) {
+      const el = chatAudioPlayerRef.current;
+      if (el && Number.isFinite(el.currentTime)) {
+        el.currentTime = 0;
+        el.play?.().catch(() => {});
+      }
+      return;
+    }
+    chatMusicIndexRef.current = prevIdx;
+    setChatMusicIndex(prevIdx);
+    setChatMusicNote("");
+    setChatMusic(queue[prevIdx]);
+  }
+
+  function prefetchNextChatTrack() {
+    const queue = chatMusicQueueRef.current;
+    const nextTrack = queue[chatMusicIndexRef.current + 1];
+    if (nextTrack?.videoId) prefetchYouTubeAudio(nextTrack.videoId);
   }
 
   async function toggleRecording() {
@@ -1140,15 +1185,6 @@ function App() {
           setVoicePhase("listening");
           updateSession(targetSession, { status: "Đang lắng nghe… Nói để trò chuyện" });
         }
-        if (pendingChatMusicRef.current) {
-          const { track, queue } = pendingChatMusicRef.current;
-          setChatMusicQueue(queue);
-          setChatMusicIndex(0);
-          setChatMusicNote("");
-          setChatMusic(track);
-          pendingChatMusicRef.current = null;
-          setChatPendingMusic(null);
-        }
       }
     }
   }
@@ -1203,15 +1239,6 @@ function App() {
       voicePlayerRef.current.volume = 1;
     }
     interruptVoiceReply();
-    if (pendingChatMusicRef.current) {
-      const { track, queue } = pendingChatMusicRef.current;
-      setChatMusicQueue(queue);
-      setChatMusicIndex(0);
-      setChatMusicNote("");
-      setChatMusic(track);
-      pendingChatMusicRef.current = null;
-      setChatPendingMusic(null);
-    }
     const el = chatAudioPlayerRef.current;
     if (el) {
       applyMusicDucking(el, 1, chatMusicBaseVolRef.current);
@@ -1620,6 +1647,11 @@ function App() {
                 <span className="panel-muted">🔉 Nhạc nhỏ ({Math.round(chatMusicDuckRatio * 100)}%)</span>
               )}
               <div className="chat-music-actions">
+                {chatMusicIndex > 0 && (
+                  <button type="button" className="chip" onClick={playPrevChatTrack}>
+                    ⏮ Bài trước
+                  </button>
+                )}
                 {chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length && (
                   <button type="button" className="chip" onClick={playNextChatTrack}>
                     Bài sau ⏭
@@ -1671,6 +1703,7 @@ function App() {
               if (e.currentTarget.dataset.musicActive !== "1") return;
               setChatMusicState("playing");
               applyMusicDucking(e.currentTarget, chatMusicDuckRatioRef.current, chatMusicBaseVolRef.current);
+              prefetchNextChatTrack();
             }}
             onLoadedMetadata={e => {
               if (e.currentTarget.dataset.musicActive !== "1") return;
@@ -1727,12 +1760,14 @@ function App() {
                 }, 600);
                 return;
               }
-              if (chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length && chatMusicAutoSkipRef.current < 2) {
+              const queue = chatMusicQueueRef.current;
+              if (queue.length > 1 && chatMusicIndexRef.current + 1 < queue.length && chatMusicAutoSkipRef.current < 2) {
                 chatMusicAutoSkipRef.current += 1;
-                const nextIdx = chatMusicIndex + 1;
+                const nextIdx = chatMusicIndexRef.current + 1;
+                chatMusicIndexRef.current = nextIdx;
                 setChatMusicIndex(nextIdx);
                 setChatMusicNote("Bài trước lỗi nguồn, đang chuyển sang bản khác…");
-                setChatMusic(chatMusicQueue[nextIdx]);
+                setChatMusic(queue[nextIdx]);
                 return;
               }
               setChatMusicState("error");
@@ -1951,19 +1986,20 @@ function App() {
       }}
       reminderAlert={chatReminderAlert}
       onDismissReminder={() => setChatReminderAlert(null)}
-      music={(chatMusic ?? chatPendingMusic) ? {
-        title: (chatMusic ?? chatPendingMusic).title,
-        state: chatMusic ? chatMusicState : "queued",
+      music={chatMusic ? {
+        title: chatMusic.title,
+        state: chatMusicState,
         index: chatMusicIndex,
-        queueLength: chatMusic ? chatMusicQueue.length : 0,
-        currentTime: chatMusic ? chatMusicTime.current : 0,
-        duration: chatMusic ? chatMusicTime.duration : 0,
+        queueLength: chatMusicQueue.length,
+        currentTime: chatMusicTime.current,
+        duration: chatMusicTime.duration,
         baseVolume: chatMusicBaseVolRef.current,
         duckRatio: chatMusicDuckRatio,
-        note: chatMusic ? chatMusicNote : "",
-        hasAudio: Boolean(chatMusic?.videoId),
-        hasNext: Boolean(chatMusic && chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length),
-        youtubeUrl: chatMusic?.youtubeUrl || "",
+        note: chatMusicNote,
+        hasAudio: Boolean(chatMusic.videoId),
+        hasPrev: chatMusicIndex > 0,
+        hasNext: chatMusicQueue.length > 1 && chatMusicIndex + 1 < chatMusicQueue.length,
+        youtubeUrl: chatMusic.youtubeUrl || "",
         onTogglePlay: () => {
           const el = chatAudioPlayerRef.current;
           if (!el) return;
@@ -1986,6 +2022,7 @@ function App() {
           if (el.paused) el.play().catch(() => {});
           else el.pause();
         },
+        onPrev: playPrevChatTrack,
         onNext: playNextChatTrack,
         onStop: stopChatMusic
       } : null}

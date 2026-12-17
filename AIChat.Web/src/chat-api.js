@@ -502,6 +502,24 @@ export function warmupVoiceEngine({ minIntervalMs = 45000, force = false } = {})
   fetch("/api/chat/tts/warmup", { method: "POST" }).catch(() => {});
 }
 
+const prefetchedYouTubeIds = new Map();
+const YOUTUBE_PREFETCH_TTL_MS = 15 * 60 * 1000;
+
+export function prefetchYouTubeAudio(videoId) {
+  const cleanId = typeof videoId === "string" ? videoId.trim() : "";
+  if (!/^[A-Za-z0-9_-]{11}$/.test(cleanId)) return;
+  const now = Date.now();
+  const prevAt = prefetchedYouTubeIds.get(cleanId);
+  if (prevAt && now - prevAt < YOUTUBE_PREFETCH_TTL_MS) return;
+  if (prefetchedYouTubeIds.size >= 100) {
+    for (const [id, at] of prefetchedYouTubeIds) {
+      if (now - at >= YOUTUBE_PREFETCH_TTL_MS) prefetchedYouTubeIds.delete(id);
+    }
+  }
+  prefetchedYouTubeIds.set(cleanId, now);
+  fetch(`/api/robot/youtube-audio/${encodeURIComponent(cleanId)}/prefetch`, { method: "POST" }).catch(() => {});
+}
+
 export async function cloneTtsVoice({ name, file, refText, signal } = {}) {
   const form = new FormData();
   form.append("name", name);

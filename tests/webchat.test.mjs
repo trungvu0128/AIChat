@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   extractReadySpeechChunks,
   inferSpeechLanguage,
+  prefetchYouTubeAudio,
   streamReply,
   streamRobotReply,
   stripMarkdownForSpeech,
@@ -31,7 +32,8 @@ import {
   formatReminderSpeech,
   playRecordingCue,
   recordUserMusicVolume,
-  shouldFinishVoiceTurn
+  shouldFinishVoiceTurn,
+  syncMusicMediaSession
 } from "../AIChat.Web/src/robot-helpers.js";
 import {
   FULL_DUPLEX_MIC_CONSTRAINTS,
@@ -180,7 +182,7 @@ before(async () => {
       return invoke(res, payload, "ReadCatalog", { excludeTitles: ["Coastal walk", "Forest hike"], showImages: true });
     if (question === "tin tức AI mới nhất")
       return invoke(res, payload, "Web-SearchWeb", { query: "AI news", maxResults: 3, searchType: "news" });
-    if (question === "mở nhạc chill")
+    if (question === "Hôm nay hơi mệt, bật chút nhạc chill nhé")
       return invoke(res, payload, "Robot-PlayMusic", { query: "lofi chill", mood: "chill" });
     stream(res, { content: "Một câu trả lời bình thường." });
   });
@@ -679,7 +681,7 @@ test("/api/robot/chat isolates robot tools from sales catalog and emits structur
   const res = await fetch(url + "/api/robot/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages: [user("mở nhạc chill")] })
+    body: JSON.stringify({ messages: [user("Hôm nay hơi mệt, bật chút nhạc chill nhé")] })
   });
   assert.equal(res.status, 200);
   const events = (await res.text()).trim().split("\n").map(line => JSON.parse(line));
@@ -694,6 +696,7 @@ test("/api/robot/chat isolates robot tools from sales catalog and emits structur
   const firstCall = calls[countBefore];
   const toolNames = (firstCall.tools ?? []).map(t => t.function?.name);
   assert.ok(toolNames.includes("Robot-PlayMusic"));
+  assert.ok(toolNames.includes("Robot-PrevTrack"));
   assert.ok(!toolNames.some(name => name?.startsWith("Catalog-")));
   assert.match(firstCall.messages[0].content, /<domain_robot>/);
   assert.doesNotMatch(firstCall.messages[0].content, /<domain_catalog>/);
@@ -722,6 +725,33 @@ test("/api/robot/chat executes short media commands via System 1 fast-path witho
   const nextEvents = (await nextRes.text()).trim().split("\n").map(line => JSON.parse(line));
   assert.equal(nextEvents.at(-1).actions?.[0]?.type, "next_track");
   assert.equal(calls.length, countBefore, "Short next-track command must bypass LLM completely.");
+
+  const prevRes = await fetch(url + "/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("Quay lại bài trước giúp mình")] })
+  });
+  assert.equal(prevRes.status, 200);
+  const prevEvents = (await prevRes.text()).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(prevEvents.at(-1).actions?.[0]?.type, "prev_track");
+  assert.equal(calls.length, countBefore, "Short prev-track command must bypass LLM completely.");
+
+  const playRes = await fetch(url + "/api/robot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [user("Mở nhạc chill")] })
+  });
+  assert.equal(playRes.status, 200);
+  const playEvents = (await playRes.text()).trim().split("\n").map(line => JSON.parse(line));
+  const playDone = playEvents.at(-1);
+  assert.equal(playDone.actions?.[0]?.type, "play_music");
+  assert.equal(playDone.actions?.[0]?.parameters?.query, "nhạc chill");
+  assert.equal(calls.length, countBefore, "Direct play-music command must bypass LLM completely.");
+
+  const prefetchRes = await fetch(url + "/api/robot/youtube-audio/VOD12345678/prefetch", { method: "POST" });
+  assert.equal(prefetchRes.status, 202);
+  const badPrefetch = await fetch(url + "/api/robot/youtube-audio/bad/prefetch", { method: "POST" });
+  assert.equal(badPrefetch.status, 400);
 });
 test("/api/robot/chat supports optional Web Search and streamRobotReply forwards useWebSearch and sources", async () => {
   const countBefore = calls.length;
@@ -990,6 +1020,26 @@ test("music ducking computes layered ratios, updates element volume directly, an
 
   applyMusicDucking(el, MUSIC_DUCK_RECORDING, baseRef.current);
   assert.ok(Math.abs(el.volume - 0.5 * MUSIC_DUCK_RECORDING) < 1e-9);
+
+  // MediaSession and YouTube prefetch helpers must be safe no-ops / deduplicated in non-browser and browser contexts
+  syncMusicMediaSession({ track: { videoId: "VOD12345678", title: "Test Song" }, state: "playing", hasPrev: true, hasNext: true });
+  syncMusicMediaSession();
+  const prevFetch = globalThis.fetch;
+  const prefetched = [];
+  globalThis.fetch = async (reqUrl, opts) => {
+    prefetched.push({ reqUrl, method: opts?.method });
+    return { ok: true };
+  };
+  try {
+    prefetchYouTubeAudio("invalid");
+    prefetchYouTubeAudio("VOD12345678");
+    prefetchYouTubeAudio("VOD12345678");
+    assert.equal(prefetched.length, 1);
+    assert.equal(prefetched[0].reqUrl, "/api/robot/youtube-audio/VOD12345678/prefetch");
+    assert.equal(prefetched[0].method, "POST");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
 test("bilingual speech helpers detect EN/VI cleanly, split sentences safely, and format reminder speech", () => {
   assert.equal(inferSpeechLanguage("Bitcoin is trading around forty seven thousand dollars today.", "vi"), "en");

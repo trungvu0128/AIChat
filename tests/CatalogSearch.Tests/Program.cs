@@ -576,7 +576,26 @@ Check(parsedYtNa is not null && parsedYtNa.Url == "https://example.com/audio.m4a
     "ParseYtDlpOutput must ignore plain NA User-Agent and return URL.");
 Check(YouTubeSearchClient.ParseYtDlpOutput("NA\nnot-a-url\n") is null,
     "ParseYtDlpOutput must return null when no HTTP(S) URL is present.");
-Console.WriteLine("YouTube yt-dlp output parser passed.");
+Check(YouTubeSearchClient.ParseYtDlpOutput("NA\nhttps://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8\n") is null
+    && YouTubeSearchClient.ParseYtDlpOutput("NA\nhttps://example.com/live/stream.m3u8\n") is null,
+    "ParseYtDlpOutput must reject HLS .m3u8 manifest URLs that HTMLAudioElement cannot play.");
+
+var ytSearchHtml = """
+<script>var ytInitialData = {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[
+{"videoRenderer":{"videoId":"LIVE1234567","title":{"runs":[{"text":"Lofi Girl Live 24/7"}]},"badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_LIVE_NOW","label":"LIVE"}}]}},
+{"videoRenderer":{"videoId":"UPCM1234567","title":{"runs":[{"text":"Upcoming Premiere"}]},"upcomingEventData":{"startTime":"1800000000"}}},
+{"videoRenderer":{"videoId":"VOD12345678","title":{"runs":[{"text":"Nơi Này Có Anh - Sơn Tùng M-TP"}]},"lengthText":{"simpleText":"4:20"}}},
+{"videoRenderer":{"videoId":"VOD87654321","title":{"simpleText":"Lạc Trôi Official MV"},"lengthText":{"simpleText":"3:55"}}}
+]}}]}}}}};</script>
+""";
+var parsedSearch = YouTubeSearchClient.ParseSearchResults(ytSearchHtml, "fallback", 5);
+Check(parsedSearch.Count == 2
+    && parsedSearch[0].VideoId == "VOD12345678"
+    && parsedSearch[0].Title == "Nơi Này Có Anh - Sơn Tùng M-TP"
+    && parsedSearch[1].VideoId == "VOD87654321"
+    && parsedSearch[1].Title == "Lạc Trôi Official MV",
+    "YouTubeSearchClient.ParseSearchResults must skip live streams and premieres and keep playable VOD videos.");
+Console.WriteLine("YouTube yt-dlp output parser and search live-filter passed.");
 
 Check(RobotCommandFastPath.TryMatch("Dừng nhạc giúp mình nhé", out var stopCmd) && stopCmd.Action == RobotFastAction.StopMedia,
     "RobotCommandFastPath must match polite Vietnamese stop music commands.");
@@ -586,10 +605,33 @@ Check(RobotCommandFastPath.TryMatch("phát tiếp nhạc đi", out var resumeCmd
     "RobotCommandFastPath must match resume commands.");
 Check(RobotCommandFastPath.TryMatch("Robot ơi qua bài nhé", out var nextCmd) && nextCmd.Action == RobotFastAction.NextTrack,
     "RobotCommandFastPath must match next track commands with wake filler.");
+Check(RobotCommandFastPath.TryMatch("Quay lại bài trước giúp mình nhé", out var prevCmd) && prevCmd.Action == RobotFastAction.PrevTrack,
+    "RobotCommandFastPath must match previous track commands.");
+Check(RobotCommandFastPath.TryMatch("Mở nhạc Sơn Tùng", out var playArtistCmd)
+    && playArtistCmd.Action == RobotFastAction.PlayMusic
+    && playArtistCmd.Query == "nhạc Sơn Tùng"
+    && !playArtistCmd.IsEnglish,
+    "RobotCommandFastPath must match direct Vietnamese play-music commands and preserve diacritics.");
+Check(RobotCommandFastPath.TryMatch("Robot ơi phát bài Nơi này có anh giúp mình nhé", out var playSongCmd)
+    && playSongCmd.Action == RobotFastAction.PlayMusic
+    && playSongCmd.Query == "Nơi này có anh",
+    "RobotCommandFastPath must extract clean song title after polite wake and trailing fillers.");
+Check(RobotCommandFastPath.TryMatch("Mở nhạc không lời", out var playInstCmd)
+    && playInstCmd.Action == RobotFastAction.PlayMusic
+    && playInstCmd.Query == "nhạc không lời",
+    "RobotCommandFastPath must allow 'không lời' inside music queries.");
+Check(RobotCommandFastPath.TryMatch("Play song Shape of You please", out var playEnCmd)
+    && playEnCmd.Action == RobotFastAction.PlayMusic
+    && playEnCmd.Query == "Shape of You"
+    && playEnCmd.IsEnglish,
+    "RobotCommandFastPath must match English play-song commands.");
 Check(!RobotCommandFastPath.TryMatch("Dừng nhạc rồi tìm tin tức AI hôm nay", out _)
     && !RobotCommandFastPath.TryMatch("Nếu ồn quá thì tạm dừng nhé", out _)
-    && !RobotCommandFastPath.TryMatch("Mở nhạc Sơn Tùng", out _),
-    "RobotCommandFastPath must ignore compound, conditional, or play-query commands so LLM handles them.");
+    && !RobotCommandFastPath.TryMatch("Mở nhạc gì hay cho buổi sáng?", out _)
+    && !RobotCommandFastPath.TryMatch("Đừng mở nhạc nữa", out _)
+    && !RobotCommandFastPath.TryMatch("Mở nhạc đi", out _)
+    && !RobotCommandFastPath.TryMatch("Tôi thích nghe nhạc Sơn Tùng", out _),
+    "RobotCommandFastPath must ignore compound, conditional, interrogative, negative, or vague commands so LLM handles them.");
 Console.WriteLine("Robot media fast-path (System 1) passed.");
 
 var lampLow = new CatalogItem

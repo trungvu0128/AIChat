@@ -25,6 +25,7 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
             AIFunctionFactory.Create(PauseMusicAsync, "Robot-PauseMusic"),
             AIFunctionFactory.Create(ResumeMusicAsync, "Robot-ResumeMusic"),
             AIFunctionFactory.Create(NextTrackAsync, "Robot-NextTrack"),
+            AIFunctionFactory.Create(PrevTrackAsync, "Robot-PrevTrack"),
             AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
             AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
         ]
@@ -33,6 +34,7 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
             AIFunctionFactory.Create(PauseMusicAsync, "Robot-PauseMusic"),
             AIFunctionFactory.Create(ResumeMusicAsync, "Robot-ResumeMusic"),
             AIFunctionFactory.Create(NextTrackAsync, "Robot-NextTrack"),
+            AIFunctionFactory.Create(PrevTrackAsync, "Robot-PrevTrack"),
             AIFunctionFactory.Create(StopMediaAsync, "Robot-StopMedia"),
             AIFunctionFactory.Create(SetExpression, "Robot-SetExpression"),
             AIFunctionFactory.Create(SetReminder, "Robot-SetReminder")
@@ -139,6 +141,16 @@ public sealed class RobotPlugin(ILogger logger, Func<string, Task>? onStatus = n
 
         actions.Add(new RobotAction("next_track", new Dictionary<string, string?>(StringComparer.Ordinal)));
         return JsonSerializer.SerializeToElement(new { status = "queued", action = "next_track" }, JsonSerializerOptions.Web);
+    }
+
+    [Description("Go back to the previous song in the current music queue.")]
+    public async Task<JsonElement> PrevTrackAsync()
+    {
+        if (onStatus is not null)
+            await onStatus("Đang quay lại bài trước…");
+
+        actions.Add(new RobotAction("prev_track", new Dictionary<string, string?>(StringComparer.Ordinal)));
+        return JsonSerializer.SerializeToElement(new { status = "queued", action = "prev_track" }, JsonSerializerOptions.Web);
     }
 
     [Description("Stop or pause currently playing music or media on the robot.")]

@@ -22,9 +22,12 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
     private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan YtDlpTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan AudioUrlCacheTtl = TimeSpan.FromMinutes(20);
+    private const int MaxAudioUrlCacheEntries = 200;
+    private const int MaxConcurrentYtDlpProcesses = 3;
 
     private readonly ConcurrentDictionary<string, (YouTubeAudioStreamInfo Info, DateTimeOffset ExpiresAt)> audioUrlCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task<YouTubeAudioStreamInfo?>> inflightResolutions = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim ytDlpGate = new(MaxConcurrentYtDlpProcesses, MaxConcurrentYtDlpProcesses);
 
     public async Task<YouTubeVideoMatch?> SearchFirstAsync(string query, CancellationToken cancellationToken = default)
     {
@@ -55,42 +58,232 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
             string html = await response.Content.ReadAsStringAsync(linked.Token);
             if (string.IsNullOrWhiteSpace(html)) return [];
 
-            var results = new List<YouTubeVideoMatch>(maxCount);
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-
-            foreach (Match match in VideoRendererRegex().Matches(html))
-            {
-                string vid = match.Groups[1].Value;
-                if (!seen.Add(vid)) continue;
-                string title = CatalogData.Clean(DecodeJsonString(match.Groups[2].Value)) ?? cleanQuery;
-                results.Add(new YouTubeVideoMatch(
-                    vid,
-                    title,
-                    $"https://www.youtube.com/watch?v={vid}",
-                    $"https://www.youtube.com/embed/{vid}?autoplay=1&rel=0&enablejsapi=1"));
-                if (results.Count >= maxCount) break;
-            }
-
-            if (results.Count == 0)
-            {
-                var fallbackMatch = VideoIdFallbackRegex().Match(html);
-                if (fallbackMatch.Success)
-                {
-                    string vid = fallbackMatch.Groups[1].Value;
-                    results.Add(new YouTubeVideoMatch(
-                        vid,
-                        cleanQuery,
-                        $"https://www.youtube.com/watch?v={vid}",
-                        $"https://www.youtube.com/embed/{vid}?autoplay=1&rel=0&enablejsapi=1"));
-                }
-            }
-
-            return results;
+            return ParseSearchResults(html, cleanQuery, maxCount);
         }
         catch
         {
             return [];
         }
+    }
+
+    internal static IReadOnlyList<YouTubeVideoMatch> ParseSearchResults(string html, string fallbackTitle, int maxCount)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return [];
+        int limit = Math.Clamp(maxCount, 1, 8);
+        var results = new List<YouTubeVideoMatch>(limit);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        string? initialDataJson = ExtractYtInitialDataJson(html);
+        if (!string.IsNullOrWhiteSpace(initialDataJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(initialDataJson);
+                CollectVideoMatches(doc.RootElement, fallbackTitle, limit, seen, results);
+            }
+            catch (JsonException)
+            {
+                /* Fall back to regex parsing when ytInitialData layout changes. */
+            }
+        }
+
+        if (results.Count == 0)
+        {
+            foreach (Match match in VideoRendererRegex().Matches(html))
+            {
+                string vid = match.Groups[1].Value;
+                if (!seen.Add(vid)) continue;
+                string title = CatalogData.Clean(DecodeJsonString(match.Groups[2].Value)) ?? fallbackTitle;
+                results.Add(CreateVideoMatch(vid, title));
+                if (results.Count >= limit) break;
+            }
+        }
+
+        if (results.Count == 0)
+        {
+            var fallbackMatch = VideoIdFallbackRegex().Match(html);
+            if (fallbackMatch.Success)
+            {
+                results.Add(CreateVideoMatch(fallbackMatch.Groups[1].Value, fallbackTitle));
+            }
+        }
+
+        return results;
+    }
+
+    private static YouTubeVideoMatch CreateVideoMatch(string videoId, string title) =>
+        new(
+            videoId,
+            title,
+            $"https://www.youtube.com/watch?v={videoId}",
+            $"https://www.youtube.com/embed/{videoId}?autoplay=1&rel=0&enablejsapi=1");
+
+    private static string? ExtractYtInitialDataJson(string html)
+    {
+        foreach (string marker in new[] { "var ytInitialData =", "window[\"ytInitialData\"] =", "ytInitialData =" })
+        {
+            int idx = html.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0) continue;
+
+            int braceStart = html.IndexOf('{', idx + marker.Length);
+            if (braceStart < 0 || braceStart - (idx + marker.Length) > 32) continue;
+
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = braceStart; i < html.Length; i++)
+            {
+                char ch = html[i];
+                if (inString)
+                {
+                    if (escaped) escaped = false;
+                    else if (ch == '\\') escaped = true;
+                    else if (ch == '"') inString = false;
+                    continue;
+                }
+
+                if (ch == '"')
+                {
+                    inString = true;
+                }
+                else if (ch == '{')
+                {
+                    depth++;
+                }
+                else if (ch == '}')
+                {
+                    depth--;
+                    if (depth == 0)
+                        return html[braceStart..(i + 1)];
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void CollectVideoMatches(
+        JsonElement element,
+        string fallbackTitle,
+        int limit,
+        HashSet<string> seen,
+        List<YouTubeVideoMatch> results)
+    {
+        if (results.Count >= limit) return;
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in element.EnumerateObject())
+            {
+                if (results.Count >= limit) return;
+                if (prop.NameEquals("videoRenderer") && prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    if (TryReadPlayableVideoRenderer(prop.Value, fallbackTitle, out var match)
+                        && seen.Add(match.VideoId))
+                    {
+                        results.Add(match);
+                    }
+                    continue;
+                }
+
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    CollectVideoMatches(prop.Value, fallbackTitle, limit, seen, results);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                if (results.Count >= limit) return;
+                if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    CollectVideoMatches(item, fallbackTitle, limit, seen, results);
+            }
+        }
+    }
+
+    private static bool TryReadPlayableVideoRenderer(JsonElement renderer, string fallbackTitle, out YouTubeVideoMatch match)
+    {
+        match = null!;
+        if (!renderer.TryGetProperty("videoId", out var vidProp) || vidProp.ValueKind != JsonValueKind.String)
+            return false;
+
+        string vid = vidProp.GetString() ?? "";
+        if (!VideoIdExactRegex().IsMatch(vid))
+            return false;
+
+        if (IsLiveOrUpcomingRenderer(renderer))
+            return false;
+
+        string? title = ReadYouTubeTitle(renderer);
+        match = CreateVideoMatch(vid, CatalogData.Clean(title) ?? fallbackTitle);
+        return true;
+    }
+
+    private static bool IsLiveOrUpcomingRenderer(JsonElement renderer)
+    {
+        if (renderer.TryGetProperty("upcomingEventData", out _))
+            return true;
+
+        if (renderer.TryGetProperty("badges", out var badges) && badges.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var badge in badges.EnumerateArray())
+            {
+                if (!badge.TryGetProperty("metadataBadgeRenderer", out var mbr) || mbr.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (mbr.TryGetProperty("style", out var styleProp)
+                    && styleProp.ValueKind == JsonValueKind.String
+                    && (styleProp.GetString()?.Contains("LIVE", StringComparison.OrdinalIgnoreCase) == true))
+                    return true;
+                if (mbr.TryGetProperty("label", out var labelProp)
+                    && labelProp.ValueKind == JsonValueKind.String)
+                {
+                    string label = labelProp.GetString() ?? "";
+                    if (label.Equals("LIVE", StringComparison.OrdinalIgnoreCase)
+                        || label.Equals("TRỰC TIẾP", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+        }
+
+        if (renderer.TryGetProperty("thumbnailOverlays", out var overlays) && overlays.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var overlay in overlays.EnumerateArray())
+            {
+                if (!overlay.TryGetProperty("thumbnailOverlayTimeStatusRenderer", out var ts) || ts.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (ts.TryGetProperty("style", out var styleProp) && styleProp.ValueKind == JsonValueKind.String)
+                {
+                    string style = styleProp.GetString() ?? "";
+                    if (style.Equals("LIVE", StringComparison.OrdinalIgnoreCase)
+                        || style.Equals("UPCOMING", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+        }
+
+        // Ordinary VOD videos include lengthText; active livestreams and premieres omit it.
+        if (!renderer.TryGetProperty("lengthText", out var lengthProp) || lengthProp.ValueKind != JsonValueKind.Object)
+            return true;
+
+        return false;
+    }
+
+    private static string? ReadYouTubeTitle(JsonElement renderer)
+    {
+        if (!renderer.TryGetProperty("title", out var titleProp) || titleProp.ValueKind != JsonValueKind.Object)
+            return null;
+        if (titleProp.TryGetProperty("simpleText", out var simple) && simple.ValueKind == JsonValueKind.String)
+            return simple.GetString();
+        if (titleProp.TryGetProperty("runs", out var runs) && runs.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var run in runs.EnumerateArray())
+            {
+                if (run.TryGetProperty("text", out var txt) && txt.ValueKind == JsonValueKind.String)
+                    sb.Append(txt.GetString());
+            }
+            if (sb.Length > 0) return sb.ToString();
+        }
+        return null;
     }
 
     public Task<YouTubeAudioStreamInfo?> ResolveAudioStreamAsync(string videoId, CancellationToken cancellationToken = default)
@@ -109,9 +302,17 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
     private async Task<YouTubeAudioStreamInfo?> ResolveCoreAsync(string videoId)
     {
         using var timeoutCts = new CancellationTokenSource(YtDlpTimeout);
+        bool gateAcquired = false;
 
         try
         {
+            await ytDlpGate.WaitAsync(timeoutCts.Token);
+            gateAcquired = true;
+
+            var now = DateTimeOffset.UtcNow;
+            if (audioUrlCache.TryGetValue(videoId, out var cachedAfterWait) && cachedAfterWait.ExpiresAt > now)
+                return cachedAfterWait.Info;
+
             string tempRoot = Path.GetTempPath();
             string cacheDir = Path.Combine(tempRoot, "yt-dlp-cache");
             string denoDir = Environment.GetEnvironmentVariable("DENO_DIR") is { Length: > 0 } existingDeno
@@ -134,7 +335,7 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
             psi.ArgumentList.Add("--cache-dir");
             psi.ArgumentList.Add(cacheDir);
             psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
+            psi.ArgumentList.Add("bestaudio[protocol^=http][protocol!*=m3u8][ext=m4a][abr<=160]/bestaudio[protocol^=http][protocol!*=m3u8][ext=webm][abr<=160]/bestaudio[protocol^=http][protocol!*=m3u8][ext=m4a]/bestaudio[protocol^=http][protocol!*=m3u8][ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]");
 
             string? potUrl = CatalogData.Clean(AppSettings.Get("YouTube:PotUrl", "AICHAT_YTDLP_POT_URL"));
             if (!string.IsNullOrWhiteSpace(potUrl))
@@ -186,7 +387,7 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
                 return null;
             }
 
-            audioUrlCache[videoId] = (info, DateTimeOffset.UtcNow.Add(AudioUrlCacheTtl));
+            CacheAudioUrl(videoId, info);
             return info;
         }
         catch (Exception ex)
@@ -196,8 +397,30 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
         }
         finally
         {
+            if (gateAcquired) ytDlpGate.Release();
             inflightResolutions.TryRemove(videoId, out _);
         }
+    }
+
+    private void CacheAudioUrl(string videoId, YouTubeAudioStreamInfo info)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (audioUrlCache.Count >= MaxAudioUrlCacheEntries)
+        {
+            foreach (var kv in audioUrlCache)
+            {
+                if (kv.Value.ExpiresAt <= now)
+                    audioUrlCache.TryRemove(kv.Key, out _);
+            }
+            if (audioUrlCache.Count >= MaxAudioUrlCacheEntries)
+            {
+                foreach (var oldest in audioUrlCache.OrderBy(kv => kv.Value.ExpiresAt).Take(audioUrlCache.Count - MaxAudioUrlCacheEntries + 1))
+                {
+                    audioUrlCache.TryRemove(oldest.Key, out _);
+                }
+            }
+        }
+        audioUrlCache[videoId] = (info, now.Add(AudioUrlCacheTtl));
     }
 
     private string? ResolveCookiesPath(string tempRoot)
@@ -236,7 +459,7 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
         string? resolvedUrl = lines.FirstOrDefault(line => line.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
             || line.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
 
-        if (string.IsNullOrWhiteSpace(resolvedUrl))
+        if (string.IsNullOrWhiteSpace(resolvedUrl) || IsUnsupportedManifestUrl(resolvedUrl))
             return null;
 
         Dictionary<string, string>? headers = null;
@@ -275,6 +498,10 @@ public sealed partial class YouTubeSearchClient(HttpClient httpClient, ILogger<Y
 
         return new YouTubeAudioStreamInfo(resolvedUrl, userAgent, headers);
     }
+
+    private static bool IsUnsupportedManifestUrl(string url) =>
+        url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)
+        || url.Contains("manifest.googlevideo.com", StringComparison.OrdinalIgnoreCase);
 
     public void InvalidateAudioUrl(string videoId)
     {

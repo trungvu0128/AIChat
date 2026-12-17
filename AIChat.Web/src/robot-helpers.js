@@ -378,6 +378,53 @@ export function parseMusicAction(parameters = {}) {
   return { track: primary, queue };
 }
 
+export function syncMusicMediaSession({
+  track = null,
+  state = "none",
+  hasPrev = false,
+  hasNext = false,
+  onPlay = null,
+  onPause = null,
+  onPrev = null,
+  onNext = null,
+  onStop = null
+} = {}) {
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  const ms = navigator.mediaSession;
+  if (!track) {
+    try {
+      ms.metadata = null;
+      ms.playbackState = "none";
+      for (const action of ["play", "pause", "previoustrack", "nexttrack", "stop"]) {
+        try { ms.setActionHandler(action, null); } catch { /* Ignore unsupported actions. */ }
+      }
+    } catch { /* Ignore MediaSession cleanup errors. */ }
+    return;
+  }
+
+  try {
+    if (typeof window !== "undefined" && typeof window.MediaMetadata === "function") {
+      const artwork = track.videoId
+        ? [{ src: `https://i.ytimg.com/vi/${encodeURIComponent(track.videoId)}/hqdefault.jpg`, sizes: "480x360", type: "image/jpeg" }]
+        : [];
+      ms.metadata = new window.MediaMetadata({
+        title: track.title || "Nhạc YouTube",
+        artist: "Nova AI",
+        artwork
+      });
+    }
+    ms.playbackState = state === "playing" ? "playing" : state === "paused" ? "paused" : "none";
+    const bind = (action, handler) => {
+      try { ms.setActionHandler(action, handler ?? null); } catch { /* Ignore unsupported actions. */ }
+    };
+    bind("play", onPlay);
+    bind("pause", onPause);
+    bind("previoustrack", hasPrev ? onPrev : null);
+    bind("nexttrack", hasNext ? onNext : null);
+    bind("stop", onStop);
+  } catch { /* Ignore MediaSession errors on restricted browsers. */ }
+}
+
 export function isTypingTarget(target) {
   if (!target || !(target instanceof Element)) return false;
   if (target.isContentEditable) return true;

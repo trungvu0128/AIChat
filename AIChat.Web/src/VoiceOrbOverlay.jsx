@@ -321,6 +321,17 @@ export default function VoiceOrbOverlay({
               </div>
             </div>
             <div className="voice-orb-music-actions">
+              {music.hasPrev && music.onPrev && (
+                <button
+                  type="button"
+                  className="voice-orb-music-btn"
+                  aria-label={isEn ? "Previous track" : "Bài trước"}
+                  title={isEn ? "Previous track" : "Bài trước"}
+                  onClick={music.onPrev}
+                >
+                  ⏮
+                </button>
+              )}
               {music.hasAudio && music.onTogglePlay && (
                 <button
                   type="button"

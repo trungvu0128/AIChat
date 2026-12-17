@@ -7,6 +7,7 @@ import {
   fetchAdminUsers,
   fetchShops,
   inferSpeechLanguage,
+  prefetchYouTubeAudio,
   streamRobotReply,
   stripMarkdownForSpeech,
   synthesizeSpeech,
@@ -40,6 +41,7 @@ import {
   saveRobotSttLanguage,
   saveRobotTtsModel,
   saveRobotWebSearch,
+  syncMusicMediaSession,
   unlockMediaElement,
   unlockMusicAudioContext
 } from "./robot-helpers";
@@ -127,7 +129,6 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotMusicNote, setRobotMusicNote] = useState("");
   const [robotMusicState, setRobotMusicState] = useState("loading");
   const [robotMusicTime, setRobotMusicTime] = useState({ current: 0, duration: 0 });
-  const [robotPendingMusic, setRobotPendingMusic] = useState(null);
   const [robotReminders, setRobotReminders] = useState(() => loadSavedReminders());
   const [reminderNow, setReminderNow] = useState(() => Date.now());
   const [reminderAlert, setReminderAlert] = useState(null);
@@ -135,7 +136,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [quickRemLabel, setQuickRemLabel] = useState("");
   const [quickRemMinutes, setQuickRemMinutes] = useState("5");
   const abortRef = useRef(null);
-  const pendingMusicRef = useRef(null);
+  const robotMusicQueueRef = useRef([]);
+  const robotMusicIndexRef = useRef(0);
   const robotMusicRetryRef = useRef({ videoId: "", attempts: 0 });
   const robotMusicAutoSkipRef = useRef(0);
   const robotMusicRetryTimerRef = useRef(null);
@@ -369,9 +371,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           if (enqueueRobotTts(chunk, { detectedLanguage })) queuedAnyTts = true;
         }
       }
-      const willSpeak = queuedAnyTts || robotTtsDrainingRef.current || robotTtsQueueRef.current.length > 0;
-      executeRobotActions(res.actions, { deferMusic: willSpeak });
-      if (!willSpeak) flushPendingMusic();
+      executeRobotActions(res.actions);
     } catch (err) {
       if (err?.name !== "AbortError") {
         setError(err?.message || "Không kết nối được Robot endpoint.");
@@ -382,23 +382,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
   }
 
-  function flushPendingMusic() {
-    if (pendingMusicRef.current) {
-      const { track, queue } = pendingMusicRef.current;
-      setRobotMusicQueue(queue);
-      setRobotMusicIndex(0);
-      setRobotMusicNote("");
-      setRobotMusic(track);
-      pendingMusicRef.current = null;
-      setRobotPendingMusic(null);
-    }
-  }
-
   function stopRobotMusic() {
     clearTimeout(robotMusicRetryTimerRef.current);
     robotMusicRetryTimerRef.current = null;
-    pendingMusicRef.current = null;
-    setRobotPendingMusic(null);
+    robotMusicQueueRef.current = [];
+    robotMusicIndexRef.current = 0;
     setRobotMusic(null);
     setRobotMusicQueue([]);
     setRobotMusicIndex(0);
@@ -406,15 +394,41 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   }
 
   function playNextRobotTrack() {
-    if (robotMusicQueue.length === 0) return;
-    const nextIdx = robotMusicIndex + 1;
-    if (nextIdx >= robotMusicQueue.length) {
+    const queue = robotMusicQueueRef.current;
+    if (queue.length === 0) return;
+    const nextIdx = robotMusicIndexRef.current + 1;
+    if (nextIdx >= queue.length) {
       setRobotMusicNote("Đã phát hết danh sách nhạc.");
       return;
     }
+    robotMusicIndexRef.current = nextIdx;
     setRobotMusicIndex(nextIdx);
     setRobotMusicNote("");
-    setRobotMusic(robotMusicQueue[nextIdx]);
+    setRobotMusic(queue[nextIdx]);
+  }
+
+  function playPrevRobotTrack() {
+    const queue = robotMusicQueueRef.current;
+    if (queue.length === 0) return;
+    const prevIdx = robotMusicIndexRef.current - 1;
+    if (prevIdx < 0) {
+      const el = robotAudioPlayerRef.current;
+      if (el && Number.isFinite(el.currentTime)) {
+        el.currentTime = 0;
+        el.play?.().catch(() => {});
+      }
+      return;
+    }
+    robotMusicIndexRef.current = prevIdx;
+    setRobotMusicIndex(prevIdx);
+    setRobotMusicNote("");
+    setRobotMusic(queue[prevIdx]);
+  }
+
+  function prefetchNextRobotTrack() {
+    const queue = robotMusicQueueRef.current;
+    const nextTrack = queue[robotMusicIndexRef.current + 1];
+    if (nextTrack?.videoId) prefetchYouTubeAudio(nextTrack.videoId);
   }
 
   function addRobotReminder(label, totalSeconds) {
@@ -434,8 +448,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       if (act.type === "play_music") {
         const parsed = parseMusicAction(p);
         robotMusicAutoSkipRef.current = 0;
-        pendingMusicRef.current = null;
-        setRobotPendingMusic(null);
+        robotMusicQueueRef.current = parsed.queue;
+        robotMusicIndexRef.current = 0;
         setRobotMusicQueue(parsed.queue);
         setRobotMusicIndex(0);
         setRobotMusicNote("");
@@ -446,6 +460,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         robotAudioPlayerRef.current?.play()?.catch(() => {});
       } else if (act.type === "next_track") {
         playNextRobotTrack();
+      } else if (act.type === "prev_track") {
+        playPrevRobotTrack();
       } else if (act.type === "stop_media") {
         stopRobotMusic();
       } else if (act.type === "set_reminder") {
@@ -608,9 +624,6 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoicePhase("listening");
           setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
         }
-        if (!abortRef.current && robotTtsQueueRef.current.length === 0) {
-          flushPendingMusic();
-        }
       }
     }
   }
@@ -638,11 +651,9 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   function playRobotSpeech(text, { detectedLanguage } = {}) {
     stopRobotSpeech();
     const { chunks } = extractReadySpeechChunks(text, 0, { flush: true });
-    let queued = false;
     for (const chunk of chunks) {
-      if (enqueueRobotTts(chunk, { detectedLanguage })) queued = true;
+      enqueueRobotTts(chunk, { detectedLanguage });
     }
-    if (!queued) flushPendingMusic();
   }
 
   function stopRobotVoiceMode() {
@@ -679,7 +690,6 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
     stopRobotSpeech();
     abortRef.current?.abort();
-    flushPendingMusic();
     const el = robotAudioPlayerRef.current;
     if (el) {
       applyMusicDucking(el, 1, robotMusicBaseVolRef.current);
@@ -751,11 +761,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }
       }
       const willSpeak = queuedAnyTts || robotTtsDrainingRef.current || robotTtsQueueRef.current.length > 0;
-      executeRobotActions(res.actions, { deferMusic: willSpeak });
+      executeRobotActions(res.actions);
       if (!willSpeak) {
         setRobotVoicePhase("listening");
         setRobotVoiceStatus("Đang lắng nghe… Nói để trò chuyện");
-        flushPendingMusic();
       }
     } catch (err) {
       if (err?.name !== "AbortError" && robotVoiceRef.current) {
@@ -764,9 +773,6 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
-      if (!robotTtsDrainingRef.current && robotTtsQueueRef.current.length === 0) {
-        flushPendingMusic();
-      }
     }
   }
 
@@ -998,6 +1004,22 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     if (!el || !robotMusic) return;
     applyMusicDucking(el, robotMusicDuckRatio, robotMusicBaseVolRef.current);
   }, [robotMusicDuckRatio, robotMusic]);
+
+  useEffect(() => {
+    syncMusicMediaSession({
+      track: robotMusic,
+      state: robotMusicState,
+      hasPrev: robotMusicIndex > 0,
+      hasNext: robotMusicQueue.length > 1 && robotMusicIndex + 1 < robotMusicQueue.length,
+      onPlay: () => { robotAudioPlayerRef.current?.play()?.catch(() => {}); },
+      onPause: () => { robotAudioPlayerRef.current?.pause(); },
+      onPrev: playPrevRobotTrack,
+      onNext: playNextRobotTrack,
+      onStop: stopRobotMusic
+    });
+  }, [robotMusic, robotMusicState, robotMusicIndex, robotMusicQueue]);
+
+  useEffect(() => () => syncMusicMediaSession(), []);
 
   useEffect(() => {
     const onKeyDown = e => {
@@ -1300,6 +1322,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                     )}
                   </div>
                   <div className="panel-actions">
+                    {robotMusicIndex > 0 && (
+                      <button type="button" className="chip" onClick={playPrevRobotTrack}>
+                        ⏮ Bài trước
+                      </button>
+                    )}
                     {robotMusicQueue.length > 1 && robotMusicIndex + 1 < robotMusicQueue.length && (
                       <button type="button" className="chip" onClick={playNextRobotTrack}>
                         Bài sau ⏭
@@ -1351,6 +1378,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   if (e.currentTarget.dataset.musicActive !== "1") return;
                   setRobotMusicState("playing");
                   applyMusicDucking(e.currentTarget, robotMusicDuckRatioRef.current, robotMusicBaseVolRef.current);
+                  prefetchNextRobotTrack();
                 }}
                 onLoadedMetadata={e => {
                   if (e.currentTarget.dataset.musicActive !== "1") return;
@@ -1407,12 +1435,14 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                     }, 600);
                     return;
                   }
-                  if (robotMusicQueue.length > 1 && robotMusicIndex + 1 < robotMusicQueue.length && robotMusicAutoSkipRef.current < 2) {
+                  const queue = robotMusicQueueRef.current;
+                  if (queue.length > 1 && robotMusicIndexRef.current + 1 < queue.length && robotMusicAutoSkipRef.current < 2) {
                     robotMusicAutoSkipRef.current += 1;
-                    const nextIdx = robotMusicIndex + 1;
+                    const nextIdx = robotMusicIndexRef.current + 1;
+                    robotMusicIndexRef.current = nextIdx;
                     setRobotMusicIndex(nextIdx);
                     setRobotMusicNote("Bài trước lỗi nguồn, đang chuyển sang bản khác…");
-                    setRobotMusic(robotMusicQueue[nextIdx]);
+                    setRobotMusic(queue[nextIdx]);
                     return;
                   }
                   setRobotMusicState("error");
@@ -1729,19 +1759,20 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         }}
         reminderAlert={reminderAlert}
         onDismissReminder={() => setReminderAlert(null)}
-        music={(robotMusic ?? robotPendingMusic) ? {
-          title: (robotMusic ?? robotPendingMusic).title,
-          state: robotMusic ? robotMusicState : "queued",
+        music={robotMusic ? {
+          title: robotMusic.title,
+          state: robotMusicState,
           index: robotMusicIndex,
-          queueLength: robotMusic ? robotMusicQueue.length : 0,
-          currentTime: robotMusic ? robotMusicTime.current : 0,
-          duration: robotMusic ? robotMusicTime.duration : 0,
+          queueLength: robotMusicQueue.length,
+          currentTime: robotMusicTime.current,
+          duration: robotMusicTime.duration,
           baseVolume: robotMusicBaseVolRef.current,
           duckRatio: robotMusicDuckRatio,
-          note: robotMusic ? robotMusicNote : "",
-          hasAudio: Boolean(robotMusic?.videoId),
-          hasNext: Boolean(robotMusic && robotMusicQueue.length > 1 && robotMusicIndex + 1 < robotMusicQueue.length),
-          youtubeUrl: robotMusic?.youtubeUrl || "",
+          note: robotMusicNote,
+          hasAudio: Boolean(robotMusic.videoId),
+          hasPrev: robotMusicIndex > 0,
+          hasNext: robotMusicQueue.length > 1 && robotMusicIndex + 1 < robotMusicQueue.length,
+          youtubeUrl: robotMusic.youtubeUrl || "",
           onTogglePlay: () => {
             const el = robotAudioPlayerRef.current;
             if (!el) return;
@@ -1764,6 +1795,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
             if (el.paused) el.play().catch(() => {});
             else el.pause();
           },
+          onPrev: playPrevRobotTrack,
           onNext: playNextRobotTrack,
           onStop: stopRobotMusic
         } : null}
