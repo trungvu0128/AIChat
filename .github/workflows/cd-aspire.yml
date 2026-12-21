@@ -1,0 +1,98 @@
+name: CD Aspire Dashboard
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/AspireDashboard/**"
+      - ".github/workflows/cd-aspire.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cd-aspire-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-alibaba:
+    runs-on: ubuntu-latest
+    environment: MEDIA_AUDIO
+    steps:
+      - name: Check Aspire Dashboard configuration
+        id: config
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          ASPIRE_BROWSER_TOKEN: ${{ secrets.ASPIRE_BROWSER_TOKEN }}
+          ASPIRE_OTLP_API_KEY: ${{ secrets.ASPIRE_OTLP_API_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$ASPIRE_BROWSER_TOKEN" ] || [ -z "$ASPIRE_OTLP_API_KEY" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping deploy: add ASPIRE_BROWSER_TOKEN and ASPIRE_OTLP_API_KEY secrets to MEDIA_AUDIO environment to enable."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.config.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Ensure remote directory exists
+        if: steps.config.outputs.ready == 'true'
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          ASPIRE_DEPLOY_PATH: ${{ vars.ASPIRE_DEPLOY_PATH || '/opt/aichat-aspire-dashboard' }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER || 'root' }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          envs: ASPIRE_DEPLOY_PATH
+          script: |
+            set -euo pipefail
+            mkdir -p "$ASPIRE_DEPLOY_PATH"
+
+      - name: Upload docker-compose.yml
+        if: steps.config.outputs.ready == 'true'
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER || 'root' }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          source: "services/AspireDashboard/docker-compose.yml"
+          strip_components: 2
+          target: "${{ vars.ASPIRE_DEPLOY_PATH || '/opt/aichat-aspire-dashboard' }}"
+
+      - name: Deploy Aspire Dashboard via SSH
+        if: steps.config.outputs.ready == 'true'
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          ASPIRE_DEPLOY_PATH: ${{ vars.ASPIRE_DEPLOY_PATH || '/opt/aichat-aspire-dashboard' }}
+          ASPIRE_UI_BIND: ${{ vars.ASPIRE_UI_BIND || '127.0.0.1' }}
+          ASPIRE_UI_PORT: ${{ vars.ASPIRE_UI_PORT || '18888' }}
+          ASPIRE_OTLP_BIND: ${{ vars.ASPIRE_OTLP_BIND || '0.0.0.0' }}
+          ASPIRE_OTLP_PORT: ${{ vars.ASPIRE_OTLP_PORT || '18889' }}
+          ASPIRE_BROWSER_TOKEN: ${{ secrets.ASPIRE_BROWSER_TOKEN }}
+          ASPIRE_OTLP_API_KEY: ${{ secrets.ASPIRE_OTLP_API_KEY }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER || 'root' }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          envs: ASPIRE_DEPLOY_PATH,ASPIRE_UI_BIND,ASPIRE_UI_PORT,ASPIRE_OTLP_BIND,ASPIRE_OTLP_PORT,ASPIRE_BROWSER_TOKEN,ASPIRE_OTLP_API_KEY
+          script: |
+            set -euo pipefail
+            cd "$ASPIRE_DEPLOY_PATH"
+            {
+              printf 'ASPIRE_UI_BIND=%s\n' "$ASPIRE_UI_BIND"
+              printf 'ASPIRE_UI_PORT=%s\n' "$ASPIRE_UI_PORT"
+              printf 'ASPIRE_OTLP_BIND=%s\n' "$ASPIRE_OTLP_BIND"
+              printf 'ASPIRE_OTLP_PORT=%s\n' "$ASPIRE_OTLP_PORT"
+              printf 'ASPIRE_BROWSER_TOKEN=%s\n' "$ASPIRE_BROWSER_TOKEN"
+              printf 'ASPIRE_OTLP_API_KEY=%s\n' "$ASPIRE_OTLP_API_KEY"
+            } > .env.tmp
+            chmod 600 .env.tmp
+            mv .env.tmp .env
+
+            docker compose -f docker-compose.yml pull
+            docker compose -f docker-compose.yml up -d --remove-orphans
+            docker compose -f docker-compose.yml ps
