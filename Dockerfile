@@ -10,9 +10,11 @@ RUN npm run build
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS api-build
 WORKDIR /src
 COPY AIChat.Core/AIChat.Core.csproj AIChat.Core/
+COPY AIChat.ServiceDefaults/AIChat.ServiceDefaults.csproj AIChat.ServiceDefaults/
 COPY AIChat/AIChat.csproj AIChat/
 RUN dotnet restore AIChat/AIChat.csproj
 COPY AIChat.Core/ AIChat.Core/
+COPY AIChat.ServiceDefaults/ AIChat.ServiceDefaults/
 COPY AIChat/ AIChat/
 RUN dotnet publish AIChat/AIChat.csproj -c Release -o /app/publish --no-restore
 

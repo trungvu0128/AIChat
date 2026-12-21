@@ -13,6 +13,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.EventLog;
 
@@ -23,6 +24,7 @@ internal static class WebChat
     public static async Task RunAsync()
     {
         var builder = WebApplication.CreateBuilder();
+        builder.AddServiceDefaults("aichat");
         if (OperatingSystem.IsWindows())
             builder.Logging.AddFilter<EventLogLoggerProvider>(null, LogLevel.None);
         var security = SecurityOptions.FromSettings();
@@ -292,6 +294,7 @@ internal static class WebChat
         }
 
         app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
+        app.MapGet("/health", () => Results.Ok(new { status = "ok", service = "aichat" }));
         ShowroomEndpoints.Map(app);
         AdminEndpoints.Map(app, security);
         CapabilitiesEndpoints.Map(app);

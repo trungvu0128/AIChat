@@ -31,6 +31,9 @@ services:
       AICHAT_ALLOWED_ORIGINS: ${AICHAT_ALLOWED_ORIGINS:-http://localhost:5074,https://chatbot.trungvudev.xyz}
       AICHAT_RATE_LIMIT_ENABLED: ${AICHAT_RATE_LIMIT_ENABLED:-true}
       AICHAT_TRUST_PROXY_HEADERS: "true"
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-media-audio}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5080/health"]
       interval: 30s

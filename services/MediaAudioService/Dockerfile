@@ -2,9 +2,11 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 COPY AIChat.Core/AIChat.Core.csproj AIChat.Core/
+COPY AIChat.ServiceDefaults/AIChat.ServiceDefaults.csproj AIChat.ServiceDefaults/
 COPY services/MediaAudioService/MediaAudioService.csproj services/MediaAudioService/
 RUN dotnet restore services/MediaAudioService/MediaAudioService.csproj
 COPY AIChat.Core/ AIChat.Core/
+COPY AIChat.ServiceDefaults/ AIChat.ServiceDefaults/
 COPY services/MediaAudioService/ services/MediaAudioService/
 RUN dotnet publish services/MediaAudioService/MediaAudioService.csproj -c Release -o /app/publish --no-restore
 

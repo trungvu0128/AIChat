@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.AddServiceDefaults("media-audio");
 
 var security = SecurityOptions.FromSettings();
 string? internalToken = AppSettings.Get("MediaAudio:InternalToken", "AICHAT_MEDIA_AUDIO_TOKEN", "AICHAT_INTERNAL_TOKEN");

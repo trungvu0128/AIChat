@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="AIChat.Core/AIChat.Core.csproj" />
+  <Project Path="AIChat.ServiceDefaults/AIChat.ServiceDefaults.csproj" />
   <Project Path="AIChat/AIChat.csproj" />
   <Project Path="services/MediaAudioService/MediaAudioService.csproj" />
   <Project Path="AIChat.AppHost/AIChat.AppHost.csproj" />

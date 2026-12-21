@@ -16,6 +16,7 @@ var mediaAudio = builder.AddDotnetProject("media-audio", "../services/MediaAudio
 
 builder.AddDotnetProject("aichat", "../AIChat/AIChat.csproj")
     .WithHttpEndpoint(port: 5074, name: "http")
+    .WithHttpHealthCheck("/health")
     .WithReference(mediaAudio)
     .WaitFor(mediaAudio)
     .WithEnvironment("AICHAT_MEDIA_AUDIO_URL", mediaAudio.GetEndpoint("http"))

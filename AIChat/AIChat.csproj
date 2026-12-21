@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AIChat.Core\AIChat.Core.csproj" />
+    <ProjectReference Include="..\AIChat.ServiceDefaults\AIChat.ServiceDefaults.csproj" />
   </ItemGroup>
 
   <ItemGroup>
