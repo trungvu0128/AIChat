@@ -546,7 +546,8 @@ export function warmupVoiceEngine({ minIntervalMs = 45000, force = false } = {})
     return;
   }
   lastVoiceWarmupAt = now;
-  fetch("/api/chat/tts/warmup", { method: "POST" }).catch(() => {});
+  // Temporarily disabled warmup ping to modal.com:
+  // fetch("/api/chat/tts/warmup", { method: "POST" }).catch(() => {});
 }
 
 const prefetchedYouTubeIds = new Map();

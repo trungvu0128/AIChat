@@ -305,12 +305,13 @@ internal static class WebChat
         ChatEndpoints.Map(app, chatLimiter);
         app.Logger.LogInformation("WebChat model: {Model}", ChatClientFactory.Model);
 
-        if (app.Services.GetService<ITextToSpeechClient>() is not null && app.Services.GetService<HttpClient>() is { } startupHttp)
-        {
-            var stopping = app.Lifetime.ApplicationStopping;
-            app.Lifetime.ApplicationStarted.Register(() =>
-                _ = Task.Run(() => SpeechEndpoints.RefreshTtsVoicesCacheAsync(startupHttp, stopping), stopping));
-        }
+        // Temporarily disabled startup warmup/voices fetch to modal.com:
+        // if (app.Services.GetService<ITextToSpeechClient>() is not null && app.Services.GetService<HttpClient>() is { } startupHttp)
+        // {
+        //     var stopping = app.Lifetime.ApplicationStopping;
+        //     app.Lifetime.ApplicationStarted.Register(() =>
+        //         _ = Task.Run(() => SpeechEndpoints.RefreshTtsVoicesCacheAsync(startupHttp, stopping), stopping));
+        // }
 
         string? listenUrl = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_URLS"))
             ? "http://localhost:5074"

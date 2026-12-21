@@ -135,10 +135,11 @@ internal static class SpeechEndpoints
     private static List<object>? cachedTtsVoices;
     private static DateTimeOffset cachedTtsVoicesAt;
 
-    private static string ResolveTtsVoicesUrl() =>
+    private static string? ResolveTtsVoicesUrl() =>
         CatalogData.Clean(AppSettings.Get("Tts:VoicesUrl", "AICHAT_TTS_VOICES_URL"))
-        ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"))
-        ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
+        ?? CatalogData.Clean(AppSettings.Get("Tts:ColabVoicesUrl", "AICHAT_TTS_COLAB_VOICES_URL"));
+        // Temporarily disabled Modal VieNeu-TTS default endpoint:
+        // ?? "https://bonthaitu2022--vieneu-tts-vieneuservice-web.modal.run/v1/audio/voices";
 
     internal static async Task<List<object>?> RefreshTtsVoicesCacheAsync(HttpClient client, CancellationToken token)
     {
@@ -190,9 +191,11 @@ internal static class SpeechEndpoints
         return Results.Ok(new { voices = list ?? cachedTtsVoices ?? [] });
     }
 
-    private static string ResolveModalBaseUrl()
+    private static string? ResolveModalBaseUrl()
     {
-        string voicesUrl = ResolveTtsVoicesUrl();
+        string? voicesUrl = ResolveTtsVoicesUrl();
+        if (string.IsNullOrWhiteSpace(voicesUrl))
+            return null;
         return voicesUrl.EndsWith("/v1/audio/voices", StringComparison.OrdinalIgnoreCase)
             ? voicesUrl[..^"/v1/audio/voices".Length]
             : voicesUrl.TrimEnd('/');
@@ -200,7 +203,11 @@ internal static class SpeechEndpoints
 
     private static IResult WarmupVoiceEngineAsync(HttpContext http)
     {
-        string healthUrl = ResolveModalBaseUrl() + "/health";
+        string? baseUrl = ResolveModalBaseUrl();
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return Results.Accepted();
+
+        string healthUrl = baseUrl + "/health";
         var client = http.RequestServices.GetRequiredService<HttpClient>();
         _ = Task.Run(async () =>
         {
@@ -247,7 +254,11 @@ internal static class SpeechEndpoints
             return Results.BadRequest(new { error = "Chọn tệp âm thanh hợp lệ (MP3, WAV, M4A, WebM, OGG) tối đa 15 MB." });
 
         string? refText = CatalogData.Clean(form["refText"].ToString());
-        string cloneUrl = ResolveModalBaseUrl() + "/v1/audio/voices/clone";
+        string? baseUrl = ResolveModalBaseUrl();
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return Results.Json(new { error = "Tính năng clone giọng (Modal VieNeu-TTS) đang tạm tắt." }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
+        string cloneUrl = baseUrl + "/v1/audio/voices/clone";
         var client = http.RequestServices.GetRequiredService<HttpClient>();
 
         try
