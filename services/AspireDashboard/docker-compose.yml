@@ -23,3 +23,15 @@ services:
       DASHBOARD__TELEMETRYLIMITS__MAXLOGCOUNT: "10000"
       DASHBOARD__TELEMETRYLIMITS__MAXTRACECOUNT: "5000"
       DASHBOARD__TELEMETRYLIMITS__MAXMETRICSCOUNT: "50000"
+
+  # Cloudflare Tunnel (bật tự động khi có ASPIRE_CLOUDFLARE_TUNNEL_TOKEN):
+  # Trên Zero Trust Dashboard trỏ Public Hostname (vd aspire.trungvudev.xyz) -> http://aspire-dashboard:18888
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    container_name: aichat-aspire-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    depends_on:
+      aspire-dashboard:
+        condition: service_started
+    command: tunnel --no-autoupdate run --token ${ASPIRE_CLOUDFLARE_TUNNEL_TOKEN:-}

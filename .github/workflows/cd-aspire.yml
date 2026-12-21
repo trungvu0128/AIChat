@@ -73,12 +73,13 @@ jobs:
           ASPIRE_OTLP_PORT: ${{ vars.ASPIRE_OTLP_PORT || '18889' }}
           ASPIRE_BROWSER_TOKEN: ${{ secrets.ASPIRE_BROWSER_TOKEN }}
           ASPIRE_OTLP_API_KEY: ${{ secrets.ASPIRE_OTLP_API_KEY }}
+          ASPIRE_CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.ASPIRE_CLOUDFLARE_TUNNEL_TOKEN || '' }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER || 'root' }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.DEPLOY_PORT || 22 }}
-          envs: ASPIRE_DEPLOY_PATH,ASPIRE_UI_BIND,ASPIRE_UI_PORT,ASPIRE_OTLP_BIND,ASPIRE_OTLP_PORT,ASPIRE_BROWSER_TOKEN,ASPIRE_OTLP_API_KEY
+          envs: ASPIRE_DEPLOY_PATH,ASPIRE_UI_BIND,ASPIRE_UI_PORT,ASPIRE_OTLP_BIND,ASPIRE_OTLP_PORT,ASPIRE_BROWSER_TOKEN,ASPIRE_OTLP_API_KEY,ASPIRE_CLOUDFLARE_TUNNEL_TOKEN
           script: |
             set -euo pipefail
             cd "$ASPIRE_DEPLOY_PATH"
@@ -89,10 +90,16 @@ jobs:
               printf 'ASPIRE_OTLP_PORT=%s\n' "$ASPIRE_OTLP_PORT"
               printf 'ASPIRE_BROWSER_TOKEN=%s\n' "$ASPIRE_BROWSER_TOKEN"
               printf 'ASPIRE_OTLP_API_KEY=%s\n' "$ASPIRE_OTLP_API_KEY"
+              printf 'ASPIRE_CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$ASPIRE_CLOUDFLARE_TUNNEL_TOKEN"
             } > .env.tmp
             chmod 600 .env.tmp
             mv .env.tmp .env
 
-            docker compose -f docker-compose.yml pull
-            docker compose -f docker-compose.yml up -d --remove-orphans
-            docker compose -f docker-compose.yml ps
+            COMPOSE_PROFILES=""
+            if [ -n "$ASPIRE_CLOUDFLARE_TUNNEL_TOKEN" ]; then
+              COMPOSE_PROFILES="--profile tunnel"
+            fi
+
+            docker compose -f docker-compose.yml $COMPOSE_PROFILES pull
+            docker compose -f docker-compose.yml $COMPOSE_PROFILES up -d --remove-orphans
+            docker compose -f docker-compose.yml $COMPOSE_PROFILES ps
