@@ -20,6 +20,7 @@ services:
     container_name: aichat-bgutil-pot
     init: true
     restart: unless-stopped
+    profiles: ["local-media"]
 
   aichat:
     image: ${AICHAT_IMAGE:-ghcr.io/trungvu0128/aichat:latest}
@@ -31,8 +32,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      bgutil-provider:
-        condition: service_started
     ports:
       - "127.0.0.1:${APP_PORT:-5074}:5074"
     environment:
@@ -48,7 +47,7 @@ services:
       AICHAT_STT_MODEL: ${AICHAT_STT_MODEL:-deepgram/nova-3}
       AICHAT_TTS_MODEL: ${AICHAT_TTS_MODEL:-edge-tts/vi-VN-NamMinhNeural}
       AICHAT_TTS_FALLBACK_MODEL: ${AICHAT_TTS_FALLBACK_MODEL:-edge-tts/vi-VN-NamMinhNeural}
-      AICHAT_YTDLP_POT_URL: ${AICHAT_YTDLP_POT_URL:-http://bgutil-provider:4416}
+      AICHAT_YTDLP_POT_URL: ${AICHAT_YTDLP_POT_URL:-}
       AICHAT_YTDLP_COOKIES_B64: ${AICHAT_YTDLP_COOKIES_B64:-}
       AICHAT_YTDLP_PROXY: ${AICHAT_YTDLP_PROXY:-}
       AICHAT_MEDIA_AUDIO_URL: ${AICHAT_MEDIA_AUDIO_URL:-}
