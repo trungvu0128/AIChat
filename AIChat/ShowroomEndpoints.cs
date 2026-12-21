@@ -45,7 +45,7 @@ internal static class ShowroomEndpoints
 
     private static async Task<IResult> ImageSearchAsync(ImageSearchRequest request, HttpContext http, CatalogStore catalog, CancellationToken token)
     {
-        if (!WebChat.HasAllowedOrigin(http)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (!EndpointFilters.HasAllowedOrigin(http)) return Results.StatusCode(StatusCodes.Status403Forbidden);
         if (request.ImageData is not { } image || !CatalogQueryImage.IsValid(image) || request.MaxPriceVnd is <= 0)
             return Results.BadRequest(new { error = "Chọn ảnh PNG, JPEG hoặc WebP tối đa 4 MB và ngân sách hợp lệ." });
         if (http.RequestServices.GetService<CatalogSearch>() is not { } search)
@@ -76,7 +76,7 @@ internal static class ShowroomEndpoints
     private static async Task<IResult> CreateQuoteAsync(QuoteRequest request, IQuoteInbox inbox, CatalogStore store,
         HttpContext http, CancellationToken token)
     {
-        if (!await WebChat.IsWidgetOriginAllowedAsync(http, request.SiteKey, token))
+        if (!await EndpointFilters.IsWidgetOriginAllowedAsync(http, request.SiteKey, token))
             return Results.StatusCode(StatusCodes.Status403Forbidden);
         string? siteKey = null;
         if (!string.IsNullOrWhiteSpace(request.SiteKey))

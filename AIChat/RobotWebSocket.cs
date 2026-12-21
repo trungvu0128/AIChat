@@ -225,7 +225,7 @@ internal static partial class RobotWebSocket
             }, token);
             return true;
         }
-        if (siteKey is not null && !await WebChat.IsWidgetOriginAllowedAsync(http, siteKey, token))
+        if (siteKey is not null && !await EndpointFilters.IsWidgetOriginAllowedAsync(http, siteKey, token))
         {
             await SendJsonAsync(socket, sendLock, new
             {
@@ -239,7 +239,7 @@ internal static partial class RobotWebSocket
         string? channel = CatalogData.Clean(msg.Channel) ?? state.Channel;
         string? domain = msg.Domain is not null ? CatalogData.Clean(msg.Domain) : state.Domain;
         string? context = msg.Context ?? state.Context;
-        if (WebChat.ValidateCustomization(context, channel, domain, msg.AddOns, msg.CatalogKinds, siteKey) is { } err)
+        if (ChatEndpoints.ValidateCustomization(context, channel, domain, msg.AddOns, msg.CatalogKinds, siteKey) is { } err)
         {
             await SendJsonAsync(socket, sendLock, new { type = "error", error = err }, token);
             return true;
