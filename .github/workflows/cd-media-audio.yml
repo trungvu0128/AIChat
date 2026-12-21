@@ -110,7 +110,7 @@ jobs:
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/aichat-media-audio' }}
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || github.token }}
           GH_ACTOR: ${{ github.actor }}
-          MEDIA_AUDIO_IMAGE: ghcr.io/${{ github.repository }}-media-audio:latest
+          MEDIA_AUDIO_IMAGE_RAW: ghcr.io/${{ github.repository }}-media-audio:latest
           MEDIA_AUDIO_BIND: ${{ vars.MEDIA_AUDIO_BIND || '0.0.0.0' }}
           MEDIA_AUDIO_PORT: ${{ vars.MEDIA_AUDIO_PORT || '5080' }}
           AICHAT_INTERNAL_TOKEN: ${{ secrets.AICHAT_INTERNAL_TOKEN || '' }}
@@ -126,13 +126,14 @@ jobs:
           username: ${{ secrets.DEPLOY_USER || 'root' }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.DEPLOY_PORT || 22 }}
-          envs: DEPLOY_PATH,GHCR_PULL_TOKEN,GH_ACTOR,MEDIA_AUDIO_IMAGE,MEDIA_AUDIO_BIND,MEDIA_AUDIO_PORT,AICHAT_INTERNAL_TOKEN,AICHAT_YTDLP_COOKIES_B64,AICHAT_YTDLP_PROXY,AICHAT_ALLOWED_ORIGINS,AICHAT_RATE_LIMIT_ENABLED,OTEL_SERVICE_NAME,OTEL_EXPORTER_OTLP_ENDPOINT,OTEL_EXPORTER_OTLP_HEADERS
+          envs: DEPLOY_PATH,GHCR_PULL_TOKEN,GH_ACTOR,MEDIA_AUDIO_IMAGE_RAW,MEDIA_AUDIO_BIND,MEDIA_AUDIO_PORT,AICHAT_INTERNAL_TOKEN,AICHAT_YTDLP_COOKIES_B64,AICHAT_YTDLP_PROXY,AICHAT_ALLOWED_ORIGINS,AICHAT_RATE_LIMIT_ENABLED,OTEL_SERVICE_NAME,OTEL_EXPORTER_OTLP_ENDPOINT,OTEL_EXPORTER_OTLP_HEADERS
           script: |
             set -euo pipefail
             cd "$DEPLOY_PATH"
-            IMAGE_LOWER=$(echo "$MEDIA_AUDIO_IMAGE" | tr '[:upper:]' '[:lower:]')
+            MEDIA_AUDIO_IMAGE=$(echo "$MEDIA_AUDIO_IMAGE_RAW" | tr '[:upper:]' '[:lower:]')
+            export MEDIA_AUDIO_IMAGE
             {
-              printf 'MEDIA_AUDIO_IMAGE=%s\n' "$IMAGE_LOWER"
+              printf 'MEDIA_AUDIO_IMAGE=%s\n' "$MEDIA_AUDIO_IMAGE"
               printf 'MEDIA_AUDIO_BIND=%s\n' "$MEDIA_AUDIO_BIND"
               printf 'MEDIA_AUDIO_PORT=%s\n' "$MEDIA_AUDIO_PORT"
               printf 'AICHAT_INTERNAL_TOKEN=%s\n' "$AICHAT_INTERNAL_TOKEN"
