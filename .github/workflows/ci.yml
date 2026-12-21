@@ -37,8 +37,12 @@ jobs:
       - name: Restore and build .NET projects
         run: |
           dotnet restore AIChat/AIChat.csproj
+          dotnet restore services/MediaAudioService/MediaAudioService.csproj
+          dotnet restore AIChat.AppHost/AIChat.AppHost.csproj
           dotnet restore tests/CatalogSearch.Tests/CatalogSearch.Tests.csproj
           dotnet build AIChat/AIChat.csproj --no-restore -c Release
+          dotnet build services/MediaAudioService/MediaAudioService.csproj --no-restore -c Release
+          dotnet build AIChat.AppHost/AIChat.AppHost.csproj --no-restore -c Release
           dotnet build tests/CatalogSearch.Tests/CatalogSearch.Tests.csproj --no-restore -c Release
 
       - name: Run C# unit tests
@@ -65,3 +69,13 @@ jobs:
           tags: aichat:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify MediaAudioService Docker image builds
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/MediaAudioService/Dockerfile
+          push: false
+          tags: aichat-media-audio:ci
+          cache-from: type=gha,scope=media-audio
+          cache-to: type=gha,mode=max,scope=media-audio

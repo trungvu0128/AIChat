@@ -10,6 +10,7 @@ services:
     cpus: "0.5"
 
   media-audio:
+    image: ${MEDIA_AUDIO_IMAGE:-ghcr.io/trungvu0128/aichat-media-audio:latest}
     build:
       context: ../..
       dockerfile: services/MediaAudioService/Dockerfile
