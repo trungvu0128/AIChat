@@ -1,0 +1,38 @@
+# Deploy stack này trên Alibaba Cloud ECS (2 vCPU / 4 GiB RAM) hoặc VPS riêng.
+# Cô lập hoàn toàn yt-dlp + deno + bgutil-pot khỏi server app chính.
+services:
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: aichat-bgutil-pot
+    init: true
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "0.5"
+
+  media-audio:
+    build:
+      context: ../..
+      dockerfile: services/MediaAudioService/Dockerfile
+    container_name: aichat-media-audio
+    restart: unless-stopped
+    depends_on:
+      bgutil-provider:
+        condition: service_started
+    ports:
+      - "${MEDIA_AUDIO_BIND:-127.0.0.1}:${MEDIA_AUDIO_PORT:-5080}:5080"
+    cpus: "1.0"
+    mem_limit: 768m
+    memswap_limit: 1280m
+    environment:
+      AICHAT_YTDLP_POT_URL: http://bgutil-provider:4416
+      AICHAT_YTDLP_COOKIES_B64: ${AICHAT_YTDLP_COOKIES_B64:-}
+      AICHAT_YTDLP_PROXY: ${AICHAT_YTDLP_PROXY:-}
+      AICHAT_INTERNAL_TOKEN: ${AICHAT_INTERNAL_TOKEN:-}
+      AICHAT_ALLOWED_ORIGINS: ${AICHAT_ALLOWED_ORIGINS:-http://localhost:5074,https://chatbot.trungvudev.xyz}
+      AICHAT_RATE_LIMIT_ENABLED: ${AICHAT_RATE_LIMIT_ENABLED:-true}
+      AICHAT_TRUST_PROXY_HEADERS: "true"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

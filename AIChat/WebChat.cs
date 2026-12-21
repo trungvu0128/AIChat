@@ -162,9 +162,14 @@ internal static class WebChat
             MaximumIterationsPerRequest = 8, AllowConcurrentInvocation = false
         });
         builder.Services.TryAddSingleton<HttpClient>();
-        builder.Services.AddSingleton<IYouTubeSearchClient>(sp => new YouTubeSearchClient(
-            sp.GetRequiredService<HttpClient>(),
-            sp.GetRequiredService<ILoggerFactory>().CreateLogger<YouTubeSearchClient>()));
+        builder.Services.AddSingleton<IYouTubeSearchClient>(sp =>
+        {
+            var http = sp.GetRequiredService<HttpClient>();
+            var loggers = sp.GetRequiredService<ILoggerFactory>();
+            if (RemoteYouTubeSearchClient.TryCreate(http, loggers) is { } remote)
+                return remote;
+            return new YouTubeSearchClient(http, loggers.CreateLogger<YouTubeSearchClient>());
+        });
         builder.Services.AddSingleton<ChatContext>();
         builder.Services.AddSingleton(_ => PromptComposer.CreateDefault());
         builder.Services.AddTransient<ChatReplyService>();

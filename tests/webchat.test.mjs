@@ -1512,3 +1512,61 @@ test("thinking defaults on for web text chat, allows effort/toggle, retries 400 
   });
   assert.equal(badRes.status, 400);
 });
+
+test("AIChat proxies YouTube audio Range streams and prefetch to remote MediaAudioService with X-Internal-Token", async () => {
+  const seen = [];
+  const mediaServer = http.createServer((req, res) => {
+    seen.push({
+      method: req.method,
+      url: req.url,
+      token: req.headers["x-internal-token"],
+      range: req.headers["range"]
+    });
+    if (req.method === "POST" && req.url === "/api/robot/youtube-audio/VOD12345678/prefetch") {
+      res.writeHead(202, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ videoId: "VOD12345678", status: "prefetching" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/robot/youtube-audio/VOD12345678") {
+      res.writeHead(206, {
+        "Content-Type": "audio/mp4",
+        "Content-Range": "bytes 0-3/10",
+        "Content-Length": "4",
+        "Accept-Ranges": "bytes"
+      });
+      res.end(Buffer.from([1, 2, 3, 4]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const mediaPort = await listen(mediaServer);
+  const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
+    AICHAT_MEDIA_AUDIO_URL: `http://127.0.0.1:${mediaPort}`,
+    AICHAT_MEDIA_AUDIO_TOKEN: "media-secret"
+  });
+  try {
+    const audioRes = await fetch(`${address}/api/robot/youtube-audio/VOD12345678`, {
+      headers: { Range: "bytes=0-3" }
+    });
+    assert.equal(audioRes.status, 206);
+    assert.equal(audioRes.headers.get("content-range"), "bytes 0-3/10");
+    assert.deepEqual(new Uint8Array(await audioRes.arrayBuffer()), new Uint8Array([1, 2, 3, 4]));
+
+    const prefetchRes = await fetch(`${address}/api/robot/youtube-audio/VOD12345678/prefetch`, { method: "POST" });
+    assert.equal(prefetchRes.status, 202);
+    for (let i = 0; i < 20 && seen.length < 2; i++) await delay(50);
+
+    const getCall = seen.find(item => item.method === "GET");
+    const postCall = seen.find(item => item.method === "POST");
+    assert.ok(getCall, "Expected GET forwarded to remote MediaAudioService.");
+    assert.equal(getCall.token, "media-secret");
+    assert.equal(getCall.range, "bytes=0-3");
+    assert.ok(postCall, "Expected POST prefetch forwarded to remote MediaAudioService.");
+    assert.equal(postCall.token, "media-secret");
+  } finally {
+    await stopApp(child);
+    await new Promise(resolve => mediaServer.close(resolve));
+  }
+});

@@ -65,15 +65,125 @@ internal static class MediaAudioEndpoints
 
     private static IResult PrefetchRobotYouTubeAudioAsync(
         string videoId,
+        HttpContext http,
         IYouTubeSearchClient youtube,
         Microsoft.Extensions.Hosting.IHostApplicationLifetime lifetime)
     {
         if (!IsValidYouTubeVideoId(videoId))
             return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
 
+        if (youtube is RemoteYouTubeSearchClient remote)
+        {
+            CancellationToken stoppingRemote = lifetime.ApplicationStopping;
+            _ = Task.Run(() => ForwardRemotePrefetchAsync(remote, videoId, stoppingRemote), stoppingRemote);
+            return Results.Accepted(value: new { videoId, status = "prefetching" });
+        }
+
         CancellationToken stopping = lifetime.ApplicationStopping;
         _ = Task.Run(() => youtube.ResolveAudioStreamAsync(videoId, stopping), stopping);
         return Results.Accepted(value: new { videoId, status = "prefetching" });
+    }
+
+    private static async Task ForwardRemotePrefetchAsync(RemoteYouTubeSearchClient remote, string videoId, CancellationToken token)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            var target = new Uri(remote.BaseUri, $"api/robot/youtube-audio/{Uri.EscapeDataString(videoId)}/prefetch");
+            using var req = new HttpRequestMessage(HttpMethod.Post, target);
+            if (remote.InternalToken is not null)
+                req.Headers.TryAddWithoutValidation("X-Internal-Token", remote.InternalToken);
+            using var _ = await YouTubeUpstreamHttpClient.Value.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        }
+        catch
+        {
+            /* Best-effort remote prefetch. */
+        }
+    }
+
+    private static async Task<IResult> ProxyRemoteYouTubeAudioAsync(
+        RemoteYouTubeSearchClient remote,
+        string videoId,
+        HttpContext http,
+        ILogger log,
+        CancellationToken token)
+    {
+        try
+        {
+            string retry = http.Request.Query["retry"].ToString();
+            string relative = $"api/robot/youtube-audio/{Uri.EscapeDataString(videoId)}"
+                + (string.IsNullOrWhiteSpace(retry) ? "" : $"?retry={Uri.EscapeDataString(retry)}");
+            var target = new Uri(remote.BaseUri, relative);
+            using var request = new HttpRequestMessage(HttpMethod.Get, target);
+            if (remote.InternalToken is not null)
+                request.Headers.TryAddWithoutValidation("X-Internal-Token", remote.InternalToken);
+            if (http.Request.Headers.TryGetValue("Range", out var rangeVal) && !string.IsNullOrWhiteSpace(rangeVal.ToString()))
+                request.Headers.TryAddWithoutValidation("Range", rangeVal.ToString());
+            if (http.Request.Headers.TryGetValue("X-Forwarded-For", out var xff) && !string.IsNullOrWhiteSpace(xff.ToString()))
+                request.Headers.TryAddWithoutValidation("X-Forwarded-For", xff.ToString());
+
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            sendCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+            using HttpResponseMessage upstream = await YouTubeUpstreamHttpClient.Value.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, sendCts.Token);
+            if (!upstream.IsSuccessStatusCode)
+            {
+                return Results.Json(
+                    new { error = "Không tải được luồng âm thanh từ media-audio service." },
+                    statusCode: (int)upstream.StatusCode is 400 or 404 or 429 or 502 or 503
+                        ? (int)upstream.StatusCode
+                        : StatusCodes.Status502BadGateway);
+            }
+
+            http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+            http.Response.StatusCode = (int)upstream.StatusCode;
+            if (upstream.Content.Headers.ContentType is { } ct)
+                http.Response.ContentType = ct.ToString();
+            if (upstream.Content.Headers.ContentLength is { } len)
+                http.Response.ContentLength = len;
+            if (upstream.Content.Headers.ContentRange is { } range)
+                http.Response.Headers.ContentRange = range.ToString();
+            http.Response.Headers.AcceptRanges = "bytes";
+            http.Response.Headers.CacheControl = "private, max-age=300";
+
+            await using var stream = await upstream.Content.ReadAsStreamAsync(token);
+            byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
+            {
+                bool flushedFirstChunk = false;
+                int read;
+                while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
+                {
+                    await http.Response.Body.WriteAsync(buffer.AsMemory(0, read), token);
+                    if (!flushedFirstChunk)
+                    {
+                        await http.Response.Body.FlushAsync(token);
+                        flushedFirstChunk = true;
+                    }
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            }
+            return Results.Empty;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return Results.Empty;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            log.LogWarning("Remote media-audio proxy error for {VideoId}: {Message}", videoId, ex.Message);
+            if (!http.Response.HasStarted)
+            {
+                return Results.Json(new { error = "Không kết nối được media-audio service." },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
+            return Results.Empty;
+        }
     }
 
     private static async Task<IResult> RobotYouTubeAudioAsync(string videoId, HttpContext http,
@@ -84,10 +194,12 @@ internal static class MediaAudioEndpoints
             return Results.BadRequest(new { error = "Mã video YouTube không hợp lệ." });
         }
 
+        var log = loggers.CreateLogger("AIChat.YouTubeAudio");
+        if (youtube is RemoteYouTubeSearchClient remote)
+            return await ProxyRemoteYouTubeAudioAsync(remote, videoId, http, log, token);
+
         if (!string.IsNullOrWhiteSpace(http.Request.Query["retry"].ToString()))
             youtube.InvalidateAudioUrl(videoId, TimeSpan.FromSeconds(5));
-
-        var log = loggers.CreateLogger("AIChat.YouTubeAudio");
         try
         {
             for (int attempt = 0; attempt < 2; attempt++)
