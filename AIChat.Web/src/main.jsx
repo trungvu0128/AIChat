@@ -59,6 +59,11 @@ import {
   unlockMusicAudioContext
 } from "./robot-helpers";
 import {
+  createGeminiLiveSession,
+  loadGeminiLiveConfig,
+  loadVoiceMode
+} from "./gemini-live-client";
+import {
   createVoiceSession,
   FULL_DUPLEX_MIC_CONSTRAINTS,
   preloadVoiceVad,
@@ -284,6 +289,8 @@ function App() {
   const [voiceChatActive, setVoiceChatActive] = useState(false);
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [voicePhase, setVoicePhase] = useState("listening");
+  const [voiceMode, setVoiceMode] = useState(() => loadVoiceMode());
+  const [activeLiveConfig, setActiveLiveConfig] = useState(() => loadGeminiLiveConfig());
   const voiceLevelRef = useRef(0);
   const [chatMusic, setChatMusic] = useState(null);
   const [chatMusicQueue, setChatMusicQueue] = useState([]);
@@ -320,6 +327,10 @@ function App() {
   const voiceStreamRef = useRef(null);
   const voiceAudioCtxRef = useRef(null);
   const voiceVadSessionRef = useRef(null);
+  const geminiLiveSessionRef = useRef(null);
+  const geminiLiveActiveRef = useRef(false);
+  const chatsRef = useRef(chats);
+  chatsRef.current = chats;
   const voiceAudioElRef = useRef(null);
   const voicePlayerRef = useRef(null);
   const voicePlayStartedAtRef = useRef(0);
@@ -1265,6 +1276,12 @@ function App() {
     voiceTurnSeqRef.current += 1;
     sttAbortRef.current?.abort();
     sttAbortRef.current = null;
+    if (geminiLiveSessionRef.current) {
+      const live = geminiLiveSessionRef.current;
+      geminiLiveSessionRef.current = null;
+      geminiLiveActiveRef.current = false;
+      live.dispose?.();
+    }
     if (voiceVadSessionRef.current) {
       const session = voiceVadSessionRef.current;
       voiceVadSessionRef.current = null;
@@ -1310,6 +1327,7 @@ function App() {
       chatMusicDuckRatioRef.current = 1;
       applyMusicDucking(chatAudioPlayerRef.current, 1, chatMusicBaseVolRef.current);
       try {
+        geminiLiveSessionRef.current?.setMuted?.(true);
         await voiceVadSessionRef.current?.setMuted?.(true, { flush });
       } catch { /* Ignore mute errors. */ }
       return;
@@ -1329,7 +1347,11 @@ function App() {
     chatMusicDuckRatioRef.current = activeRatio;
     applyMusicDucking(chatAudioPlayerRef.current, activeRatio, chatMusicBaseVolRef.current);
     try {
-      await voiceVadSessionRef.current?.setMuted?.(false);
+      if (geminiLiveSessionRef.current) {
+        geminiLiveSessionRef.current.setMuted?.(false);
+      } else {
+        await voiceVadSessionRef.current?.setMuted?.(false);
+      }
     } catch (error) {
       if (voiceChatRef.current && !voiceMutedRef.current) {
         voiceMutedRef.current = true;
@@ -1345,12 +1367,104 @@ function App() {
     }
   }
 
+  async function startGeminiLiveChat(liveConfig) {
+    stopVoiceChat();
+    const targetSession = sessionKey;
+    voiceSessionRef.current = targetSession;
+    unlockMusicAudioContext();
+    unlockMediaElement(chatAudioPlayerRef.current);
+
+    setVoiceMode("gemini-live");
+    setActiveLiveConfig(liveConfig);
+    voiceChatRef.current = true;
+    geminiLiveActiveRef.current = true;
+    voiceMutedRef.current = false;
+    setVoiceMuted(false);
+    setVoicePhase("connecting");
+    setVoiceCaption({ user: "", assistant: "" });
+    setVoiceExtras({ sources: [], products: [] });
+    setVoiceChatActive(true);
+    applyMusicDucking(chatAudioPlayerRef.current, MUSIC_DUCK_LISTENING, chatMusicBaseVolRef.current);
+    updateSession(targetSession, { status: `Đang kết nối Gemini Live (${liveConfig.model})…` });
+
+    const persistLiveTurn = ({ user: uText, assistant: aText }) => {
+      const chatId = voiceSessionRef.current;
+      if (!chatId || (!uText && !aText)) return;
+      const nowIso = new Date().toISOString();
+      const targetChat = chatsRef.current.find(c => c.id === chatId);
+      if (!targetChat) return;
+      const additions = [];
+      if (uText) additions.push({ role: "user", text: uText, sentAt: nowIso });
+      if (aText) additions.push({ role: "assistant", text: aText, sentAt: nowIso });
+      if (additions.length === 0) return;
+      const updated = {
+        ...targetChat,
+        updatedAt: nowIso,
+        messages: [...targetChat.messages, ...additions]
+      };
+      setChats(items => items.map(item => item.id === chatId ? updated : item));
+      if (postgresConnected) savePersistedChat(updated).catch(() => {});
+    };
+
+    try {
+      const session = await createGeminiLiveSession(liveConfig, {
+        channel: currentSettings.channel || "web",
+        siteKey: currentSettings.siteKey || "",
+        isMuted: () => voiceMutedRef.current,
+        onPhase: nextPhase => {
+          if (!voiceChatRef.current) return;
+          setVoicePhase(nextPhase);
+          if (!voiceMutedRef.current) {
+            const ratio = nextPhase === "speaking" ? MUSIC_DUCK_SPEAKING : MUSIC_DUCK_LISTENING;
+            applyMusicDucking(chatAudioPlayerRef.current, ratio, chatMusicBaseVolRef.current);
+          }
+        },
+        onLevel: level => {
+          voiceLevelRef.current = level;
+        },
+        onStatus: text => {
+          if (voiceChatRef.current) updateSession(targetSession, { status: text });
+        },
+        onTranscript: caption => {
+          if (voiceChatRef.current) setVoiceCaption(caption);
+        },
+        onTurnComplete: turn => {
+          persistLiveTurn(turn);
+        },
+        onError: message => {
+          if (voiceChatRef.current) {
+            updateSession(targetSession, { status: message });
+          }
+        },
+        onClose: () => {
+          if (geminiLiveActiveRef.current) {
+            stopVoiceChat();
+            updateSession(targetSession, { status: "Phiên Gemini Live đã kết thúc." });
+          }
+        }
+      });
+      if (!voiceChatRef.current || !geminiLiveActiveRef.current) {
+        session.dispose();
+        return;
+      }
+      geminiLiveSessionRef.current = session;
+    } catch (error) {
+      stopVoiceChat();
+      updateSession(targetSession, {
+        status: error?.name === "NotAllowedError"
+          ? "Bạn chưa cấp quyền dùng micro."
+          : (error?.message || "Không khởi động được Gemini Live.")
+      });
+    }
+  }
+
   async function toggleVoiceChat() {
     if (voiceChatRef.current) {
       stopVoiceChat();
       updateSession(sessionKey, { status: "Đã tắt chế độ nói chuyện." });
       return;
     }
+    setVoiceMode("standard");
     if (recording) recorderRef.current?.stop();
     if (!navigator.mediaDevices?.getUserMedia || !(window.AudioContext || window.webkitAudioContext)) {
       updateSession(sessionKey, { status: "Trình duyệt chưa hỗ trợ ghi âm micro." });
@@ -2034,8 +2148,12 @@ function App() {
                 aria-label={voiceChatActive ? "Tắt nói chuyện với AI" : "Nói chuyện với AI"}
                 title={capabilities && (!capabilities.sttAvailable || !capabilities.ttsAvailable) ? "Cần bật STT và TTS trên backend" : voiceChatActive ? "Nhấn để kết thúc cuộc hội thoại" : "Nói chuyện với AI (chọn giọng & trò chuyện)"}
                 onClick={() => {
-                  if (voiceChatRef.current || loadSkipVoicePicker()) {
+                  const savedMode = loadVoiceMode();
+                  if (voiceChatRef.current) {
                     toggleVoiceChat();
+                  } else if (loadSkipVoicePicker() && (savedMode !== "gemini-live" || capabilities?.geminiLive?.available)) {
+                    if (savedMode === "gemini-live") startGeminiLiveChat(loadGeminiLiveConfig());
+                    else toggleVoiceChat();
                   } else {
                     unlockMusicAudioContext();
                     unlockMediaElement(chatAudioPlayerRef.current);
@@ -2130,7 +2248,8 @@ function App() {
       phase={voicePhase}
       levelRef={voiceLevelRef}
       muted={voiceMuted}
-      title="Trò chuyện với AI"
+      title={voiceMode === "gemini-live" ? "Gemini Live" : "Trò chuyện với AI"}
+      badgeText={voiceMode === "gemini-live" ? `${activeLiveConfig.model} · ${activeLiveConfig.voice}` : ""}
       statusText={status}
       userText={voiceCaption.user}
       assistantText={voiceCaption.assistant}
@@ -2196,7 +2315,11 @@ function App() {
         setChatVoiceMicMuted(!voiceMutedRef.current);
       }}
       onInterrupt={() => {
-        interruptVoiceReply();
+        if (geminiLiveSessionRef.current) {
+          geminiLiveSessionRef.current.interrupt();
+        } else {
+          interruptVoiceReply();
+        }
         setVoicePhase("listening");
       }}
       onClose={() => {
@@ -2210,13 +2333,17 @@ function App() {
       currentModel={currentSettings.ttsModel}
       sttLanguage={currentSettings.sttLanguage}
       onCancel={() => setVoicePickerOpen(false)}
-      onConfirm={selectedModel => {
-        voiceSettingsRef.current = { ...voiceSettingsRef.current, ttsModel: selectedModel };
-        updateField("settings", { ...currentSettings, ttsModel: selectedModel });
+      onConfirm={(selectedModel, options) => {
         setVoicePickerOpen(false);
         unlockMusicAudioContext();
         unlockMediaElement(chatAudioPlayerRef.current);
-        if (!voiceChatRef.current) toggleVoiceChat();
+        if (options?.mode === "gemini-live" && options?.geminiLiveConfig) {
+          startGeminiLiveChat(options.geminiLiveConfig);
+          return;
+        }
+        voiceSettingsRef.current = { ...voiceSettingsRef.current, ttsModel: selectedModel };
+        updateField("settings", { ...currentSettings, ttsModel: selectedModel });
+        if (!voiceChatRef.current || geminiLiveActiveRef.current) toggleVoiceChat();
       }}
     />
   </div>;

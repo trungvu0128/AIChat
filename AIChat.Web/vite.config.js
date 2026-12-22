@@ -9,6 +9,7 @@ const proxy = {
   "/api": {
     target: process.env.AICHAT_WEB_PROXY_TARGET ?? localBackend,
     changeOrigin: true,
+    ws: true,
     headers: { Origin: localBackend }
   }
 };

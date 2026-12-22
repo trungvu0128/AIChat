@@ -934,6 +934,76 @@ if (File.Exists(intuooCsvPath))
 }
 Console.WriteLine("Variant diversity and INTUOO CSV parsing passed.");
 
+{
+    var glOptions = new GeminiLiveOptions
+    {
+        ApiKey = "secret-gemini-key",
+        ModelsEndpoint = "https://mock.local/v1beta/models",
+        LiveEndpoint = "wss://mock.local/ws/BidiGenerateContent",
+        DefaultModel = "gemini-live-1",
+        DefaultVoice = "Puck",
+        MaxSessionMinutes = 10
+    };
+
+    Check(GeminiLiveOptions.IsValidModelId("gemini-live-1"), "Valid Live model ID should pass.");
+    Check(!GeminiLiveOptions.IsValidModelId("bad model/id"), "Invalid Live model ID should fail.");
+    Check(GeminiLiveOptions.NormalizeModelId("models/gemini-4-live") == "gemini-4-live", "Model prefix should be stripped.");
+    Check(GeminiLiveOptions.NormalizeVoice("aoede") == "Aoede", "Voice should normalize casing.");
+    Check(GeminiLiveOptions.NormalizeTemperature(9.5) == 2.0, "Temperature should clamp to 2.0.");
+    Check(GeminiLiveOptions.SanitizeErrorMessage("failed?key=secret-gemini-key", "secret-gemini-key") == "failed?key=***", "API key must be redacted.");
+
+    string setupJson = glOptions.BuildSetupPayload(
+        new GeminiLiveStartConfig(
+            Model: "models/gemini-4-live",
+            Voice: "Kore",
+            Language: "vi",
+            Temperature: 0.85,
+            VadSensitivity: "high",
+            InputTranscription: true,
+            OutputTranscription: true,
+            SystemInstruction: "Nói ngắn gọn như gia sư."),
+        resolvedBasePrompt: "Bạn là trợ lý bán hàng.");
+
+    using var setupDoc = System.Text.Json.JsonDocument.Parse(setupJson);
+    var setup = setupDoc.RootElement.GetProperty("setup");
+    Check(setup.GetProperty("model").GetString() == "models/gemini-4-live", "Setup model mismatch.");
+    var genCfg = setup.GetProperty("generationConfig");
+    Check(genCfg.GetProperty("speechConfig").GetProperty("voiceConfig").GetProperty("prebuiltVoiceConfig").GetProperty("voiceName").GetString() == "Kore",
+        "speechConfig.voiceName must live inside generationConfig.");
+    Check(genCfg.GetProperty("responseModalities")[0].GetString() == "AUDIO", "responseModalities must be AUDIO.");
+    Check(Math.Abs(genCfg.GetProperty("temperature").GetDouble() - 0.85) < 0.001, "Setup temperature mismatch.");
+    Check(setup.TryGetProperty("inputAudioTranscription", out _), "inputAudioTranscription should be enabled.");
+    Check(setup.TryGetProperty("outputAudioTranscription", out _), "outputAudioTranscription should be enabled.");
+    Check(setup.GetProperty("realtimeInputConfig").GetProperty("automaticActivityDetection").GetProperty("startOfSpeechSensitivity").GetString() == "START_SENSITIVITY_HIGH",
+        "High VAD sensitivity mismatch.");
+    string? sysText = setup.GetProperty("systemInstruction").GetProperty("parts")[0].GetProperty("text").GetString();
+    Check(sysText is not null && sysText.Contains("tiếng Việt") && sysText.Contains("trợ lý bán hàng") && sysText.Contains("gia sư"),
+        "System instruction should merge language directive, base prompt, and user instruction.");
+
+    using var modelsHttp = new HttpClient(new GatewayStubHandler((req, _) =>
+    {
+        Check(req.RequestUri!.AbsoluteUri.Contains("key=secret-gemini-key"), "Models request should include API key.");
+        string json = """
+        {
+          "models": [
+            { "name": "models/gemini-2.5-flash", "displayName": "Flash Text", "supportedGenerationMethods": ["generateContent"] },
+            { "name": "models/gemini-custom-live-exp", "displayName": "Custom Live Exp", "description": "Experimental Live", "supportedGenerationMethods": ["bidiGenerateContent"] }
+          ]
+        }
+        """;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+        });
+    }));
+    var modelsClient = new GeminiLiveModelsClient(modelsHttp, glOptions);
+    var discovered = await modelsClient.ListModelsAsync(forceRefresh: true);
+    Check(discovered.Any(m => m.Id == "gemini-custom-live-exp"), "Discovered bidiGenerateContent model should be included.");
+    Check(!discovered.Any(m => m.Id == "gemini-2.5-flash"), "Non-bidi model must be excluded.");
+    Check(discovered.Any(m => m.Id == "gemini-live-1"), "Preset model should stay available.");
+}
+Console.WriteLine("Gemini Live options, setup payload, and models discovery passed.");
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);

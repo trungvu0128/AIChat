@@ -1,5 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchTtsVoices, synthesizeSpeech } from "./chat-api";
+import {
+  FALLBACK_GEMINI_LIVE_MODELS,
+  FALLBACK_GEMINI_LIVE_VOICES,
+  GEMINI_LIVE_VAD_LEVELS,
+  fetchGeminiLiveModels,
+  loadGeminiLiveConfig,
+  loadVoiceMode,
+  normalizeGeminiLiveConfig,
+  saveGeminiLiveConfig,
+  saveVoiceMode
+} from "./gemini-live-client";
 import { loadSkipVoicePicker, saveSkipVoicePicker } from "./robot-helpers";
 import { TTS_VOICE_GROUPS, getCachedColabVoices, setCachedColabVoices } from "./VoiceSettingsFields";
 
@@ -79,11 +90,26 @@ export default function VoicePickerModal({
   onCancel,
   onConfirm
 }) {
+  const [mode, setMode] = useState(() => loadVoiceMode());
   const [colabVoices, setColabVoices] = useState(() => getCachedColabVoices() ?? []);
   const [filterLang, setFilterLang] = useState("all");
   const [skipNext, setSkipNext] = useState(() => loadSkipVoicePicker());
   const [index, setIndex] = useState(0);
   const [previewState, setPreviewState] = useState("idle"); // idle | loading | playing | error
+
+  const [liveConfig, setLiveConfig] = useState(() => loadGeminiLiveConfig());
+  const [liveCatalog, setLiveCatalog] = useState(() => ({
+    available: Boolean(capabilities?.geminiLive?.available),
+    defaultModel: capabilities?.geminiLive?.defaultModel || "gemini-live-1",
+    defaultVoice: capabilities?.geminiLive?.defaultVoice || "Puck",
+    maxSessionMinutes: capabilities?.geminiLive?.maxSessionMinutes || 15,
+    models: FALLBACK_GEMINI_LIVE_MODELS,
+    voices: FALLBACK_GEMINI_LIVE_VOICES
+  }));
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState("");
+  const [customModelMode, setCustomModelMode] = useState(false);
+
   const previewAbortRef = useRef(null);
   const previewAudioRef = useRef(null);
 
@@ -95,6 +121,16 @@ export default function VoicePickerModal({
   const voices = useMemo(
     () => filterLang === "all" ? allVoices : allVoices.filter(v => v.lang === filterLang),
     [allVoices, filterLang]
+  );
+
+  const liveModelIds = useMemo(
+    () => new Set(liveCatalog.models.map(m => m.id)),
+    [liveCatalog.models]
+  );
+
+  const selectedLiveModelMeta = useMemo(
+    () => liveCatalog.models.find(m => m.id === liveConfig.model) ?? null,
+    [liveCatalog.models, liveConfig.model]
   );
 
   function stopPreview() {
@@ -111,6 +147,27 @@ export default function VoicePickerModal({
       } catch { /* Ignore preview audio stop errors. */ }
     }
     setPreviewState("idle");
+  }
+
+  async function refreshLiveModels(forceRefresh = false, signal) {
+    setLiveLoading(true);
+    setLiveError("");
+    try {
+      const data = await fetchGeminiLiveModels({ refresh: forceRefresh, signal });
+      if (signal?.aborted) return;
+      setLiveCatalog(data);
+      setLiveConfig(prev => {
+        const nextModel = prev.model || data.defaultModel;
+        const nextVoice = prev.voice || data.defaultVoice;
+        return normalizeGeminiLiveConfig({ ...prev, model: nextModel, voice: nextVoice });
+      });
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        setLiveError(err?.message || "Không tải được danh sách model Gemini Live.");
+      }
+    } finally {
+      if (!signal?.aborted) setLiveLoading(false);
+    }
   }
 
   async function playPreviewFor(voice) {
@@ -157,25 +214,30 @@ export default function VoicePickerModal({
       stopPreview();
       return undefined;
     }
+    setMode(loadVoiceMode());
+    const storedLive = loadGeminiLiveConfig();
+    setLiveConfig(storedLive);
+    setCustomModelMode(false);
     setFilterLang("all");
     setSkipNext(loadSkipVoicePicker());
     const found = allVoices.findIndex(v => v.value === (currentModel || ""));
     setIndex(found >= 0 ? found : 0);
 
+    const ac = new AbortController();
+    refreshLiveModels(false, ac.signal);
+
     if (getCachedColabVoices() === null && capabilities?.ttsAvailable !== false) {
-      const ac = new AbortController();
       fetchTtsVoices(ac.signal).then(list => {
         if (list.length > 0) {
           setCachedColabVoices(list);
           setColabVoices(list);
         }
       }).catch(() => {});
-      return () => {
-        ac.abort();
-        stopPreview();
-      };
     }
-    return () => stopPreview();
+    return () => {
+      ac.abort();
+      stopPreview();
+    };
   }, [open]);
 
   const safeIndex = Math.max(0, Math.min(Math.max(0, voices.length - 1), index));
@@ -195,17 +257,17 @@ export default function VoicePickerModal({
         event.preventDefault();
         stopPreview();
         onCancel?.();
-      } else if (event.key === "ArrowLeft") {
+      } else if (mode === "standard" && event.key === "ArrowLeft") {
         event.preventDefault();
         selectOffset(-1);
-      } else if (event.key === "ArrowRight") {
+      } else if (mode === "standard" && event.key === "ArrowRight") {
         event.preventDefault();
         selectOffset(1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, safeIndex, voices]);
+  }, [open, mode, safeIndex, voices]);
 
   if (!open || !activeVoice) return null;
 
@@ -222,6 +284,26 @@ export default function VoicePickerModal({
     ? [{ value: "all", label: "All" }, { value: "vi", label: "Vietnamese" }, { value: "en", label: "English" }]
     : [{ value: "all", label: "Tất cả" }, { value: "vi", label: "Tiếng Việt" }, { value: "en", label: "Tiếng Anh" }];
 
+  const liveAvailable = Boolean(liveCatalog.available || capabilities?.geminiLive?.available);
+
+  function updateLive(patch) {
+    setLiveConfig(prev => ({ ...prev, ...patch }));
+  }
+
+  function handleConfirm() {
+    stopPreview();
+    saveSkipVoicePicker(skipNext);
+    if (mode === "gemini-live") {
+      const normalized = normalizeGeminiLiveConfig(liveConfig);
+      saveVoiceMode("gemini-live");
+      saveGeminiLiveConfig(normalized);
+      onConfirm?.(currentModel || "", { mode: "gemini-live", geminiLiveConfig: normalized });
+      return;
+    }
+    saveVoiceMode("standard");
+    onConfirm?.(activeVoice.value, { mode: "standard" });
+  }
+
   return (
     <div
       className="voice-picker-backdrop"
@@ -235,7 +317,7 @@ export default function VoicePickerModal({
         }
       }}
     >
-      <div className="voice-picker-card">
+      <div className={`voice-picker-card${mode === "gemini-live" ? " is-live-mode" : ""}`}>
         <button
           type="button"
           className="voice-picker-close"
@@ -249,99 +331,297 @@ export default function VoicePickerModal({
         </button>
 
         <h2 id="voice-picker-title" className="voice-picker-title">
-          {isEn ? "Choose AI Voice" : "Chọn giọng nói AI"}
+          {mode === "gemini-live"
+            ? (isEn ? "Google Gemini Live" : "Trò chuyện Gemini Live")
+            : (isEn ? "Choose AI Voice" : "Chọn giọng nói AI")}
         </h2>
         <p className="voice-picker-sub">
-          {isEn
-            ? "Pick a voice before talking · Tap ⚙ anytime to switch."
-            : "Chọn giọng trước khi bắt đầu · Đổi lại bất cứ lúc nào."}
+          {mode === "gemini-live"
+            ? (isEn
+              ? "Low-latency real-time audio-to-audio via Google Gemini Live API."
+              : "Chọn model và tùy chọn trước khi vào cuộc trò chuyện thời gian thực.")
+            : (isEn
+              ? "Pick a voice before talking · Tap ⚙ anytime to switch."
+              : "Chọn giọng trước khi bắt đầu · Đổi lại bất cứ lúc nào.")}
         </p>
 
-        <div className="voice-picker-filters" role="group" aria-label={isEn ? "Filter voices by language" : "Lọc giọng theo ngôn ngữ"}>
-          {filterOptions.map(opt => (
-            <button
-              key={opt.value}
-              type="button"
-              className={`voice-picker-filter-btn${filterLang === opt.value ? " active" : ""}`}
-              aria-pressed={filterLang === opt.value}
-              onClick={() => {
-                setFilterLang(opt.value);
-                setIndex(0);
-              }}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="voice-picker-stage">
+        <div className="voice-picker-modes" role="tablist" aria-label={isEn ? "Voice conversation mode" : "Chế độ trò chuyện"}>
           <button
             type="button"
-            className="voice-picker-nav"
-            aria-label={isEn ? "Previous voice" : "Giọng trước"}
-            disabled={voices.length <= 1}
-            onClick={() => selectOffset(-1)}
+            role="tab"
+            aria-selected={mode === "standard"}
+            className={`voice-picker-mode-btn${mode === "standard" ? " active" : ""}`}
+            onClick={() => setMode("standard")}
           >
-            ‹
+            {isEn ? "Standard (STT + TTS)" : "Tiêu chuẩn"}
           </button>
-
           <button
             type="button"
-            className={`voice-picker-orb${previewState === "playing" ? " is-playing" : previewState === "loading" ? " is-loading" : ""}`}
-            aria-label={isEn ? `Preview ${activeVoice.name}` : `Nghe thử giọng ${activeVoice.name}`}
-            title={isEn ? "Tap to preview voice" : "Chạm để nghe thử giọng"}
-            onClick={() => playPreviewFor(activeVoice)}
+            role="tab"
+            aria-selected={mode === "gemini-live"}
+            className={`voice-picker-mode-btn${mode === "gemini-live" ? " active is-live" : ""}`}
+            onClick={() => {
+              stopPreview();
+              setMode("gemini-live");
+            }}
           >
-            <span className="voice-picker-orb-glow" aria-hidden="true" />
-            <span className="voice-picker-orb-core" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            className="voice-picker-nav"
-            aria-label={isEn ? "Next voice" : "Giọng tiếp theo"}
-            disabled={voices.length <= 1}
-            onClick={() => selectOffset(1)}
-          >
-            ›
+            <span className="voice-picker-live-dot" aria-hidden="true" />
+            Gemini Live
           </button>
         </div>
 
-        <div className="voice-picker-meta">
-          <strong className="voice-picker-name">{activeVoice.name}</strong>
-          <span className="voice-picker-desc">
-            {previewState === "loading"
-              ? (isEn ? "Generating voice preview…" : "Đang tải giọng mẫu…")
-              : previewState === "playing"
-                ? (isEn ? "Playing preview…" : "Đang phát giọng mẫu…")
-                : previewState === "error"
-                  ? (isEn ? "Preview unavailable · ready to try" : "Chưa nghe thử được · vẫn dùng bình thường")
-                  : activeVoice.subtitle}
-          </span>
-        </div>
+        {mode === "standard" ? (
+          <>
+            <div className="voice-picker-filters" role="group" aria-label={isEn ? "Filter voices by language" : "Lọc giọng theo ngôn ngữ"}>
+              {filterOptions.map(opt => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`voice-picker-filter-btn${filterLang === opt.value ? " active" : ""}`}
+                  aria-pressed={filterLang === opt.value}
+                  onClick={() => {
+                    setFilterLang(opt.value);
+                    setIndex(0);
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-        <div className="voice-picker-dots" role="tablist" aria-label={isEn ? "Available voices" : "Danh sách giọng"}>
-          {visibleDots.map((v, offset) => {
-            const actualIndex = dotStart + offset;
-            return (
+            <div className="voice-picker-stage">
               <button
-                key={v.value || "__default__"}
                 type="button"
-                role="tab"
-                aria-selected={actualIndex === safeIndex}
-                aria-label={v.name}
-                className={`voice-picker-dot${actualIndex === safeIndex ? " active" : ""}`}
-                onClick={() => {
-                  setIndex(actualIndex);
-                  playPreviewFor(v);
+                className="voice-picker-nav"
+                aria-label={isEn ? "Previous voice" : "Giọng trước"}
+                disabled={voices.length <= 1}
+                onClick={() => selectOffset(-1)}
+              >
+                ‹
+              </button>
+
+              <button
+                type="button"
+                className={`voice-picker-orb${previewState === "playing" ? " is-playing" : previewState === "loading" ? " is-loading" : ""}`}
+                aria-label={isEn ? `Preview ${activeVoice.name}` : `Nghe thử giọng ${activeVoice.name}`}
+                title={isEn ? "Tap to preview voice" : "Chạm để nghe thử giọng"}
+                onClick={() => playPreviewFor(activeVoice)}
+              >
+                <span className="voice-picker-orb-glow" aria-hidden="true" />
+                <span className="voice-picker-orb-core" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                className="voice-picker-nav"
+                aria-label={isEn ? "Next voice" : "Giọng tiếp theo"}
+                disabled={voices.length <= 1}
+                onClick={() => selectOffset(1)}
+              >
+                ›
+              </button>
+            </div>
+
+            <div className="voice-picker-meta">
+              <strong className="voice-picker-name">{activeVoice.name}</strong>
+              <span className="voice-picker-desc">
+                {previewState === "loading"
+                  ? (isEn ? "Generating voice preview…" : "Đang tải giọng mẫu…")
+                  : previewState === "playing"
+                    ? (isEn ? "Playing preview…" : "Đang phát giọng mẫu…")
+                    : previewState === "error"
+                      ? (isEn ? "Preview unavailable · ready to try" : "Chưa nghe thử được · vẫn dùng bình thường")
+                      : activeVoice.subtitle}
+              </span>
+            </div>
+
+            <div className="voice-picker-dots" role="tablist" aria-label={isEn ? "Available voices" : "Danh sách giọng"}>
+              {visibleDots.map((v, offset) => {
+                const actualIndex = dotStart + offset;
+                return (
+                  <button
+                    key={v.value || "__default__"}
+                    type="button"
+                    role="tab"
+                    aria-selected={actualIndex === safeIndex}
+                    aria-label={v.name}
+                    className={`voice-picker-dot${actualIndex === safeIndex ? " active" : ""}`}
+                    onClick={() => {
+                      setIndex(actualIndex);
+                      playPreviewFor(v);
+                    }}
+                  />
+                );
+              })}
+              {voices.length > maxDots && (
+                <span className="voice-picker-count">{safeIndex + 1}/{voices.length}</span>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="gemini-live-form">
+            {!liveAvailable && (
+              <div className="gemini-live-banner warn" role="alert">
+                {isEn
+                  ? <>Server has not configured <code>AICHAT_GEMINI_API_KEY</code> yet. Add it to backend environment to enable Gemini Live.</>
+                  : <>Server chưa cấu hình <code>AICHAT_GEMINI_API_KEY</code>. Hãy thêm biến môi trường này ở backend để bật Gemini Live.</>}
+              </div>
+            )}
+            {liveError && <div className="gemini-live-banner err" role="alert">{liveError}</div>}
+
+            <div className="gemini-live-field">
+              <div className="gemini-live-label-row">
+                <label htmlFor="gl-model">{isEn ? "Google Live Model" : "Model Google Live"}</label>
+                <button
+                  type="button"
+                  className="gemini-live-refresh"
+                  disabled={liveLoading}
+                  onClick={() => refreshLiveModels(true)}
+                >
+                  {liveLoading ? "…" : (isEn ? "↻ Refresh" : "↻ Làm mới")}
+                </button>
+              </div>
+              <select
+                id="gl-model"
+                value={customModelMode || !liveModelIds.has(liveConfig.model) ? "__custom__" : liveConfig.model}
+                onChange={event => {
+                  const val = event.target.value;
+                  if (val === "__custom__") {
+                    setCustomModelMode(true);
+                  } else {
+                    setCustomModelMode(false);
+                    updateLive({ model: val });
+                  }
                 }}
+              >
+                {liveCatalog.models.map(m => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName}{m.displayName !== m.id ? ` (${m.id})` : ""}
+                  </option>
+                ))}
+                <option value="__custom__">{isEn ? "Custom model ID…" : "Tự nhập mã model…"}</option>
+              </select>
+              {(customModelMode || !liveModelIds.has(liveConfig.model)) && (
+                <input
+                  type="text"
+                  value={liveConfig.model}
+                  maxLength={120}
+                  placeholder="VD: gemini-live-1 hoặc gemini-4-live"
+                  onChange={event => updateLive({ model: event.target.value })}
+                />
+              )}
+              {selectedLiveModelMeta?.description && !customModelMode && (
+                <small className="gemini-live-hint">{selectedLiveModelMeta.description}</small>
+              )}
+            </div>
+
+            <div className="gemini-live-row">
+              <div className="gemini-live-field">
+                <label htmlFor="gl-voice">{isEn ? "Voice" : "Giọng nói"}</label>
+                <select
+                  id="gl-voice"
+                  value={liveConfig.voice}
+                  onChange={event => updateLive({ voice: event.target.value })}
+                >
+                  {liveCatalog.voices.map(v => (
+                    <option key={v.name} value={v.name}>
+                      {v.label}{v.description ? ` — ${v.description}` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="gemini-live-field">
+                <label htmlFor="gl-lang">{isEn ? "Language" : "Ngôn ngữ ưu tiên"}</label>
+                <select
+                  id="gl-lang"
+                  value={liveConfig.language}
+                  onChange={event => updateLive({ language: event.target.value })}
+                >
+                  <option value="auto">{isEn ? "Auto (VI/EN)" : "Tự động (VI/EN)"}</option>
+                  <option value="vi">{isEn ? "Vietnamese" : "Tiếng Việt"}</option>
+                  <option value="en">{isEn ? "English" : "Tiếng Anh"}</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="gemini-live-row">
+              <div className="gemini-live-field">
+                <div className="gemini-live-label-row">
+                  <label htmlFor="gl-temp">Temperature</label>
+                  <span className="gemini-live-val">{Number(liveConfig.temperature).toFixed(2)}</span>
+                </div>
+                <input
+                  id="gl-temp"
+                  type="range"
+                  min="0"
+                  max="1.5"
+                  step="0.05"
+                  value={liveConfig.temperature}
+                  onChange={event => updateLive({ temperature: Number(event.target.value) })}
+                />
+              </div>
+              <div className="gemini-live-field">
+                <label htmlFor="gl-vad">{isEn ? "VAD Sensitivity" : "Độ nhạy VAD"}</label>
+                <select
+                  id="gl-vad"
+                  value={liveConfig.vadSensitivity}
+                  onChange={event => updateLive({ vadSensitivity: event.target.value })}
+                >
+                  {GEMINI_LIVE_VAD_LEVELS.map(opt => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="gemini-live-checks">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={liveConfig.inputTranscription}
+                  onChange={event => updateLive({ inputTranscription: event.target.checked })}
+                />
+                <span>{isEn ? "My transcript" : "Phụ đề giọng bạn"}</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={liveConfig.outputTranscription}
+                  onChange={event => updateLive({ outputTranscription: event.target.checked })}
+                />
+                <span>{isEn ? "AI transcript" : "Phụ đề AI"}</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={liveConfig.useShopPrompt}
+                  onChange={event => updateLive({ useShopPrompt: event.target.checked })}
+                />
+                <span>{isEn ? "Use current shop/chat prompt" : "Dùng ngữ cảnh shop/chat hiện tại"}</span>
+              </label>
+            </div>
+
+            <div className="gemini-live-field">
+              <label htmlFor="gl-sys">{isEn ? "Extra instruction (optional)" : "Hướng dẫn bổ sung (tùy chọn)"}</label>
+              <textarea
+                id="gl-sys"
+                rows={2}
+                maxLength={2000}
+                value={liveConfig.systemInstruction}
+                placeholder={isEn
+                  ? "e.g., Speak warmly like a friendly tutor, keep replies under 2 sentences."
+                  : "VD: Trả lời ngắn gọn, thân thiện như gia sư tiếng Anh…"}
+                onChange={event => updateLive({ systemInstruction: event.target.value })}
               />
-            );
-          })}
-          {voices.length > maxDots && (
-            <span className="voice-picker-count">{safeIndex + 1}/{voices.length}</span>
-          )}
-        </div>
+            </div>
+
+            <p className="gemini-live-hint center">
+              {isEn
+                ? `Max session duration: ${liveCatalog.maxSessionMinutes} min · Full-duplex 16kHz/24kHz PCM`
+                : `Tối đa ${liveCatalog.maxSessionMinutes} phút/phiên · Âm thanh hai chiều 16kHz/24kHz PCM`}
+            </p>
+          </div>
+        )}
 
         <label className="voice-picker-remember">
           <input
@@ -358,14 +638,13 @@ export default function VoicePickerModal({
 
         <button
           type="button"
-          className="voice-picker-cta"
-          onClick={() => {
-            stopPreview();
-            saveSkipVoicePicker(skipNext);
-            onConfirm?.(activeVoice.value);
-          }}
+          className={`voice-picker-cta${mode === "gemini-live" ? " is-live" : ""}`}
+          disabled={mode === "gemini-live" && (!liveAvailable || !liveConfig.model.trim())}
+          onClick={handleConfirm}
         >
-          {isEn ? `Use ${activeVoice.name}` : `Dùng giọng ${activeVoice.name}`}
+          {mode === "gemini-live"
+            ? (isEn ? `Start Gemini Live (${liveConfig.voice})` : `Bắt đầu Gemini Live · ${liveConfig.voice}`)
+            : (isEn ? `Use ${activeVoice.name}` : `Dùng giọng ${activeVoice.name}`)}
         </button>
       </div>
     </div>

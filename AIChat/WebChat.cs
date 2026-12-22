@@ -112,6 +112,15 @@ internal static class WebChat
                         QueueLimit = 0
                     }));
 
+                options.AddPolicy("gemini_live", http =>
+                    RateLimitPartition.GetSlidingWindowLimiter(ClientIp(http), _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = 15,
+                        Window = TimeSpan.FromMinutes(1),
+                        SegmentsPerWindow = 4,
+                        QueueLimit = 0
+                    }));
+
                 options.AddPolicy("youtube_prefetch", http =>
                     RateLimitPartition.GetFixedWindowLimiter(ClientIp(http), _ => new FixedWindowRateLimiterOptions
                     {
@@ -164,6 +173,11 @@ internal static class WebChat
             MaximumIterationsPerRequest = 8, AllowConcurrentInvocation = false
         });
         builder.Services.TryAddSingleton<HttpClient>();
+        builder.Services.AddSingleton(_ => GeminiLiveOptions.FromSettings());
+        builder.Services.AddSingleton(sp => new GeminiLiveModelsClient(
+            sp.GetRequiredService<HttpClient>(),
+            sp.GetRequiredService<GeminiLiveOptions>(),
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger<GeminiLiveModelsClient>()));
         builder.Services.AddSingleton<IYouTubeSearchClient>(sp =>
         {
             var http = sp.GetRequiredService<HttpClient>();
@@ -301,6 +315,7 @@ internal static class WebChat
         ConversationEndpoints.Map(app);
         ShopEndpoints.Map(app);
         SpeechEndpoints.Map(app, security);
+        GeminiLiveEndpoints.Map(app, security);
         MediaAudioEndpoints.Map(app, security);
         ChatEndpoints.Map(app, chatLimiter);
         app.Logger.LogInformation("WebChat model: {Model}", ChatClientFactory.Model);

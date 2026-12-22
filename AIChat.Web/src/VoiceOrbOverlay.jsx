@@ -49,6 +49,7 @@ export default function VoiceOrbOverlay({
   levelRef = null,
   muted = false,
   title = "Trò chuyện với AI",
+  badgeText = "",
   statusText = "",
   userText = "",
   assistantText = "",
@@ -144,11 +145,13 @@ export default function VoiceOrbOverlay({
   const phaseLabel = isEn
     ? (muted ? "Mic muted"
       : phase === "speaking" ? "AI is speaking · speak or tap orb to interrupt"
+      : phase === "connecting" ? "Connecting to Gemini Live…"
       : phase === "thinking" ? "Thinking…"
       : phase === "recording" ? "Listening to you…"
       : statusText || "Listening… Speak to chat")
     : (muted ? "Mic đang tắt"
       : phase === "speaking" ? "AI đang nói · nói chen hoặc chạm quả cầu để ngắt"
+      : phase === "connecting" ? "Đang kết nối Gemini Live…"
       : phase === "thinking" ? "Đang xử lý…"
       : phase === "recording" ? "Đang nghe bạn nói…"
       : statusText || "Đang lắng nghe… Nói để trò chuyện");
@@ -167,6 +170,7 @@ export default function VoiceOrbOverlay({
     <div className="voice-orb-overlay" role="dialog" aria-modal="true" aria-label={title}>
       <header className="voice-orb-top">
         <span className="voice-orb-pill">{title}</span>
+        {badgeText && <span className="voice-orb-badge">{badgeText}</span>}
         {onChangeSttLanguage && (
           <div className="voice-orb-lang" role="group" aria-label={isEn ? "Speech recognition language" : "Ngôn ngữ nhận diện giọng nói"}>
             {STT_LANG_OPTIONS.map(opt => (

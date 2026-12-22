@@ -50,6 +50,11 @@ import {
   unlockMusicAudioContext
 } from "./robot-helpers";
 import {
+  createGeminiLiveSession,
+  loadGeminiLiveConfig,
+  loadVoiceMode
+} from "./gemini-live-client";
+import {
   createVoiceSession,
   FULL_DUPLEX_MIC_CONSTRAINTS,
   preloadVoiceVad,
@@ -122,6 +127,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const [robotVoiceOpen, setRobotVoiceOpen] = useState(false);
   const [robotVoicePickerOpen, setRobotVoicePickerOpen] = useState(false);
   const [robotVoicePhase, setRobotVoicePhase] = useState("listening");
+  const [robotVoiceMode, setRobotVoiceMode] = useState(() => loadVoiceMode());
+  const [robotLiveConfig, setRobotLiveConfig] = useState(() => loadGeminiLiveConfig());
   const [robotVoiceStatus, setRobotVoiceStatus] = useState("");
   const robotVoiceLevelRef = useRef(0);
   const [robotVoiceMuted, setRobotVoiceMuted] = useState(false);
@@ -153,6 +160,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
   const pttTempUnmuteRef = useRef(false);
   const robotRecorderRef = useRef(null);
   const robotAudioRef = useRef(null);
+  const robotGeminiLiveRef = useRef(null);
+  const robotGeminiLiveActiveRef = useRef(false);
   const robotSpeakingRef = useRef(false);
   const robotPlayStartedAtRef = useRef(0);
   const ttsAbortRef = useRef(null);
@@ -670,6 +679,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     robotVoiceSeqRef.current += 1;
     robotVoiceSttAbortRef.current?.abort();
     robotVoiceSttAbortRef.current = null;
+    if (robotGeminiLiveRef.current) {
+      const live = robotGeminiLiveRef.current;
+      robotGeminiLiveRef.current = null;
+      robotGeminiLiveActiveRef.current = false;
+      live.dispose?.();
+    }
     if (robotVadSessionRef.current) {
       const session = robotVadSessionRef.current;
       robotVadSessionRef.current = null;
@@ -788,6 +803,7 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
       robotMusicDuckRatioRef.current = 1;
       applyMusicDucking(robotAudioPlayerRef.current, 1, robotMusicBaseVolRef.current);
       try {
+        robotGeminiLiveRef.current?.setMuted?.(true);
         await robotVadSessionRef.current?.setMuted?.(true, { flush });
       } catch { /* Ignore mute errors. */ }
       return;
@@ -807,7 +823,11 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     robotMusicDuckRatioRef.current = activeRatio;
     applyMusicDucking(robotAudioPlayerRef.current, activeRatio, robotMusicBaseVolRef.current);
     try {
-      await robotVadSessionRef.current?.setMuted?.(false);
+      if (robotGeminiLiveRef.current) {
+        robotGeminiLiveRef.current.setMuted?.(false);
+      } else {
+        await robotVadSessionRef.current?.setMuted?.(false);
+      }
     } catch (error) {
       if (robotVoiceRef.current && !robotVoiceMutedRef.current) {
         robotVoiceMutedRef.current = true;
@@ -821,8 +841,78 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
     }
   }
 
+  async function startRobotGeminiLive(liveConfig) {
+    stopRobotVoiceMode();
+    unlockMusicAudioContext();
+    unlockMediaElement(robotAudioPlayerRef.current);
+
+    setRobotVoiceMode("gemini-live");
+    setRobotLiveConfig(liveConfig);
+    robotVoiceRef.current = true;
+    robotGeminiLiveActiveRef.current = true;
+    robotVoiceMutedRef.current = false;
+    setRobotVoiceMuted(false);
+    setRobotVoiceOpen(true);
+    setRobotVoicePhase("connecting");
+    setRobotVoiceCaption({ user: "", assistant: "" });
+    setRobotVoiceSources([]);
+    setRobotVoiceStatus(`Đang kết nối Gemini Live (${liveConfig.model})…`);
+    applyMusicDucking(robotAudioPlayerRef.current, MUSIC_DUCK_LISTENING, robotMusicBaseVolRef.current);
+
+    try {
+      const session = await createGeminiLiveSession(liveConfig, {
+        channel: "robot",
+        isMuted: () => robotVoiceMutedRef.current,
+        onPhase: nextPhase => {
+          if (!robotVoiceRef.current) return;
+          setRobotVoicePhase(nextPhase);
+          if (!robotVoiceMutedRef.current) {
+            const ratio = nextPhase === "speaking" ? MUSIC_DUCK_SPEAKING : MUSIC_DUCK_LISTENING;
+            applyMusicDucking(robotAudioPlayerRef.current, ratio, robotMusicBaseVolRef.current);
+          }
+        },
+        onLevel: level => {
+          robotVoiceLevelRef.current = level;
+        },
+        onStatus: text => {
+          if (robotVoiceRef.current) setRobotVoiceStatus(text);
+        },
+        onTranscript: caption => {
+          if (robotVoiceRef.current) setRobotVoiceCaption(caption);
+        },
+        onTurnComplete: ({ user: uText, assistant: aText }) => {
+          const additions = [];
+          if (uText) additions.push({ role: "user", text: uText });
+          if (aText) additions.push({ role: "assistant", text: aText, actions: [], sources: [] });
+          if (additions.length > 0) setMessages(prev => [...prev, ...additions]);
+        },
+        onError: message => {
+          if (robotVoiceRef.current) setRobotVoiceStatus(message);
+        },
+        onClose: () => {
+          if (robotGeminiLiveActiveRef.current) {
+            stopRobotVoiceMode();
+            setError("Phiên Gemini Live đã kết thúc.");
+          }
+        }
+      });
+      if (!robotVoiceRef.current || !robotGeminiLiveActiveRef.current) {
+        session.dispose();
+        return;
+      }
+      robotGeminiLiveRef.current = session;
+    } catch (err) {
+      stopRobotVoiceMode();
+      setError(err?.name === "NotAllowedError"
+        ? "Bạn chưa cấp quyền dùng micro."
+        : (err?.message || "Không khởi động được Gemini Live."));
+    }
+  }
+
   async function startRobotVoiceMode() {
-    if (robotVoiceRef.current) return;
+    if (robotVoiceRef.current && !robotGeminiLiveActiveRef.current) return;
+    if (robotGeminiLiveActiveRef.current) stopRobotVoiceMode();
+    setRobotVoiceMode("standard");
     unlockMusicAudioContext();
     unlockMediaElement(robotAudioPlayerRef.current);
     warmupVoiceEngine({ force: true });
@@ -1285,8 +1375,10 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
                   className="chip primary"
                   disabled={capabilities !== null && (!capabilities.sttAvailable || !capabilities.ttsAvailable)}
                   onClick={() => {
-                    if (loadSkipVoicePicker()) {
-                      startRobotVoiceMode();
+                    const savedMode = loadVoiceMode();
+                    if (loadSkipVoicePicker() && (savedMode !== "gemini-live" || capabilities?.geminiLive?.available)) {
+                      if (savedMode === "gemini-live") startRobotGeminiLive(loadGeminiLiveConfig());
+                      else startRobotVoiceMode();
                     } else {
                       unlockMusicAudioContext();
                       unlockMediaElement(robotAudioPlayerRef.current);
@@ -1787,7 +1879,8 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         phase={robotVoicePhase}
         levelRef={robotVoiceLevelRef}
         muted={robotVoiceMuted}
-        title="Robot Voice"
+        title={robotVoiceMode === "gemini-live" ? "Robot · Gemini Live" : "Robot Voice"}
+        badgeText={robotVoiceMode === "gemini-live" ? `${robotLiveConfig.model} · ${robotLiveConfig.voice}` : ""}
         statusText={robotVoiceStatus}
         userText={robotVoiceCaption.user}
         assistantText={robotVoiceCaption.assistant}
@@ -1848,8 +1941,12 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
           setRobotVoiceMicMuted(!robotVoiceMutedRef.current);
         }}
         onInterrupt={() => {
-          stopRobotSpeech();
-          abortRef.current?.abort();
+          if (robotGeminiLiveRef.current) {
+            robotGeminiLiveRef.current.interrupt();
+          } else {
+            stopRobotSpeech();
+            abortRef.current?.abort();
+          }
           setRobotVoicePhase("listening");
         }}
         onClose={stopRobotVoiceMode}
@@ -1860,13 +1957,17 @@ export default function RobotSystemPage({ capabilities, adminSession, onSessionC
         currentModel={robotTtsModel}
         sttLanguage={robotSttLanguage}
         onCancel={() => setRobotVoicePickerOpen(false)}
-        onConfirm={selectedModel => {
-          robotTtsModelRef.current = selectedModel;
-          setRobotTtsModel(selectedModel);
+        onConfirm={(selectedModel, options) => {
           setRobotVoicePickerOpen(false);
           unlockMusicAudioContext();
           unlockMediaElement(robotAudioPlayerRef.current);
-          if (!robotVoiceRef.current) startRobotVoiceMode();
+          if (options?.mode === "gemini-live" && options?.geminiLiveConfig) {
+            startRobotGeminiLive(options.geminiLiveConfig);
+            return;
+          }
+          robotTtsModelRef.current = selectedModel;
+          setRobotTtsModel(selectedModel);
+          if (!robotVoiceRef.current || robotGeminiLiveActiveRef.current) startRobotVoiceMode();
         }}
       />
     </div>

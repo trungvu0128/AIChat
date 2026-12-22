@@ -1,7 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -25,6 +25,7 @@ import {
   visibleAssistantText
 } from "../AIChat.Web/src/chat-api.js";
 import { quoteDraftFromMessage } from "../AIChat.Web/src/quote-draft.js";
+import { normalizeGeminiLiveConfig } from "../AIChat.Web/src/gemini-live-client.js";
 import {
   MUSIC_DUCK_LISTENING,
   MUSIC_DUCK_RECORDING,
@@ -1568,5 +1569,228 @@ test("AIChat proxies YouTube audio Range streams and prefetch to remote MediaAud
   } finally {
     await stopApp(child);
     await new Promise(resolve => mediaServer.close(resolve));
+  }
+});
+
+function buildWsFrame(payload, opcode = 0x1) {
+  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+  if (buf.length < 126) {
+    return Buffer.concat([Buffer.from([0x80 | opcode, buf.length]), buf]);
+  }
+  const header = Buffer.alloc(4);
+  header[0] = 0x80 | opcode;
+  header[1] = 126;
+  header.writeUInt16BE(buf.length, 2);
+  return Buffer.concat([header, buf]);
+}
+
+function parseWsFrames(buffer) {
+  const frames = [];
+  let offset = 0;
+  while (offset + 2 <= buffer.length) {
+    const b0 = buffer[offset];
+    const b1 = buffer[offset + 1];
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let pos = offset + 2;
+    if (len === 126) {
+      if (pos + 2 > buffer.length) break;
+      len = buffer.readUInt16BE(pos);
+      pos += 2;
+    } else if (len === 127) {
+      if (pos + 8 > buffer.length) break;
+      len = Number(buffer.readBigUInt64BE(pos));
+      pos += 8;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (pos + maskLen + len > buffer.length) break;
+    const data = Buffer.alloc(len);
+    if (masked) {
+      const mask = buffer.subarray(pos, pos + 4);
+      pos += 4;
+      for (let i = 0; i < len; i += 1) data[i] = buffer[pos + i] ^ mask[i % 4];
+    } else {
+      buffer.copy(data, 0, pos, pos + len);
+    }
+    frames.push({ opcode, data });
+    offset = pos + len;
+  }
+  return { frames, remaining: buffer.subarray(offset) };
+}
+
+test("Gemini Live models discovery, capabilities, Origin check, and WebSocket PCM relay work end-to-end", async () => {
+  const norm = normalizeGeminiLiveConfig({
+    model: "models/gemini-4-live",
+    voice: "Kore",
+    language: "vi",
+    temperature: 99,
+    vadSensitivity: "high"
+  });
+  assert.equal(norm.model, "gemini-4-live");
+  assert.equal(norm.voice, "Kore");
+  assert.equal(norm.language, "vi");
+  assert.equal(norm.temperature, 2);
+  assert.equal(norm.vadSensitivity, "high");
+
+  const receivedUpstream = [];
+  const upgradeSockets = new Set();
+  const googleServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, "http://127.0.0.1");
+    if (reqUrl.pathname === "/v1beta/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        models: [
+          { name: "models/gemini-live-test", displayName: "Gemini Live Test", supportedGenerationMethods: ["bidiGenerateContent"] },
+          { name: "models/gemini-text-only", displayName: "Text Only", supportedGenerationMethods: ["generateContent"] }
+        ]
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  googleServer.on("upgrade", (req, socket) => {
+    upgradeSockets.add(socket);
+    socket.on("close", () => upgradeSockets.delete(socket));
+    socket.on("error", () => {});
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    let pending = Buffer.alloc(0);
+    socket.on("data", chunk => {
+      pending = Buffer.concat([pending, chunk]);
+      const parsed = parseWsFrames(pending);
+      pending = parsed.remaining;
+      for (const frame of parsed.frames) {
+        if (frame.opcode === 0x8) {
+          if (!socket.destroyed) {
+            socket.end(buildWsFrame(Buffer.alloc(0), 0x8));
+          }
+          continue;
+        }
+        if (frame.opcode === 0x9) {
+          if (!socket.destroyed) {
+            socket.write(buildWsFrame(frame.data, 0xA));
+          }
+          continue;
+        }
+        if (frame.opcode !== 0x1) continue;
+        const msg = JSON.parse(frame.data.toString("utf8"));
+        receivedUpstream.push(msg);
+        if (msg.setup) {
+          socket.write(buildWsFrame(JSON.stringify({ setupComplete: {} })));
+        } else if (msg.realtimeInput?.audio?.data) {
+          const outPcm = Buffer.from([10, 0, 20, 0]).toString("base64");
+          socket.write(buildWsFrame(JSON.stringify({
+            serverContent: {
+              inputTranscription: { text: "Xin chào" },
+              outputTranscription: { text: "Chào bạn" },
+              modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: outPcm } }] },
+              interrupted: true,
+              turnComplete: true
+            }
+          })));
+        }
+      }
+    });
+  });
+
+  const googlePort = await listen(googleServer);
+  const { child, address } = await startApp(root + "AIChat/catalog.example.json", {
+    AICHAT_GEMINI_API_KEY: "super-secret-live-key",
+    AICHAT_GEMINI_MODELS_ENDPOINT: `http://127.0.0.1:${googlePort}/v1beta/models`,
+    AICHAT_GEMINI_LIVE_ENDPOINT: `ws://127.0.0.1:${googlePort}/ws/BidiGenerateContent`,
+    AICHAT_ALLOWED_ORIGINS: "http://127.0.0.1"
+  });
+
+  try {
+    const capRes = await fetch(`${address}/api/chat/capabilities`);
+    const cap = await capRes.json();
+    assert.equal(cap.geminiLive.available, true);
+    assert.equal(cap.geminiLive.defaultModel, "gemini-live-1");
+
+    const modelsRes = await fetch(`${address}/api/gemini-live/models`);
+    assert.equal(modelsRes.status, 200);
+    const modelsData = await modelsRes.json();
+    assert.equal(modelsData.available, true);
+    assert.ok(modelsData.models.some(m => m.id === "gemini-live-test"));
+    assert.ok(!modelsData.models.some(m => m.id === "gemini-text-only"));
+    assert.ok(modelsData.voices.some(v => v.name === "Puck"));
+
+    const forbiddenModels = await fetch(`${address}/api/gemini-live/models`, {
+      headers: { Origin: "https://evil.example" }
+    });
+    assert.equal(forbiddenModels.status, 403);
+
+    const wsUrl = address.replace(/^http/, "ws") + "/api/gemini-live/ws";
+    const events = [];
+    let binaryOut = null;
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      const timer = setTimeout(() => { ws.close(); reject(new Error("Gemini Live WS relay timed out")); }, 8000);
+      ws.onopen = () => {
+        ws.send(JSON.stringify({
+          type: "start",
+          model: "gemini-live-test",
+          voice: "Aoede",
+          language: "vi",
+          temperature: 0.6,
+          vadSensitivity: "high"
+        }));
+      };
+      ws.onmessage = ev => {
+        if (ev.data instanceof ArrayBuffer) {
+          binaryOut = new Uint8Array(ev.data);
+          return;
+        }
+        const msg = JSON.parse(String(ev.data));
+        events.push(msg);
+        if (msg.type === "ready") {
+          ws.send(new Uint8Array([1, 2, 3, 4]));
+        } else if (msg.type === "turn_complete") {
+          clearTimeout(timer);
+          ws.close();
+          resolve();
+        }
+      };
+      ws.onerror = err => {
+        clearTimeout(timer);
+        reject(err);
+      };
+    });
+
+    assert.equal(receivedUpstream[0]?.setup?.model, "models/gemini-live-test");
+    assert.equal(
+      receivedUpstream[0]?.setup?.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName,
+      "Aoede"
+    );
+    assert.equal(
+      receivedUpstream[1]?.realtimeInput?.audio?.mimeType,
+      "audio/pcm;rate=16000"
+    );
+    assert.equal(
+      receivedUpstream[1]?.realtimeInput?.audio?.data,
+      Buffer.from([1, 2, 3, 4]).toString("base64")
+    );
+    assert.deepEqual(binaryOut, new Uint8Array([10, 0, 20, 0]));
+    assert.ok(events.some(e => e.type === "input_transcript" && e.text === "Xin chào"));
+    assert.ok(events.some(e => e.type === "output_transcript" && e.text === "Chào bạn"));
+    assert.ok(events.some(e => e.type === "interrupted"));
+    assert.ok(events.some(e => e.type === "turn_complete"));
+  } finally {
+    await stopApp(child);
+    for (const socket of upgradeSockets) {
+      socket.destroy();
+    }
+    googleServer.closeAllConnections?.();
+    await new Promise(resolve => googleServer.close(resolve));
   }
 });

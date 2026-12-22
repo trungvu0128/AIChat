@@ -39,6 +39,7 @@ internal static class CapabilitiesEndpoints
         var webSearchClient = http.RequestServices.GetService<IWebSearchClient>();
         var sttClient = http.RequestServices.GetService<ISpeechToTextClient>();
         var ttsClient = http.RequestServices.GetService<ITextToSpeechClient>();
+        var geminiLive = http.RequestServices.GetRequiredService<GeminiLiveOptions>();
         var postgres = http.RequestServices.GetService<PostgresDatabase>();
         bool postgresConnected = postgres is not null && (postgres.SchemaReady || await postgres.TryInitializeAsync(token));
         string[] categories = records.Select(item => item.Category)
@@ -67,6 +68,13 @@ internal static class CapabilitiesEndpoints
             ttsAvailable = ttsClient is not null,
             ttsModel = (ttsClient as GatewayTextToSpeechClient)?.Model,
             ttsFallbackModel = (ttsClient as GatewayTextToSpeechClient)?.FallbackModel,
+            geminiLive = new
+            {
+                available = geminiLive.IsConfigured,
+                defaultModel = geminiLive.DefaultModel,
+                defaultVoice = geminiLive.DefaultVoice,
+                maxSessionMinutes = geminiLive.MaxSessionMinutes
+            },
             security = new
             {
                 adminAuthEnabled = session.Enabled,
